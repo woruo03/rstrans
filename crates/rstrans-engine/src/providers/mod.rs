@@ -139,6 +139,16 @@ fn build_http_client_inner(
 ///
 /// Uses full RFC 3986 parsing via `reqwest::Url` so userinfo-spoofing URLs such as
 /// `http://127.0.0.1:8080@evil.com/v1` are strictly rejected.
+pub(crate) fn is_bing_web_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("bing.com") || host.to_ascii_lowercase().ends_with(".bing.com")
+}
+
 pub(crate) fn is_localhost_url(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -188,13 +198,22 @@ pub fn build_provider(
             {
                 Some(raw) => {
                     let base = normalize_base_url(raw);
-                    bing::BingProvider::with_urls(
-                        cfg.id.clone(),
-                        format!("{base}/translate/auth"),
-                        format!("{base}/translate"),
-                        proxy,
-                        timeout_ms,
-                    )?
+                    if is_bing_web_host(&base) {
+                        bing::BingProvider::with_web_url(
+                            cfg.id.clone(),
+                            format!("{base}/translator"),
+                            proxy,
+                            timeout_ms,
+                        )?
+                    } else {
+                        bing::BingProvider::with_urls(
+                            cfg.id.clone(),
+                            format!("{base}/translate/auth"),
+                            format!("{base}/translate"),
+                            proxy,
+                            timeout_ms,
+                        )?
+                    }
                 }
                 None => bing::BingProvider::new(cfg.id.clone(), proxy, timeout_ms)?,
             };

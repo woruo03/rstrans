@@ -18,21 +18,26 @@ use crate::providers::{
 /// Default base URL for Google Translate v2.
 pub const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
 
+/// Public Website Translator API key embedded in Google's `translate_a/element.js`.
+///
+/// `translate-pa.googleapis.com/v1/translateHtml` rejects unregistered callers with HTTP 403
+/// unless `X-Goog-Api-Key` is provided. Users may still override this via `apiKey` / `apiKeyEnv`.
+pub const DEFAULT_PUBLIC_API_KEY: &str = "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520";
+
 /// Google Translate mobile/web `v1/translateHtml` backend.
 pub struct Google2Provider {
     id: String,
     endpoint: String,
-    api_key: Option<String>,
+    api_key: String,
     client: Client,
 }
 
 impl fmt::Debug for Google2Provider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted = self.api_key.as_ref().map(|_| "[REDACTED]");
         f.debug_struct("Google2Provider")
             .field("id", &self.id)
             .field("endpoint", &self.endpoint)
-            .field("api_key", &redacted)
+            .field("api_key", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
@@ -48,10 +53,14 @@ impl Google2Provider {
     ) -> Result<Self, EngineError> {
         let endpoint = format!("{}/v1/translateHtml", normalize_base_url(base_url));
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
+        let resolved_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| DEFAULT_PUBLIC_API_KEY.to_owned());
         Ok(Self {
             id,
             endpoint,
-            api_key,
+            api_key: resolved_key,
             client,
         })
     }
@@ -73,14 +82,12 @@ impl Google2Provider {
             EngineError::InvalidResponse(format!("failed to serialize google2 payload: {err}"))
         })?;
 
-        let mut req = self
+        let req = self
             .client
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
+            .header("X-Goog-Api-Key", &self.api_key)
             .body(serialized);
-        if let Some(key) = self.api_key.as_deref() {
-            req = req.header("X-Goog-Api-Key", key);
-        }
 
         let response = tokio::select! {
             biased;

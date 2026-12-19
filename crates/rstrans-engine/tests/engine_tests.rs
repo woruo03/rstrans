@@ -1,6 +1,7 @@
 //! Offline integration and `wiremock` tests covering all 6 anti-429 layers,
 //! 4 providers, glossary/placeholder protection, language detection, and naming.
 
+use rstrans_engine::TranslationProvider;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2375,5 +2376,208 @@ fn test_status_skips_init_failed_and_glossary_hash_and_naming() {
     assert_eq!(
         candidates[0].name, "caféMenu",
         "accented Latin word must remain intact in naming candidates"
+    );
+}
+
+// Regression: Google2 must send the public Website Translator X-Goog-Api-Key by default
+// so translate-pa.googleapis.com does not reject unconfigured callers with HTTP 403.
+#[tokio::test]
+async fn test_google2_attaches_default_public_api_key_when_unset() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .and(header(
+            "x-goog-api-key",
+            rstrans_engine::providers::google2::DEFAULT_PUBLIC_API_KEY,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["你好世界"]])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let provider = rstrans_engine::providers::google2::Google2Provider::new(
+        "google2".to_owned(),
+        &srv.uri(),
+        None,
+        None,
+        5_000,
+    )
+    .expect("google2 provider should build");
+
+    let out = provider
+        .translate_batch(
+            &["Hello world".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("google2 default public key request should succeed");
+    assert_eq!(
+        out,
+        vec!["你好世界".to_owned()],
+        "google2 translation mismatch"
+    );
+}
+
+// Regression: Google1 falls back to clients5 dict-chrome-ex when gtx hits CAPTCHA.
+#[tokio::test]
+async fn test_google1_falls_back_to_clients5_on_captcha() {
+    let gtx_srv = MockServer::start().await;
+    let c5_srv = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate_a/single"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html><form>unusual traffic recaptcha</form></html>"),
+        )
+        .expect(2)
+        .mount(&gtx_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate_a/t"))
+        .and(query_param("client", "dict-chrome-ex"))
+        .and(query_param("sl", "auto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["你好世界", "en"]])))
+        .expect(1)
+        .mount(&c5_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate_a/t"))
+        .and(query_param("client", "dict-chrome-ex"))
+        .and(query_param("sl", "en"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(["你好世界"])))
+        .expect(1)
+        .mount(&c5_srv)
+        .await;
+
+    let provider = rstrans_engine::providers::google1::Google1Provider::with_fallback(
+        "google1".to_owned(),
+        &gtx_srv.uri(),
+        Some(&c5_srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("google1 provider should build");
+
+    let auto_out = provider
+        .translate_batch(
+            &["Hello world".to_owned()],
+            "auto",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("clients5 fallback should succeed for auto source");
+    assert_eq!(
+        auto_out,
+        vec!["你好世界".to_owned()],
+        "auto translation mismatch"
+    );
+
+    let en_out = provider
+        .translate_batch(
+            &["Hello world".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("clients5 fallback should succeed for explicit source");
+    assert_eq!(
+        en_out,
+        vec!["你好世界".to_owned()],
+        "en translation mismatch"
+    );
+}
+
+// Regression: Default Bing WebV3 flow fetches IG/IID/abuse tokens from /translator,
+// posts to /ttranslatev3, and refreshes once when statusCode 401 is returned.
+#[tokio::test]
+async fn test_bing_web_v3_auth_extract_translate_and_refresh() {
+    let srv = MockServer::start().await;
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_clone = Arc::clone(&auth_hits);
+
+    Mock::given(method("GET"))
+        .and(path("/translator"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = auth_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let tok = if n == 0 { "tok-initial" } else { "tok-fresh" };
+            let html = format!(
+                r#"<html><script>var _G={{IG:"ABC123"}};var params_AbusePreventionHelper = [1700000000000,"{tok}",3600000];</script><div data-iid="translator.5023"></div></html>"#
+            );
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(html)
+        })
+        .expect(2)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/ttranslatev3"))
+        .and(query_param("isVertical", "1"))
+        .and(query_param("IG", "ABC123"))
+        .respond_with(|req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("token=tok-initial") {
+                ResponseTemplate::new(200).set_body_json(json!({"statusCode": 401}))
+            } else {
+                assert!(
+                    body.contains("token=tok-fresh"),
+                    "expected refreshed token in body: {body}"
+                );
+                assert!(
+                    body.contains("to=zh-Hans"),
+                    "expected zh-Hans target in body: {body}"
+                );
+                ResponseTemplate::new(200).set_body_json(
+                    json!([{"translations": [{"text": "你好，世界", "to": "zh-Hans"}]}]),
+                )
+            }
+        })
+        .expect(2)
+        .mount(&srv)
+        .await;
+
+    let provider = rstrans_engine::providers::bing::BingProvider::with_web_url(
+        "bing".to_owned(),
+        format!("{}/translator", srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("bing web v3 provider should build");
+
+    let out = provider
+        .translate_batch(
+            &["Hello world".to_owned()],
+            "auto",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("bing web v3 should refresh token and translate");
+    assert_eq!(
+        out,
+        vec!["你好，世界".to_owned()],
+        "bing web v3 translation mismatch"
+    );
+    assert_eq!(
+        auth_hits.load(Ordering::SeqCst),
+        2,
+        "expected initial + 1 refresh auth fetch"
     );
 }
