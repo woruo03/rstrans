@@ -19,6 +19,11 @@ import {
   shouldLogLevel,
   toggleProviderEnabled,
 } from '../src/helpers';
+import {
+  getShortTargetLanguageLabelForLocale,
+  normalizeUiLanguageSetting,
+  resolveUiLocale,
+} from '../src/i18nCore';
 import type { ProviderConfig, StatusNotification } from '../src/types';
 
 describe('NdjsonLineBuffer', () => {
@@ -228,9 +233,42 @@ describe('Provider naming helpers', () => {
   });
 });
 
+describe('i18nCore locale resolution and short target labels', () => {
+  it('resolves auto locale from VS Code language and respects explicit overrides', () => {
+    assert.equal(normalizeUiLanguageSetting('auto'), 'auto');
+    assert.equal(normalizeUiLanguageSetting('en'), 'en');
+    assert.equal(normalizeUiLanguageSetting('zh-CN'), 'zh-CN');
+    assert.equal(normalizeUiLanguageSetting('invalid'), 'auto');
+
+    assert.equal(resolveUiLocale('auto', 'zh-cn'), 'zh-CN');
+    assert.equal(resolveUiLocale('auto', 'zh-TW'), 'zh-CN');
+    assert.equal(resolveUiLocale('auto', 'en'), 'en');
+    assert.equal(resolveUiLocale('auto', 'ja'), 'en');
+    assert.equal(resolveUiLocale('en', 'zh-cn'), 'en');
+    assert.equal(resolveUiLocale('zh-CN', 'en-US'), 'zh-CN');
+  });
+
+  it('formats short target language labels per UI locale', () => {
+    assert.equal(getShortTargetLanguageLabelForLocale('zh-CN', 'en'), 'ZH');
+    assert.equal(getShortTargetLanguageLabelForLocale('zh-TW', 'en'), 'TW');
+    assert.equal(getShortTargetLanguageLabelForLocale('en', 'en'), 'EN');
+    assert.equal(getShortTargetLanguageLabelForLocale('ja', 'en'), 'JA');
+    assert.equal(getShortTargetLanguageLabelForLocale('ko', 'en'), 'KO');
+    assert.equal(getShortTargetLanguageLabelForLocale('pt-BR', 'en'), 'PT-BR');
+
+    assert.equal(getShortTargetLanguageLabelForLocale('zh-CN', 'zh-CN'), '中');
+    assert.equal(getShortTargetLanguageLabelForLocale('zh-TW', 'zh-CN'), '繁');
+    assert.equal(getShortTargetLanguageLabelForLocale('en', 'zh-CN'), 'EN');
+    assert.equal(getShortTargetLanguageLabelForLocale('ja', 'zh-CN'), '日');
+    assert.equal(getShortTargetLanguageLabelForLocale('ko', 'zh-CN'), '韩');
+    assert.equal(getShortTargetLanguageLabelForLocale('pt-BR', 'zh-CN'), 'PT-BR');
+  });
+});
+
 describe('Status bar formatting', () => {
   it('shows spinner when daemon is disconnected', () => {
-    const display = formatStatusBar({
+    const displayZh = formatStatusBar({
+      locale: 'zh-CN',
       targetLang: 'zh-CN',
       targetLangLabel: '简体中文',
       targetLangShort: '中',
@@ -241,11 +279,27 @@ describe('Status bar formatting', () => {
       remainingCooldownSecs: null,
       daemonConnected: false,
     });
-    assert.equal(display.text, '$(sync~spin) RsTrans');
-    assert.equal(display.isCooling, false);
-    assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /守护进程连接中/);
-    assert.match(display.tooltipMarkdown, /悬停 开/);
+    assert.equal(displayZh.text, '$(sync~spin) RsTrans');
+    assert.equal(displayZh.isCooling, false);
+    assert.equal(displayZh.command, 'rstrans.openControlCenter');
+    assert.match(displayZh.tooltipMarkdown, /守护进程连接中/);
+    assert.match(displayZh.tooltipMarkdown, /悬停 开/);
+
+    const displayEn = formatStatusBar({
+      locale: 'en',
+      targetLang: 'en',
+      targetLangLabel: 'English',
+      targetLangShort: 'EN',
+      hoverEnabled: true,
+      browseActive: false,
+      status: null,
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: null,
+      daemonConnected: false,
+    });
+    assert.equal(displayEn.text, '$(sync~spin) RsTrans');
+    assert.match(displayEn.tooltipMarkdown, /Connecting daemon/);
+    assert.match(displayEn.tooltipMarkdown, /Hover On/);
   });
 
   it('shows compact cooldown text and reset link when all cooling', () => {
@@ -266,7 +320,8 @@ describe('Status bar formatting', () => {
       nextRetryAfterSecs: 42,
       activeProviderId: 'google2',
     };
-    const display = formatStatusBar({
+    const displayZh = formatStatusBar({
+      locale: 'zh-CN',
       targetLang: 'zh-CN',
       targetLangLabel: '简体中文',
       targetLangShort: '中',
@@ -277,64 +332,101 @@ describe('Status bar formatting', () => {
       remainingCooldownSecs: 42,
       daemonConnected: true,
     });
-    assert.equal(display.text, '$(warning) 冷却 42s');
-    assert.equal(display.isCooling, true);
-    assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /HTTP 429/);
-    assert.match(display.tooltipMarkdown, /\*\*Google2\*\*/);
-    assert.doesNotMatch(display.tooltipMarkdown, /google2 \[google2\]/);
-    assert.match(display.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
-    assert.match(display.tooltipMarkdown, /悬停 开/);
-    assert.match(display.tooltipMarkdown, /下行对照 开/);
+    assert.equal(displayZh.text, '$(warning) 冷却 42s');
+    assert.equal(displayZh.isCooling, true);
+    assert.equal(displayZh.command, 'rstrans.openControlCenter');
+    assert.match(displayZh.tooltipMarkdown, /HTTP 429/);
+    assert.match(displayZh.tooltipMarkdown, /\*\*Google2\*\*/);
+    assert.doesNotMatch(displayZh.tooltipMarkdown, /google2 \[google2\]/);
+    assert.match(displayZh.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
+    assert.match(displayZh.tooltipMarkdown, /悬停 开/);
+    assert.match(displayZh.tooltipMarkdown, /下行对照 开/);
+
+    const displayEn = formatStatusBar({
+      locale: 'en',
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: 'ZH',
+      hoverEnabled: true,
+      browseActive: true,
+      status,
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: 42,
+      daemonConnected: true,
+    });
+    assert.equal(displayEn.text, '$(warning) Cooling 42s');
+    assert.equal(displayEn.isCooling, true);
+    assert.match(displayEn.tooltipMarkdown, /All enabled providers are cooling, retrying in ~42s/);
+    assert.match(displayEn.tooltipMarkdown, /Below-line On/);
+    assert.match(displayEn.tooltipMarkdown, /Reset Breakers/);
   });
 
   it('shows compact healthy text with short target lang and provider', () => {
-    const display = formatStatusBar({
+    const status: StatusNotification = {
+      providers: [
+        {
+          id: 'google2',
+          type: 'google2',
+          enabled: true,
+          state: 'closed',
+          consecutiveFailures: 0,
+          consecutiveTrips: 0,
+        },
+        {
+          id: 'google',
+          type: 'google',
+          enabled: false,
+          state: 'closed',
+          consecutiveFailures: 0,
+          consecutiveTrips: 0,
+        },
+      ],
+      allCooling: false,
+      activeProviderId: 'google2',
+    };
+    const displayZh = formatStatusBar({
+      locale: 'zh-CN',
       targetLang: 'zh-CN',
       targetLangLabel: '简体中文',
       targetLangShort: '中',
       hoverEnabled: false,
       browseActive: false,
-      status: {
-        providers: [
-          {
-            id: 'google2',
-            type: 'google2',
-            enabled: true,
-            state: 'closed',
-            consecutiveFailures: 0,
-            consecutiveTrips: 0,
-          },
-          {
-            id: 'google',
-            type: 'google',
-            enabled: false,
-            state: 'closed',
-            consecutiveFailures: 0,
-            consecutiveTrips: 0,
-          },
-        ],
-        allCooling: false,
-        activeProviderId: 'google2',
-      },
+      status,
       primaryProviderId: 'google2',
       remainingCooldownSecs: null,
       daemonConnected: true,
     });
-    assert.equal(display.text, '$(globe) 中 · G2');
-    assert.equal(display.isCooling, false);
-    assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /\*\*RsTrans\*\* · 简体中文/);
-    assert.match(display.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · 正常/);
-    assert.match(display.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · 已禁用/);
-    assert.doesNotMatch(display.tooltipMarkdown, /\[google2\]/);
-    assert.doesNotMatch(display.tooltipMarkdown, /`\(google2\)`/);
-    assert.doesNotMatch(display.tooltipMarkdown, /`\(google\)`/);
-    assert.doesNotMatch(display.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
+    assert.equal(displayZh.text, '$(globe) 中 · G2');
+    assert.equal(displayZh.isCooling, false);
+    assert.equal(displayZh.command, 'rstrans.openControlCenter');
+    assert.match(displayZh.tooltipMarkdown, /\*\*RsTrans\*\* · 简体中文/);
+    assert.match(displayZh.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · 正常/);
+    assert.match(displayZh.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · 已禁用/);
+    assert.doesNotMatch(displayZh.tooltipMarkdown, /\[google2\]/);
+    assert.doesNotMatch(displayZh.tooltipMarkdown, /`\(google2\)`/);
+    assert.doesNotMatch(displayZh.tooltipMarkdown, /`\(google\)`/);
+    assert.doesNotMatch(displayZh.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
+
+    const displayEn = formatStatusBar({
+      locale: 'en',
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: 'ZH',
+      hoverEnabled: false,
+      browseActive: false,
+      status,
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: null,
+      daemonConnected: true,
+    });
+    assert.equal(displayEn.text, '$(globe) ZH · G2');
+    assert.match(displayEn.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · Healthy/);
+    assert.match(displayEn.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · Disabled/);
   });
 
   it('shows warning with short provider when active provider is cooling in partial cooldown', () => {
     const display = formatStatusBar({
+      locale: 'zh-CN',
       targetLang: 'zh-CN',
       targetLangLabel: '简体中文',
       targetLangShort: '中',
@@ -375,6 +467,7 @@ describe('Status bar formatting', () => {
 
   it('clears cooling state once remainingCooldownSecs reaches null after expiry', () => {
     const display = formatStatusBar({
+      locale: 'en',
       targetLang: 'en',
       targetLangLabel: 'English',
       targetLangShort: 'EN',
@@ -401,7 +494,7 @@ describe('Status bar formatting', () => {
     assert.equal(display.isCooling, false);
     assert.equal(display.text, '$(globe) EN · G2');
     assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /\$\(sync\) \*\*Google2\*\* · 探测中/);
+    assert.match(display.tooltipMarkdown, /\$\(sync\) \*\*Google2\*\* · Probing/);
   });
 });
 

@@ -1,5 +1,7 @@
 # RsTrans
 
+**English** | [简体中文](./README-CN.md)
+
 High-performance VS Code code translation extension powered by a Rust NDJSON JSON-RPC daemon (`rstrans-daemon`).
 
 ## Architecture
@@ -10,13 +12,14 @@ High-performance VS Code code translation extension powered by a Rust NDJSON JSO
 - **`crates/rstrans-extract`**: Thread-safe `DocStore`, UTF-16 `LineIndex`, 9 tree-sitter grammars (Rust, TypeScript/TSX, JavaScript, Python, Go, C, C++, Java, Bash) with fallback lexer, adjacent line-comment merging, lossless write-back formatting, CJK-aware line reflow, and LSP hover Markdown cleaner.
 - **`crates/rstrans-markdown`**: `pulldown-cmark` incremental block parser with math/code/HTML shielding, block-hash diffing, and safe offline HTML rendering.
 - **`crates/rstrans-daemon`**: Async Tokio daemon communicating over stdin/stdout NDJSON JSON-RPC 2.0 (logs strictly on `stderr` + `rstrans/log` notifications).
-- **`extension/`**: Thin TypeScript VS Code extension shell providing Hover translation, Below-line comment contrast mode, Edit Assist (replace & variable naming), Markdown bilingual preview, Sidebar quick translate & history, a unified Control Center & compact status bar health indicator, and full `settings.json` schema.
+- **`extension/`**: Thin TypeScript VS Code extension shell providing Hover translation, Below-line comment contrast mode, Edit Assist (replace & variable naming), Markdown bilingual preview, Sidebar quick translate & history, bilingual UI localization (`rstrans.uiLanguage` + `package.nls`), a unified Control Center & compact status bar health indicator, and full `settings.json` schema.
 
 ## Key Features
 
 - **Hover Translation**: Translates explicit selections, comments, meaningful string literals, LSP hover prose, and diagnostics. Supports `replace` and `appendBelow` display modes (LSP/diagnostic hovers always append below so original documentation stays readable).
 - **Comment Below-Line Contrast Mode**: Viewport-scoped comment extraction with configurable prefetch buffer lines and CJK-aware reflow rendered directly underneath each comment line via CodeLens.
-- **Unified Status Bar & Control Center**: Single compact bottom-right status item (e.g. `中 · G2`) with structured Markdown health tooltip and a QuickPick Control Center (`RsTrans: 打开控制中心`) for toggles, language switching, engine management, and maintenance.
+- **Unified Status Bar & Control Center**: Single compact bottom-right status item (e.g. `EN · G2`) with structured Markdown health tooltip and a QuickPick Control Center (`RsTrans: Open Control Center`) for toggles, language switching, UI language switching, engine management, and maintenance.
+- **Bilingual UI & Manifest**: Follows VS Code display language automatically via `package.nls.json` / `package.nls.zh-cn.json`, and supports runtime UI switching between `auto`, `en`, and `zh-CN` via `rstrans.uiLanguage` or the Control Center.
 - **Edit Assist**: Smart bidirectional inline replacement (`target <-> secondary`) preserving comment prefixes and indentation, plus English variable-name generation (`camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`).
 - **Incremental Markdown Preview**: Translates only changed prose blocks while keeping code blocks, LaTeX math, and raw HTML untouched.
 - **Project Glossary**: Automatically loads and merges optional `<workspace_root>/.rstrans-glossary.json` (`doNotTranslate` and `terms`) alongside user settings.
@@ -29,6 +32,7 @@ Providers are configured dynamically as an ordered array in `rstrans.providers` 
 
 ```json
 {
+    "rstrans.uiLanguage": "auto",
     "rstrans.providers": [
         {
             "id": "google2",
@@ -37,17 +41,15 @@ Providers are configured dynamically as an ordered array in `rstrans.providers` 
         }
     ],
     "rstrans.languages.source": "auto",
-    "rstrans.languages.target": "zh-CN",
-    "rstrans.languages.secondary": "en",
+    "rstrans.languages.target": "en",
+    "rstrans.languages.secondary": "zh-CN",
     "rstrans.languages.skipIfTargetLang": true,
     "rstrans.hover.enabled": false,
     "rstrans.hover.contentMode": "replace",
-    "rstrans.editAssist.bidirectionalReplace": true,
-    "rstrans.editAssist.preserveCommentPrefix": true,
     "rstrans.markdown.defaultViewMode": "bilingual",
-    "rstrans.glossary.enabled": true,
-    "rstrans.sidebar.historyEnabled": true,
-    "rstrans.logging.level": "info"
+    "rstrans.cache.enabled": true,
+    "rstrans.glossary.doNotTranslate": [],
+    "rstrans.glossary.terms": {}
 }
 ```
 
@@ -57,7 +59,7 @@ Optional workspace glossary file (`.rstrans-glossary.json`):
 {
     "doNotTranslate": ["RsTrans", "Tokio"],
     "terms": {
-        "daemon": "守护进程"
+        "daemon": "background service"
     }
 }
 ```

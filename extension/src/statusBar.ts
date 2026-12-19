@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { getShortTargetLanguageLabel, getTargetLanguageLabel } from './config';
 import { formatProviderDisplayName, formatStatusBar } from './helpers';
+import { getUiLocale } from './i18n';
 import type { StatusNotification } from './types';
 
 export class StatusBarController implements vscode.Disposable {
@@ -9,7 +10,7 @@ export class StatusBarController implements vscode.Disposable {
   private browseActive = false;
   private daemonConnected = false;
   private primaryProviderId = 'google2';
-  private targetLanguage = 'zh-CN';
+  private targetLanguage = 'en';
   private status: StatusNotification | null = null;
   private cooldownEndsAtMs: number | null = null;
   private countdownTimer: NodeJS.Timeout | null = null;
@@ -34,6 +35,10 @@ export class StatusBarController implements vscode.Disposable {
 
   setTargetLanguage(lang: string): void {
     this.targetLanguage = lang;
+    this.render();
+  }
+
+  refresh(): void {
     this.render();
   }
 
@@ -145,6 +150,7 @@ export class StatusBarController implements vscode.Disposable {
   private render(): void {
     const remaining = this.getRemainingCooldownSecs();
     const display = formatStatusBar({
+      locale: getUiLocale(),
       targetLang: this.targetLanguage,
       targetLangLabel: getTargetLanguageLabel(this.targetLanguage),
       targetLangShort: getShortTargetLanguageLabel(this.targetLanguage),

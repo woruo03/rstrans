@@ -15,6 +15,12 @@ import { DocSyncManager } from './docSync';
 import { replaceFromHover, toVariableName, translateAndReplace } from './editAssist';
 import { HoverReplaceStore } from './helpers';
 import { RsTransHoverProvider } from './hoverProvider';
+import {
+  getMessages,
+  getUiLanguageDisplayLabel,
+  selectUiLanguageInteractive,
+  updateUiLanguageSetting,
+} from './i18n';
 import { Logger } from './logger';
 import { MarkdownPreviewManager } from './markdownPreview';
 import { PlaceholderCodeLensProvider } from './placeholderCodeLens';
@@ -168,6 +174,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (!event.affectsConfiguration('rstrans')) {
         return;
       }
+      if (event.affectsConfiguration('rstrans.uiLanguage')) {
+        statusBar.refresh();
+        sidebarView.refreshLocale();
+        markdownPreview.refreshLocale();
+        const daemonSections = [
+          'rstrans.providers',
+          'rstrans.languages',
+          'rstrans.network',
+          'rstrans.circuitBreaker',
+          'rstrans.cache',
+          'rstrans.extract',
+          'rstrans.hover',
+          'rstrans.browse',
+          'rstrans.editAssist',
+          'rstrans.markdown',
+          'rstrans.glossary',
+          'rstrans.sidebar',
+          'rstrans.logging',
+        ];
+        if (!daemonSections.some((section) => event.affectsConfiguration(section))) {
+          return;
+        }
+      }
       if (event.affectsConfiguration('rstrans.browse')) {
         browseMode.refreshConfig();
       }
@@ -187,83 +216,90 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Register all commands
   context.subscriptions.push(
     vscode.commands.registerCommand('rstrans.openControlCenter', async () => {
+      const msg = getMessages().controlCenter;
       const hoverOn = getHoverEnabled();
       const browseOn = browseMode.isActiveForActiveEditor();
       const targetCode = getTargetLanguage();
       const targetLabel = getTargetLanguageLabel(targetCode);
       const activeDisplay = statusBar.getActiveProviderDisplay();
+      const uiLangLabel = getUiLanguageDisplayLabel();
 
       const items: ControlCenterItem[] = [];
       if (statusBar.isAllCooling()) {
         const secs = statusBar.getRemainingCooldownSecs() ?? 0;
         items.push({
-          label: `$(debug-restart) 立即重置熔断器（冷却中 ${secs}s）`,
-          description: '清除所有冷却状态并重试',
+          label: msg.resetBreakersCooling(secs),
+          description: msg.resetBreakersCoolingDesc,
           command: 'rstrans.resetCircuitBreakers',
         });
       }
 
       items.push(
-        { label: '常用开关', kind: vscode.QuickPickItemKind.Separator },
+        { label: msg.sectionToggles, kind: vscode.QuickPickItemKind.Separator },
         {
-          label: '$(split-vertical) 注释下行对照',
-          description: browseOn ? '已开启' : '已关闭',
+          label: msg.browseLabel,
+          description: browseOn ? msg.stateOn : msg.stateOff,
           detail: 'Alt+Shift+Z',
           command: 'rstrans.toggleBrowse',
         },
         {
-          label: '$(comment) 鼠标悬停翻译',
-          description: hoverOn ? '已开启' : '已关闭',
+          label: msg.hoverLabel,
+          description: hoverOn ? msg.stateOn : msg.stateOff,
           detail: 'Alt+Shift+H',
           command: 'rstrans.toggleHover',
         },
         {
-          label: '$(globe) 切换目标语言',
+          label: msg.switchTargetLang,
           description: `${targetLabel} (${targetCode})`,
           command: 'rstrans.changeTargetLanguage',
         },
-        { label: '翻译引擎', kind: vscode.QuickPickItemKind.Separator },
         {
-          label: '$(list-ordered) 管理翻译引擎',
-          description: `当前：${activeDisplay}`,
+          label: msg.switchUiLang,
+          description: uiLangLabel,
+          command: 'rstrans.changeUiLanguage',
+        },
+        { label: msg.sectionProviders, kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: msg.manageProviders,
+          description: msg.currentPrefix(activeDisplay),
           command: 'rstrans.manageProviders',
         },
         {
-          label: '$(plug) 连通性测试',
+          label: msg.testProviders,
           command: 'rstrans.testProviders',
         },
         {
-          label: '$(debug-restart) 重置熔断冷却',
+          label: msg.resetBreakers,
           command: 'rstrans.resetCircuitBreakers',
         },
-        { label: '编辑与预览', kind: vscode.QuickPickItemKind.Separator },
+        { label: msg.sectionEditPreview, kind: vscode.QuickPickItemKind.Separator },
         {
-          label: '$(symbol-variable) 翻译为变量名',
+          label: msg.toVariableName,
           description: 'Alt+Shift+N',
           command: 'rstrans.toVariableName',
         },
         {
-          label: '$(open-preview) Markdown 双语预览',
+          label: msg.markdownPreview,
           command: 'rstrans.openMarkdownPreview',
         },
-        { label: '维护与设置', kind: vscode.QuickPickItemKind.Separator },
+        { label: msg.sectionMaintenance, kind: vscode.QuickPickItemKind.Separator },
         {
-          label: '$(clear-all) 清除翻译缓存',
+          label: msg.clearCache,
           command: 'rstrans.clearCache',
         },
         {
-          label: '$(sync) 重启守护进程',
+          label: msg.restartDaemon,
           command: 'rstrans.restartDaemon',
         },
         {
-          label: '$(gear) 打开 RsTrans 设置',
+          label: msg.openSettings,
           command: 'rstrans.openSettings',
         },
       );
 
       const picked = await vscode.window.showQuickPick(items, {
-        title: 'RsTrans 控制中心',
-        placeHolder: `${targetLabel} · ${activeDisplay} — 选择操作`,
+        title: msg.title,
+        placeHolder: msg.placeHolder(targetLabel, activeDisplay),
       });
       if (picked?.command) {
         await vscode.commands.executeCommand(picked.command);
@@ -278,7 +314,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await syncConfig();
         browseMode.rescanActiveEditors();
         vscode.window.setStatusBarMessage(
-          `RsTrans: 目标语言已切换为 ${getTargetLanguageLabel(target)}`,
+          getMessages().targetLangPicker.switched(getTargetLanguageLabel(target)),
+          2500,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('rstrans.changeUiLanguage', async () => {
+      const picked = await selectUiLanguageInteractive();
+      if (picked) {
+        await updateUiLanguageSetting(picked);
+        statusBar.refresh();
+        sidebarView.refreshLocale();
+        markdownPreview.refreshLocale();
+        vscode.window.setStatusBarMessage(
+          getMessages().uiLangPicker.switched(getUiLanguageDisplayLabel(picked)),
           2500,
         );
       }
@@ -291,7 +340,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         docSync.ensureSynced(vscode.window.activeTextEditor.document);
       }
       vscode.window.setStatusBarMessage(
-        `RsTrans: 悬停翻译已${next ? '开启' : '关闭'}`,
+        getMessages().notifications.hoverToggled(next),
         2500,
       );
     }),
@@ -332,52 +381,55 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await clearApiKeyInteractive(context.secrets, syncConfig);
     }),
     vscode.commands.registerCommand('rstrans.resetCircuitBreakers', async () => {
+      const msg = getMessages().notifications;
       if (!rpc.isConnected()) {
-        vscode.window.showWarningMessage('RsTrans: 守护进程尚未就绪。');
+        vscode.window.showWarningMessage(msg.daemonNotReady);
         return;
       }
       try {
         await rpc.request(RpcMethods.PROVIDER_RESET_BREAKERS, {}, 10_000);
-        vscode.window.setStatusBarMessage('RsTrans: 已重置所有 Provider 熔断器。', 2500);
+        vscode.window.setStatusBarMessage(msg.breakersReset, 2500);
         browseMode.rescanActiveEditors();
       } catch (err) {
         vscode.window.showErrorMessage(
-          `RsTrans 重置熔断器失败: ${err instanceof Error ? err.message : String(err)}`,
+          msg.breakersResetFailed(err instanceof Error ? err.message : String(err)),
         );
       }
     }),
     vscode.commands.registerCommand('rstrans.clearCache', async () => {
+      const msg = getMessages().notifications;
       if (!rpc.isConnected()) {
-        vscode.window.showWarningMessage('RsTrans: 守护进程尚未就绪。');
+        vscode.window.showWarningMessage(msg.daemonNotReady);
         return;
       }
       try {
         await rpc.request(RpcMethods.CACHE_CLEAR, {}, 15_000);
-        vscode.window.showInformationMessage('RsTrans: 已清除翻译缓存。');
+        vscode.window.showInformationMessage(msg.cacheCleared);
       } catch (err) {
         vscode.window.showErrorMessage(
-          `RsTrans 清除缓存失败: ${err instanceof Error ? err.message : String(err)}`,
+          msg.cacheClearFailed(err instanceof Error ? err.message : String(err)),
         );
       }
     }),
     vscode.commands.registerCommand('rstrans.clearHistory', async () => {
+      const msg = getMessages().notifications;
       if (!rpc.isConnected()) {
-        vscode.window.showWarningMessage('RsTrans: 守护进程尚未就绪。');
+        vscode.window.showWarningMessage(msg.daemonNotReady);
         return;
       }
       try {
         await rpc.request(RpcMethods.HISTORY_CLEAR, {}, 10_000);
         await sidebarView.refreshHistory();
-        vscode.window.showInformationMessage('RsTrans: 已清空翻译历史。');
+        vscode.window.showInformationMessage(msg.historyCleared);
       } catch (err) {
         vscode.window.showErrorMessage(
-          `RsTrans 清空历史失败: ${err instanceof Error ? err.message : String(err)}`,
+          msg.historyClearFailed(err instanceof Error ? err.message : String(err)),
         );
       }
     }),
     vscode.commands.registerCommand('rstrans.restartDaemon', async () => {
       await rpc.restart();
-      vscode.window.setStatusBarMessage('RsTrans: 守护进程已重启。', 2500);
+      vscode.window.setStatusBarMessage(getMessages().notifications.daemonRestarted, 2500);
     }),
   );
 
@@ -390,9 +442,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error('extension', `Failed to start rstrans-daemon: ${msg}`);
-    vscode.window.showErrorMessage(
-      `RsTrans 守护进程启动失败: ${msg}。请检查 rstrans-daemon 二进制是否存在。`,
-    );
+    vscode.window.showErrorMessage(getMessages().notifications.daemonStartFailed(msg));
   }
 }
 

@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { sanitizeNonceBytes } from './helpers';
+import { getMessages, getUiLocale } from './i18n';
+import { buildSidebarWebviewStrings } from './i18nCore';
 import type { Logger } from './logger';
 import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
@@ -64,7 +66,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     allCooling: false,
     connected: false,
     sourceLang: 'auto',
-    targetLang: 'zh-CN',
+    targetLang: 'en',
   };
 
   constructor(
@@ -89,6 +91,18 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       this.statusState.targetLang = update.targetLang.trim();
     }
     this.postStatus();
+  }
+
+  refreshLocale(): void {
+    if (!this.view) {
+      return;
+    }
+    const locale = getUiLocale();
+    void this.view.webview.postMessage({
+      type: 'locale',
+      locale,
+      strings: buildSidebarWebviewStrings(locale),
+    });
   }
 
   private postStatus(): void {
@@ -164,7 +178,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     if (msg.type === 'ready') {
       const cfg = vscode.workspace.getConfiguration('rstrans');
       const sourceLang = cfg.get<string>('languages.source', 'auto');
-      const targetLang = cfg.get<string>('languages.target', 'zh-CN');
+      const targetLang = cfg.get<string>('languages.target', 'en');
       this.statusState.connected = this.rpc.isConnected();
       this.statusState.sourceLang = sourceLang;
       this.statusState.targetLang = targetLang;
@@ -180,7 +194,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
     if (msg.type === 'copy' && typeof msg.text === 'string') {
       await vscode.env.clipboard.writeText(msg.text);
-      vscode.window.setStatusBarMessage('RsTrans: 已复制译文。', 2000);
+      vscode.window.setStatusBarMessage(getMessages().sidebar.copied, 2000);
       return;
     }
 
@@ -191,7 +205,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           ? editor.document.getText(editor.selection).trim()
           : '';
       if (selected.length === 0) {
-        vscode.window.setStatusBarMessage('RsTrans: 当前编辑器未选中文本。', 2000);
+        vscode.window.setStatusBarMessage(getMessages().sidebar.noSelection, 2000);
         void this.view?.webview.postMessage({ type: 'selectionEmpty' });
         return;
       }
@@ -210,7 +224,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       }
       const editor = vscode.window.activeTextEditor;
       if (!editor) {
-        vscode.window.showWarningMessage('RsTrans: 未找到活动的编辑器窗口。');
+        vscode.window.showWarningMessage(getMessages().sidebar.noActiveEditor);
         return;
       }
       const applied = await editor.edit((builder) => {
@@ -221,7 +235,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         }
       });
       if (applied) {
-        vscode.window.setStatusBarMessage('RsTrans: 已将译文写回编辑器。', 2000);
+        vscode.window.setStatusBarMessage(getMessages().sidebar.inserted, 2000);
       }
       return;
     }
@@ -245,10 +259,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       try {
         await this.rpc.request(RpcMethods.HISTORY_CLEAR, {}, 10_000);
         await this.refreshHistory();
-        vscode.window.setStatusBarMessage('RsTrans: 已清空翻译历史。', 2500);
+        vscode.window.setStatusBarMessage(getMessages().sidebar.historyCleared, 2500);
       } catch (err) {
         vscode.window.showErrorMessage(
-          `RsTrans 清空历史失败: ${err instanceof Error ? err.message : String(err)}`,
+          getMessages().sidebar.historyClearFailed(
+            err instanceof Error ? err.message : String(err),
+          ),
         );
       }
       return;
@@ -272,7 +288,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       if (!this.rpc.isConnected()) {
         void this.view?.webview.postMessage({
           type: 'translateError',
-          error: '守护进程未就绪，请稍后重试。',
+          error: getMessages().sidebar.daemonNotReady,
         });
         return;
       }
@@ -284,7 +300,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       const params: TextTranslateRequest = {
         text,
         sourceLang: msg.sourceLang || 'auto',
-        targetLang: msg.targetLang || 'zh-CN',
+        targetLang: msg.targetLang || 'en',
         recordHistory: true,
       };
       const handle = this.rpc.requestWithHandle<TextTranslateResponse>(
@@ -324,14 +340,17 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
   private buildHtml(webview: vscode.Webview, nonce: string): string {
     const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+    const locale = getUiLocale();
+    const strings = buildSidebarWebviewStrings(locale);
+    const serializedStrings = JSON.stringify(strings).replace(/</g, '\\u003c');
 
     return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="${locale}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RsTrans 快译与历史</title>
+  <title>${strings.pageTitle}</title>
   <style>
     :root {
       --rs-field: var(--vscode-input-background, color-mix(in srgb, var(--vscode-editor-background) 88%, transparent));
@@ -878,7 +897,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 <body>
   <header class="top-bar">
     <span class="brand">RsTrans</span>
-    <button id="btnProviderPill" class="status-pill" type="button" title="打开 RsTrans 控制中心">
+    <button id="btnProviderPill" class="status-pill" type="button" title="${strings.providerPillTitle}">
       <span id="statusDot" class="status-dot"></span>
       <span id="providerLabel" class="status-label">G2</span>
     </button>
@@ -887,8 +906,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   <main class="workbench">
     <form id="translateForm" class="translator">
       <div class="lang-bar">
-        <select id="srcLang" aria-label="源语言">
-          <option value="auto">自动检测</option>
+        <select id="srcLang" aria-label="${strings.sourceLangAria}">
+          <option id="srcAutoOption" value="auto">${strings.autoDetect}</option>
           <option value="zh-CN">简体中文</option>
           <option value="zh-TW">繁體中文</option>
           <option value="en">English</option>
@@ -899,8 +918,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           <option value="es">Español</option>
           <option value="ru">Русский</option>
         </select>
-        <button id="btnSwap" class="swap-btn" type="button" title="互换源语言和目标语言" aria-label="互换语言">⇄</button>
-        <select id="dstLang" aria-label="目标语言">
+        <button id="btnSwap" class="swap-btn" type="button" title="${strings.swapTitle}" aria-label="${strings.swapAria}">⇄</button>
+        <select id="dstLang" aria-label="${strings.targetLangAria}">
           <option value="zh-CN">简体中文</option>
           <option value="zh-TW">繁體中文</option>
           <option value="en">English</option>
@@ -915,45 +934,45 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
       <div class="field-block">
         <div class="section-row">
-          <label class="section-label" for="inputText">原文</label>
+          <label id="sourceLabel" class="section-label" for="inputText">${strings.sourceLabel}</label>
           <div class="section-actions">
-            <button id="btnPullSelection" class="text-action" type="button">提取选中</button>
-            <button id="btnClearInput" class="text-action" type="button">清空</button>
+            <button id="btnPullSelection" class="text-action" type="button">${strings.pullSelection}</button>
+            <button id="btnClearInput" class="text-action" type="button">${strings.clearInput}</button>
           </div>
         </div>
-        <textarea id="inputText" rows="3" placeholder="输入文本或从编辑器提取选中内容..."></textarea>
+        <textarea id="inputText" rows="3" placeholder="${strings.inputPlaceholder}"></textarea>
         <div class="submit-row">
           <span class="shortcut-hint">Ctrl+Enter</span>
-          <button id="btnTranslate" class="btn-primary" type="submit">翻译</button>
+          <button id="btnTranslate" class="btn-primary" type="submit">${strings.translate}</button>
         </div>
       </div>
 
       <div class="result-block">
         <div class="section-row">
-          <span class="section-label">译文</span>
+          <span id="resultLabel" class="section-label">${strings.resultLabel}</span>
           <div class="section-actions">
-            <button id="btnInsert" class="text-action" type="button" title="写回当前编辑器选区" disabled>写回</button>
-            <button id="btnCopy" class="text-action" type="button" disabled>复制</button>
+            <button id="btnInsert" class="text-action" type="button" title="${strings.writeBackTitle}" disabled>${strings.writeBack}</button>
+            <button id="btnCopy" class="text-action" type="button" disabled>${strings.copy}</button>
           </div>
         </div>
-        <div id="resultText" class="result-text empty">译文将显示在这里</div>
+        <div id="resultText" class="result-text empty">${strings.resultPlaceholder}</div>
         <div id="resultMeta" class="result-meta"></div>
       </div>
     </form>
 
-    <section class="history-section" aria-label="翻译历史">
+    <section id="historySection" class="history-section" aria-label="${strings.historyAria}">
       <div class="section-row">
         <div class="history-title-group">
-          <span class="section-label">历史</span>
+          <span id="historyLabel" class="section-label">${strings.historyLabel}</span>
           <span id="historyCount" class="history-count">0</span>
         </div>
-        <button id="btnClearHistory" class="icon-action" type="button" title="清空历史记录" aria-label="清空历史记录" hidden>
+        <button id="btnClearHistory" class="icon-action" type="button" title="${strings.clearHistoryTitle}" aria-label="${strings.clearHistoryAria}" hidden>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/><path d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/></svg>
         </button>
       </div>
-      <input id="historySearch" class="search-input" type="search" placeholder="搜索历史..." aria-label="搜索翻译历史" />
+      <input id="historySearch" class="search-input" type="search" placeholder="${strings.historySearchPlaceholder}" aria-label="${strings.historySearchAria}" />
       <div id="historyList" class="history-list">
-        <div class="empty-tip">暂无历史记录</div>
+        <div class="empty-tip">${strings.historyEmpty}</div>
       </div>
     </section>
   </main>
@@ -961,30 +980,99 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   <script nonce="${nonce}">
     (() => {
       const vscode = acquireVsCodeApi();
+      let I18N = ${serializedStrings};
       const btnProviderPill = document.getElementById('btnProviderPill');
       const statusDot = document.getElementById('statusDot');
       const providerLabel = document.getElementById('providerLabel');
       const translateForm = document.getElementById('translateForm');
       const srcLang = document.getElementById('srcLang');
+      const srcAutoOption = document.getElementById('srcAutoOption');
       const dstLang = document.getElementById('dstLang');
       const btnSwap = document.getElementById('btnSwap');
+      const sourceLabel = document.getElementById('sourceLabel');
       const inputText = document.getElementById('inputText');
       const btnPullSelection = document.getElementById('btnPullSelection');
       const btnClearInput = document.getElementById('btnClearInput');
       const btnTranslate = document.getElementById('btnTranslate');
+      const resultLabel = document.getElementById('resultLabel');
       const btnInsert = document.getElementById('btnInsert');
       const btnCopy = document.getElementById('btnCopy');
       const resultText = document.getElementById('resultText');
       const resultMeta = document.getElementById('resultMeta');
+      const historySection = document.getElementById('historySection');
+      const historyLabel = document.getElementById('historyLabel');
       const historyCount = document.getElementById('historyCount');
       const btnClearHistory = document.getElementById('btnClearHistory');
       const historySearch = document.getElementById('historySearch');
       const historyList = document.getElementById('historyList');
 
       let lastTranslated = '';
+      let lastProviderId = '';
+      let lastResultState = 'placeholder';
+      let lastResultMetaInfo = null;
       let isTranslating = false;
       let searchTimer = null;
       const copyTimers = new WeakMap();
+
+      function applyLocale(nextLocale, nextStrings) {
+        I18N = nextStrings;
+        document.documentElement.lang = nextLocale;
+        document.title = I18N.pageTitle;
+        btnProviderPill.title = lastProviderId
+          ? I18N.providerPillTitleTemplate.replace('{id}', lastProviderId)
+          : I18N.providerPillTitle;
+        srcLang.setAttribute('aria-label', I18N.sourceLangAria);
+        srcAutoOption.textContent = I18N.autoDetect;
+        btnSwap.title = I18N.swapTitle;
+        btnSwap.setAttribute('aria-label', I18N.swapAria);
+        dstLang.setAttribute('aria-label', I18N.targetLangAria);
+        sourceLabel.textContent = I18N.sourceLabel;
+        btnPullSelection.textContent = I18N.pullSelection;
+        btnClearInput.textContent = I18N.clearInput;
+        inputText.placeholder = I18N.inputPlaceholder;
+        setTranslating(isTranslating);
+        resultLabel.textContent = I18N.resultLabel;
+        btnInsert.textContent = I18N.writeBack;
+        btnInsert.title = I18N.writeBackTitle;
+        if (!btnCopy.classList.contains('copied')) {
+          btnCopy.textContent = I18N.copy;
+        }
+        if (lastResultState === 'placeholder') {
+          resultText.textContent = I18N.resultPlaceholder;
+        } else if (lastResultState === 'translating') {
+          resultText.textContent = I18N.translating;
+        } else if (lastResultState === 'cancelled') {
+          resultText.textContent = I18N.cancelled;
+        }
+        if (lastResultMetaInfo) {
+          const cacheTag = lastResultMetaInfo.fromCache ? I18N.cacheSuffix : '';
+          setResultMeta(
+            lastResultMetaInfo.sourceLang +
+              ' → ' +
+              lastResultMetaInfo.targetLang +
+              ' · ' +
+              formatShortProvider(lastResultMetaInfo.providerId) +
+              cacheTag,
+          );
+        }
+        historySection.setAttribute('aria-label', I18N.historyAria);
+        historyLabel.textContent = I18N.historyLabel;
+        btnClearHistory.title = I18N.clearHistoryTitle;
+        btnClearHistory.setAttribute('aria-label', I18N.clearHistoryAria);
+        historySearch.placeholder = I18N.historySearchPlaceholder;
+        historySearch.setAttribute('aria-label', I18N.historySearchAria);
+        const emptyTip = historyList.querySelector(':scope > .empty-tip');
+        if (emptyTip) {
+          emptyTip.textContent = historySearch.value.trim()
+            ? I18N.historyNoMatches
+            : I18N.historyEmpty;
+        }
+        for (const copyBtn of historyList.querySelectorAll('.history-copy')) {
+          if (!copyBtn.classList.contains('copied')) {
+            copyBtn.textContent = I18N.copy;
+          }
+        }
+      }
 
       function formatShortProvider(id) {
         const raw = typeof id === 'string' ? id.trim() : '';
@@ -1015,8 +1103,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       function setTranslating(active) {
         isTranslating = active;
         btnTranslate.classList.toggle('is-cancelling', active);
-        btnTranslate.textContent = active ? '取消' : '翻译';
-        btnTranslate.setAttribute('aria-label', active ? '取消翻译' : '翻译');
+        btnTranslate.textContent = active ? I18N.cancel : I18N.translate;
+        btnTranslate.setAttribute('aria-label', active ? I18N.cancelAria : I18N.translate);
       }
 
       function setResultMeta(text) {
@@ -1033,10 +1121,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (prevTimer) {
           clearTimeout(prevTimer);
         }
-        btn.textContent = '已复制';
+        btn.textContent = I18N.copied;
         btn.classList.add('copied');
         const timer = setTimeout(() => {
-          btn.textContent = '复制';
+          btn.textContent = I18N.copy;
           btn.classList.remove('copied');
           copyTimers.delete(btn);
         }, 1400);
@@ -1047,8 +1135,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         const text = inputText.value.trim();
         if (!text) return;
         setTranslating(true);
+        lastResultState = 'translating';
+        lastResultMetaInfo = null;
         resultText.className = 'result-text empty';
-        resultText.textContent = '翻译中...';
+        resultText.textContent = I18N.translating;
         setResultMeta('');
         setResultActionsEnabled(false);
         vscode.postMessage({
@@ -1107,8 +1197,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         }
         inputText.value = '';
         lastTranslated = '';
+        lastResultState = 'placeholder';
+        lastResultMetaInfo = null;
         resultText.className = 'result-text empty';
-        resultText.textContent = '译文将显示在这里';
+        resultText.textContent = I18N.resultPlaceholder;
         setResultMeta('');
         setResultActionsEnabled(false);
         inputText.focus();
@@ -1149,7 +1241,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (list.length === 0) {
           const empty = document.createElement('div');
           empty.className = 'empty-tip';
-          empty.textContent = historySearch.value.trim() ? '无匹配的历史记录' : '暂无历史记录';
+          empty.textContent = historySearch.value.trim() ? I18N.historyNoMatches : I18N.historyEmpty;
           historyList.appendChild(empty);
           return;
         }
@@ -1186,6 +1278,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
             }
             inputText.value = item.sourceText;
             lastTranslated = item.translatedText;
+            lastResultState = 'result';
+            lastResultMetaInfo = null;
             resultText.className = 'result-text';
             resultText.textContent = item.translatedText;
             setResultMeta(metaLine);
@@ -1195,7 +1289,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           const copyBtn = document.createElement('button');
           copyBtn.className = 'text-action history-copy';
           copyBtn.type = 'button';
-          copyBtn.textContent = '复制';
+          copyBtn.textContent = I18N.copy;
           copyBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             vscode.postMessage({ type: 'copy', text: item.translatedText });
@@ -1212,6 +1306,11 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         const msg = event.data;
         if (!msg || typeof msg !== 'object') return;
 
+        if (msg.type === 'locale' && msg.strings) {
+          applyLocale(msg.locale || 'en', msg.strings);
+          return;
+        }
+
         if (msg.type === 'initLangs') {
           setSelectIfValid(srcLang, msg.sourceLang);
           setSelectIfValid(dstLang, msg.targetLang);
@@ -1220,8 +1319,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         if (msg.type === 'status') {
           if (msg.providerId) {
+            lastProviderId = msg.providerId;
             providerLabel.textContent = formatShortProvider(msg.providerId);
-            btnProviderPill.title = '打开 RsTrans 控制中心（当前: ' + msg.providerId + '）';
+            btnProviderPill.title = I18N.providerPillTitleTemplate.replace('{id}', msg.providerId);
           }
           if (!msg.connected) {
             statusDot.className = 'status-dot';
@@ -1251,12 +1351,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (msg.type === 'translateCancelled') {
           setTranslating(false);
           if (lastTranslated) {
+            lastResultState = 'result';
             resultText.className = 'result-text';
             resultText.textContent = lastTranslated;
             setResultActionsEnabled(true);
           } else {
+            lastResultState = 'cancelled';
+            lastResultMetaInfo = null;
             resultText.className = 'result-text empty';
-            resultText.textContent = '已取消翻译';
+            resultText.textContent = I18N.cancelled;
             setResultMeta('');
             setResultActionsEnabled(false);
           }
@@ -1266,9 +1369,16 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (msg.type === 'translateResult' && msg.result) {
           setTranslating(false);
           lastTranslated = msg.result.translatedText;
+          lastResultState = 'result';
+          lastResultMetaInfo = {
+            sourceLang: msg.result.detectedSourceLang,
+            targetLang: msg.result.targetLang,
+            providerId: msg.result.providerId,
+            fromCache: Boolean(msg.result.fromCache),
+          };
           resultText.className = 'result-text';
           resultText.textContent = lastTranslated;
-          const cacheTag = msg.result.fromCache ? ' · 缓存' : '';
+          const cacheTag = msg.result.fromCache ? I18N.cacheSuffix : '';
           setResultMeta(
             msg.result.detectedSourceLang +
               ' → ' +
@@ -1284,8 +1394,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (msg.type === 'translateError') {
           setTranslating(false);
           lastTranslated = '';
+          lastResultState = 'error';
+          lastResultMetaInfo = null;
           resultText.className = 'result-text error';
-          resultText.textContent = msg.error || '翻译失败';
+          resultText.textContent = msg.error || I18N.translationFailed;
           setResultMeta('');
           setResultActionsEnabled(false);
           return;

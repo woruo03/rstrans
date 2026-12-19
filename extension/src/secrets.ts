@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { getRawProviders } from './config';
+import { getMessages } from './i18n';
 
 async function pickSecretName(
   placeHolder: string,
@@ -13,9 +14,10 @@ async function pickSecretName(
     }
   }
 
+  const msg = getMessages().secrets;
   const items: vscode.QuickPickItem[] = Array.from(referenced).map((name) => ({
     label: name,
-    description: '当前 rstrans.providers 已引用',
+    description: msg.referencedDesc,
   }));
 
   if (items.length === 0 && !allowCustom) {
@@ -24,18 +26,18 @@ async function pickSecretName(
 
   if (allowCustom) {
     items.push({
-      label: '$(add) 输入自定义 Secret 名称...',
-      description: '例如 rstrans.deepseek 或 rstrans.openai',
+      label: msg.customSecretLabel,
+      description: msg.customSecretDesc,
       alwaysShow: true,
     });
   }
 
   if (items.length === 1 && allowCustom) {
     return vscode.window.showInputBox({
-      prompt: '请输入要保存的 Secret 名称（对应 provider.apiKeySecret）',
+      prompt: msg.customSecretPrompt,
       value: 'rstrans.deepseek',
-      placeHolder: '例如 rstrans.deepseek',
-      validateInput: (val) => (val.trim().length === 0 ? '名称不能为空' : null),
+      placeHolder: msg.customSecretPlaceholder,
+      validateInput: (val) => (val.trim().length === 0 ? msg.emptyNameError : null),
     });
   }
 
@@ -45,9 +47,9 @@ async function pickSecretName(
   }
   if (picked.label.startsWith('$(add)')) {
     return vscode.window.showInputBox({
-      prompt: '请输入 Secret 名称（对应 provider.apiKeySecret）',
-      placeHolder: '例如 rstrans.openai',
-      validateInput: (val) => (val.trim().length === 0 ? '名称不能为空' : null),
+      prompt: msg.promptSecretName,
+      placeHolder: msg.promptSecretPlaceholder,
+      validateInput: (val) => (val.trim().length === 0 ? msg.emptyNameError : null),
     });
   }
   return picked.label;
@@ -58,25 +60,25 @@ export async function setApiKeyInteractive(
   onChanged: () => Promise<void>,
   preselectedSecretName?: string,
 ): Promise<string | undefined> {
+  const msg = getMessages().secrets;
   const secretName =
-    preselectedSecretName?.trim() ||
-    (await pickSecretName('选择要设置 API Key 的 Secret 名称', true));
+    preselectedSecretName?.trim() || (await pickSecretName(msg.pickSetTitle, true));
   if (!secretName) {
     return undefined;
   }
 
   const key = await vscode.window.showInputBox({
-    prompt: `为 "${secretName}" 输入 API Key（将加密存储在 VS Code SecretStorage）`,
+    prompt: msg.apiKeyPrompt(secretName),
     password: true,
     ignoreFocusOut: true,
-    validateInput: (val) => (val.trim().length === 0 ? 'API Key 不能为空' : null),
+    validateInput: (val) => (val.trim().length === 0 ? msg.emptyApiKeyError : null),
   });
   if (!key) {
     return undefined;
   }
 
   await secrets.store(secretName, key.trim());
-  vscode.window.showInformationMessage(`RsTrans: 已安全保存 API Key (${secretName})。`);
+  vscode.window.showInformationMessage(msg.saved(secretName));
   await onChanged();
   return secretName;
 }
@@ -85,11 +87,12 @@ export async function clearApiKeyInteractive(
   secrets: vscode.SecretStorage,
   onChanged: () => Promise<void>,
 ): Promise<void> {
-  const secretName = await pickSecretName('选择要清除的 API Key Secret 名称', true);
+  const msg = getMessages().secrets;
+  const secretName = await pickSecretName(msg.pickClearTitle, true);
   if (!secretName) {
     return;
   }
   await secrets.delete(secretName);
-  vscode.window.showInformationMessage(`RsTrans: 已清除 API Key (${secretName})。`);
+  vscode.window.showInformationMessage(msg.cleared(secretName));
   await onChanged();
 }

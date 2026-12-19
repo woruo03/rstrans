@@ -76,8 +76,8 @@ mod tests {
         assert_eq!(cfg.providers[0].r#type, ProviderType::Google2);
         assert!(cfg.providers[0].enabled);
         assert_eq!(cfg.languages.source, "auto");
-        assert_eq!(cfg.languages.target, "zh-CN");
-        assert_eq!(cfg.languages.secondary, "en");
+        assert_eq!(cfg.languages.target, "en");
+        assert_eq!(cfg.languages.secondary, "zh-CN");
         assert_eq!(cfg.edit_assist.var_name_styles.len(), 5);
     }
 

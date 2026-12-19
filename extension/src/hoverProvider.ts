@@ -7,6 +7,7 @@ import {
   isSupportedDocumentScheme,
   makeHoverLockKey,
 } from './helpers';
+import { getMessages } from './i18n';
 import type { Logger } from './logger';
 import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
@@ -217,7 +218,8 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
 
     // 8. Build MarkdownString according to targetKind & displayMode.
     const md = new vscode.MarkdownString(undefined, true);
-    const cacheTag = response.fromCache ? ' · 缓存' : '';
+    const hoverMsg = getMessages().hover;
+    const cacheTag = response.fromCache ? hoverMsg.cacheSuffix : '';
     const translated = formatMarkdownHardBreaks(response.translatedText.trim());
 
     if (response.targetKind === 'lsp' || response.targetKind === 'diagnostic') {
@@ -249,7 +251,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
           version: document.version,
         });
         const args = encodeURIComponent(JSON.stringify([replaceHandle]));
-        footerParts.push(`[一键替换](command:rstrans.replaceFromHover?${args})`);
+        footerParts.push(`[${hoverMsg.replaceAction}](command:rstrans.replaceFromHover?${args})`);
         md.isTrusted = { enabledCommands: ['rstrans.replaceFromHover'] };
       }
       md.appendMarkdown(`\n\n---\n${footerParts.join(' · ')}`);

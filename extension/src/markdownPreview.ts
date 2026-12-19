@@ -6,6 +6,8 @@ import {
 } from './config';
 import type { DocSyncManager } from './docSync';
 import { sanitizeNonceBytes, ScrollSyncLock } from './helpers';
+import { getMessages, getUiLocale } from './i18n';
+import { buildMarkdownWebviewStrings } from './i18nCore';
 import type { Logger } from './logger';
 import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
@@ -76,7 +78,9 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           this.cancelPending();
           this.activeUri = editor.document.uri.toString();
           this.knownBlockHashes = [];
-          this.panel.title = `RsTrans 预览: ${getBaseName(editor.document.fileName)}`;
+          this.panel.title = getMessages().markdownPreview.panelTitle(
+            getBaseName(editor.document.fileName),
+          );
           this.scheduleRender(true);
         }
       }),
@@ -87,10 +91,31 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     return this.panel !== null && this.activeUri === uri;
   }
 
+  refreshLocale(): void {
+    if (!this.panel) {
+      return;
+    }
+    const locale = getUiLocale();
+    if (this.activeUri) {
+      const doc = vscode.workspace.textDocuments.find(
+        (d) => d.uri.toString() === this.activeUri,
+      );
+      if (doc) {
+        this.panel.title = getMessages().markdownPreview.panelTitle(getBaseName(doc.fileName));
+      }
+    }
+    void this.panel.webview.postMessage({
+      type: 'locale',
+      locale,
+      strings: buildMarkdownWebviewStrings(locale),
+    });
+  }
+
   async open(): Promise<void> {
+    const msg = getMessages().markdownPreview;
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.document.languageId !== 'markdown') {
-      vscode.window.showWarningMessage('RsTrans: 请先打开一个 Markdown 文件。');
+      vscode.window.showWarningMessage(msg.openMarkdownFirst);
       return;
     }
 
@@ -99,7 +124,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     this.knownBlockHashes = [];
 
     if (this.panel) {
-      this.panel.title = `RsTrans 预览: ${getBaseName(editor.document.fileName)}`;
+      this.panel.title = msg.panelTitle(getBaseName(editor.document.fileName));
       this.panel.reveal(vscode.ViewColumn.Beside, true);
       void this.panel.webview.postMessage({ type: 'setMode', mode: this.viewMode });
       this.scheduleRender(true);
@@ -109,7 +134,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     this.webviewReady = false;
     this.panel = vscode.window.createWebviewPanel(
       'rstransMarkdownPreview',
-      `RsTrans 预览: ${getBaseName(editor.document.fileName)}`,
+      msg.panelTitle(getBaseName(editor.document.fileName)),
       vscode.ViewColumn.Beside,
       {
         enableScripts: true,
@@ -220,7 +245,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     if (!this.rpc.isConnected()) {
       void this.panel.webview.postMessage({
         type: 'status',
-        text: '守护进程未连接，请稍候或执行“重启守护进程”。',
+        text: getMessages().markdownPreview.daemonDisconnected,
       });
       return;
     }
@@ -250,7 +275,10 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       knownBlockHashes: this.knownBlockHashes,
     };
 
-    void this.panel.webview.postMessage({ type: 'status', text: '正在渲染...' });
+    void this.panel.webview.postMessage({
+      type: 'status',
+      text: getMessages().markdownPreview.rendering,
+    });
     const handle = this.rpc.requestWithHandle<MarkdownRenderResponse>(
       RpcMethods.MARKDOWN_RENDER,
       params,
@@ -282,7 +310,9 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       this.logger.warn('markdown', `Markdown render failed: ${String(err)}`);
       void this.panel?.webview.postMessage({
         type: 'status',
-        text: `渲染失败: ${err instanceof Error ? err.message : String(err)}`,
+        text: getMessages().markdownPreview.renderFailed(
+          err instanceof Error ? err.message : String(err),
+        ),
       });
     } finally {
       if (this.inFlightCancel === handle.cancel) {
@@ -304,14 +334,17 @@ export class MarkdownPreviewManager implements vscode.Disposable {
 
   private buildHtml(webview: vscode.Webview, nonce: string): string {
     const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data: https:;`;
+    const locale = getUiLocale();
+    const strings = buildMarkdownWebviewStrings(locale);
+    const serializedStrings = JSON.stringify(strings).replace(/</g, '\\u003c');
 
     return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="${locale}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RsTrans Markdown 预览</title>
+  <title>${strings.pageTitle}</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -547,29 +580,55 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   <header class="toolbar-shell">
     <div class="toolbar">
       <div class="toolbar-actions">
-        <div class="segmented" role="group" aria-label="预览视图">
-          <button id="btnBilingual" class="seg-btn" type="button" aria-pressed="false">双语对照</button>
-          <button id="btnReplace" class="seg-btn" type="button" aria-pressed="false">仅看译文</button>
+        <div id="toolbarGroup" class="segmented" role="group" aria-label="${strings.toolbarAria}">
+          <button id="btnBilingual" class="seg-btn" type="button" aria-pressed="false">${strings.bilingual}</button>
+          <button id="btnReplace" class="seg-btn" type="button" aria-pressed="false">${strings.translationOnly}</button>
         </div>
-        <button id="btnRefresh" class="toolbar-btn" type="button" title="强制重新渲染">刷新</button>
+        <button id="btnRefresh" class="toolbar-btn" type="button" title="${strings.refreshTitle}">${strings.refresh}</button>
       </div>
-      <span id="status" class="status">准备就绪</span>
+      <span id="status" class="status">${strings.ready}</span>
     </div>
   </header>
   <main id="content">
-    <p class="empty">正在等待 RsTrans 守护进程渲染 Markdown...</p>
+    <p class="empty">${strings.waiting}</p>
   </main>
   <script nonce="${nonce}">
     (() => {
       const vscode = acquireVsCodeApi();
+      let I18N = ${serializedStrings};
       const contentEl = document.getElementById('content');
       const statusEl = document.getElementById('status');
+      const toolbarGroup = document.getElementById('toolbarGroup');
       const btnBilingual = document.getElementById('btnBilingual');
       const btnReplace = document.getElementById('btnReplace');
       const btnRefresh = document.getElementById('btnRefresh');
 
       const htmlByHash = new Map();
       let suppressScrollUntil = 0;
+      let lastStats = null;
+      let hasPatched = false;
+      let hasBlocks = false;
+
+      function applyLocale(nextLocale, nextStrings) {
+        I18N = nextStrings;
+        document.documentElement.lang = nextLocale;
+        document.title = I18N.pageTitle;
+        toolbarGroup.setAttribute('aria-label', I18N.toolbarAria);
+        btnBilingual.textContent = I18N.bilingual;
+        btnReplace.textContent = I18N.translationOnly;
+        btnRefresh.textContent = I18N.refresh;
+        btnRefresh.title = I18N.refreshTitle;
+        const emptyEl = contentEl.querySelector(':scope > p.empty');
+        if (emptyEl) {
+          emptyEl.textContent = hasPatched && !hasBlocks ? I18N.emptyDoc : I18N.waiting;
+        }
+        if (lastStats) {
+          statusEl.textContent =
+            I18N.cacheStatsPrefix + lastStats.cacheHits + I18N.translatedStatsPrefix + lastStats.networkTranslated;
+        } else {
+          statusEl.textContent = I18N.ready;
+        }
+      }
 
       function setModeButtons(mode) {
         const isBilingual = mode === 'bilingual';
@@ -642,13 +701,20 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           }
         }
 
+        hasPatched = true;
+        hasBlocks = patches.length > 0;
         if (patches.length === 0) {
           const empty = document.createElement('p');
           empty.className = 'empty';
-          empty.textContent = '当前文档为空。';
+          empty.textContent = I18N.emptyDoc;
           contentEl.appendChild(empty);
         }
-        statusEl.textContent = '缓存 ' + payload.cacheHits + ' · 翻译 ' + payload.networkTranslated;
+        lastStats = {
+          cacheHits: payload.cacheHits,
+          networkTranslated: payload.networkTranslated,
+        };
+        statusEl.textContent =
+          I18N.cacheStatsPrefix + payload.cacheHits + I18N.translatedStatsPrefix + payload.networkTranslated;
       }
 
       let scrollTimer = null;
@@ -678,6 +744,10 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       window.addEventListener('message', (event) => {
         const msg = event.data;
         if (!msg || typeof msg !== 'object') {
+          return;
+        }
+        if (msg.type === 'locale' && msg.strings) {
+          applyLocale(msg.locale || 'en', msg.strings);
           return;
         }
         if (msg.type === 'setMode') {

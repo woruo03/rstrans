@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/types.ts", "src/helpers.ts", "test/helpers.test.ts"]
+  "include": ["src/types.ts", "src/i18nCore.ts", "src/helpers.ts", "test/helpers.test.ts"]
 }

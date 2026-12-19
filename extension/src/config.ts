@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import { cloneProvider, sanitizeProviders } from './helpers';
+import { getMessages, getUiLocale } from './i18n';
+import { getShortTargetLanguageLabelForLocale } from './i18nCore';
 import {
   DEFAULT_VAR_NAME_STYLES,
   type HoverDisplayMode,
@@ -26,32 +28,21 @@ export const TARGET_LANGUAGES: ReadonlyArray<readonly [string, string]> = [
 
 const TARGET_LANGUAGE_MAP = new Map<string, string>(TARGET_LANGUAGES);
 
-const SHORT_TARGET_LANGUAGE_MAP = new Map<string, string>([
-  ['zh-CN', '中'],
-  ['zh-TW', '繁'],
-  ['en', 'EN'],
-  ['ja', '日'],
-  ['ko', '韩'],
-  ['fr', 'FR'],
-  ['de', 'DE'],
-  ['es', 'ES'],
-  ['ru', 'RU'],
-]);
-
 export function getTargetLanguageLabel(code: string): string {
   return TARGET_LANGUAGE_MAP.get(code) ?? code;
 }
 
 export function getShortTargetLanguageLabel(code: string): string {
-  return SHORT_TARGET_LANGUAGE_MAP.get(code) ?? code.toUpperCase();
+  return getShortTargetLanguageLabelForLocale(code, getUiLocale());
 }
 
 export async function selectTargetLanguageInteractive(): Promise<string | undefined> {
   const current = getTargetLanguage();
+  const msg = getMessages().targetLangPicker;
   const items: vscode.QuickPickItem[] = TARGET_LANGUAGES.map(([code, label]) => ({
     label,
     description: code,
-    detail: code === current ? '当前目标语言' : undefined,
+    detail: code === current ? msg.currentDetail : undefined,
   }));
 
   const currentIdx = items.findIndex((i) => i.description === current);
@@ -63,15 +54,15 @@ export async function selectTargetLanguageInteractive(): Promise<string | undefi
   return await new Promise<string | undefined>((resolve) => {
     const qp = vscode.window.createQuickPick();
     qp.items = items;
-    qp.placeholder = '选择翻译目标语言';
+    qp.placeholder = msg.placeholder;
 
     const switchProviderBtn: vscode.QuickInputButton = {
       iconPath: new vscode.ThemeIcon('sync'),
-      tooltip: '管理 / 切换翻译引擎',
+      tooltip: msg.manageProvidersTooltip,
     };
     const settingsBtn: vscode.QuickInputButton = {
       iconPath: new vscode.ThemeIcon('settings-gear'),
-      tooltip: '打开 RsTrans 设置',
+      tooltip: msg.openSettingsTooltip,
     };
     qp.buttons = [switchProviderBtn, settingsBtn];
 
@@ -177,8 +168,8 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
     providers,
     languages: {
       source: cfg.get<string>('languages.source', 'auto'),
-      target: cfg.get<string>('languages.target', 'zh-CN'),
-      secondary: cfg.get<string>('languages.secondary', 'en'),
+      target: cfg.get<string>('languages.target', 'en'),
+      secondary: cfg.get<string>('languages.secondary', 'zh-CN'),
       skipIfTargetLang: cfg.get<boolean>('languages.skipIfTargetLang', true),
     },
     network: {
@@ -286,7 +277,7 @@ export async function updateMarkdownDefaultViewMode(mode: MarkdownViewMode): Pro
 }
 
 export function getTargetLanguage(): string {
-  return vscode.workspace.getConfiguration(SECTION).get<string>('languages.target', 'zh-CN');
+  return vscode.workspace.getConfiguration(SECTION).get<string>('languages.target', 'en');
 }
 
 export function getHoverEnabled(): boolean {

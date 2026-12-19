@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { NdjsonLineBuffer } from './helpers';
+import { getMessages } from './i18n';
 import type { Logger } from './logger';
 import {
   JSONRPC_VERSION,
@@ -98,7 +99,7 @@ export class RpcClient implements vscode.Disposable {
 
     const binary = this.resolveBinaryPath();
     if (!binary) {
-      const msg = '未找到 rstrans-daemon 可执行文件（已检查 bin/<platform>-<arch>/ 及 ../target/{release,debug}/）。';
+      const msg = getMessages().notifications.daemonBinaryMissing;
       this.options.logger.error('rpc', msg);
       this.setConnected(false);
       return;
@@ -411,7 +412,7 @@ export class RpcClient implements vscode.Disposable {
     if (this.restartCount >= MAX_RESTART_ATTEMPTS) {
       this.options.logger.error(
         'rpc',
-        `Daemon crashed ${MAX_RESTART_ATTEMPTS} times; giving up auto-restart. Use "RsTrans: 重启守护进程" to retry.`,
+        getMessages().notifications.daemonCrashedGiveUp(MAX_RESTART_ATTEMPTS),
       );
       return;
     }

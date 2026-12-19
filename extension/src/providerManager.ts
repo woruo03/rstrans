@@ -7,6 +7,7 @@ import {
   removeProvider,
   toggleProviderEnabled,
 } from './helpers';
+import { getMessages, type UiMessages } from './i18n';
 import type { RpcClient } from './rpcClient';
 import { setApiKeyInteractive } from './secrets';
 import {
@@ -21,84 +22,86 @@ interface ProviderPreset {
   create: () => Promise<ProviderConfig | undefined>;
 }
 
-const PRESETS: readonly ProviderPreset[] = [
-  {
-    label: 'Google2',
-    description: 'Google 翻译 v2（免费，无需 API Key）',
-    create: async () => ({ id: 'google2', type: 'google2', enabled: true }),
-  },
-  {
-    label: 'Google',
-    description: 'Google 翻译标准接口（免费，无需 API Key）',
-    create: async () => ({ id: 'google', type: 'google', enabled: true }),
-  },
-  {
-    label: 'Bing',
-    description: 'Microsoft Bing 翻译（免费，无需 API Key）',
-    create: async () => ({ id: 'bing', type: 'bing', enabled: true }),
-  },
-  {
-    label: 'DeepSeek',
-    description: 'DeepSeek API（OpenAI 兼容，使用 SecretStorage 保存 Key）',
-    create: async () => {
-      const model = await vscode.window.showInputBox({
-        prompt: 'DeepSeek 模型名称',
-        value: 'deepseek-chat',
-        validateInput: (v) => (v.trim().length === 0 ? '不能为空' : null),
-      });
-      if (!model) {
-        return undefined;
-      }
-      return {
-        id: 'deepseek',
-        type: 'openaiCompatible',
-        enabled: true,
-        baseUrl: 'https://api.deepseek.com/v1',
-        model: model.trim(),
-        apiKeySecret: 'rstrans.deepseek',
-      };
+function getProviderPresets(msg: UiMessages['providerManager']): readonly ProviderPreset[] {
+  return [
+    {
+      label: 'Google2',
+      description: msg.presetGoogle2Desc,
+      create: async () => ({ id: 'google2', type: 'google2', enabled: true }),
     },
-  },
-  {
-    label: 'OpenAI-Compatible',
-    description: '自定义 OpenAI 兼容接口（Base URL / 模型 / SecretStorage Key）',
-    create: async () => {
-      const id = await vscode.window.showInputBox({
-        prompt: 'Provider 实例 ID',
-        value: 'openai',
-        validateInput: (v) => (v.trim().length === 0 ? '不能为空' : null),
-      });
-      if (!id) {
-        return undefined;
-      }
-      const baseUrl = await vscode.window.showInputBox({
-        prompt: 'OpenAI 兼容 Base URL',
-        value: 'https://api.openai.com/v1',
-        validateInput: (v) => (v.trim().length === 0 ? '不能为空' : null),
-      });
-      if (!baseUrl) {
-        return undefined;
-      }
-      const model = await vscode.window.showInputBox({
-        prompt: '模型名称',
-        value: 'gpt-4o-mini',
-        validateInput: (v) => (v.trim().length === 0 ? '不能为空' : null),
-      });
-      if (!model) {
-        return undefined;
-      }
-      const secretName = `rstrans.${id.trim()}`;
-      return {
-        id: id.trim(),
-        type: 'openaiCompatible',
-        enabled: true,
-        baseUrl: baseUrl.trim(),
-        model: model.trim(),
-        apiKeySecret: secretName,
-      };
+    {
+      label: 'Google',
+      description: msg.presetGoogleDesc,
+      create: async () => ({ id: 'google', type: 'google', enabled: true }),
     },
-  },
-];
+    {
+      label: 'Bing',
+      description: msg.presetBingDesc,
+      create: async () => ({ id: 'bing', type: 'bing', enabled: true }),
+    },
+    {
+      label: 'DeepSeek',
+      description: msg.presetDeepSeekDesc,
+      create: async () => {
+        const model = await vscode.window.showInputBox({
+          prompt: msg.presetDeepSeekModelPrompt,
+          value: 'deepseek-chat',
+          validateInput: (v) => (v.trim().length === 0 ? msg.emptyError : null),
+        });
+        if (!model) {
+          return undefined;
+        }
+        return {
+          id: 'deepseek',
+          type: 'openaiCompatible',
+          enabled: true,
+          baseUrl: 'https://api.deepseek.com/v1',
+          model: model.trim(),
+          apiKeySecret: 'rstrans.deepseek',
+        };
+      },
+    },
+    {
+      label: 'OpenAI-Compatible',
+      description: msg.presetCustomDesc,
+      create: async () => {
+        const id = await vscode.window.showInputBox({
+          prompt: msg.presetCustomIdPrompt,
+          value: 'openai',
+          validateInput: (v) => (v.trim().length === 0 ? msg.emptyError : null),
+        });
+        if (!id) {
+          return undefined;
+        }
+        const baseUrl = await vscode.window.showInputBox({
+          prompt: msg.presetCustomBaseUrlPrompt,
+          value: 'https://api.openai.com/v1',
+          validateInput: (v) => (v.trim().length === 0 ? msg.emptyError : null),
+        });
+        if (!baseUrl) {
+          return undefined;
+        }
+        const model = await vscode.window.showInputBox({
+          prompt: msg.presetCustomModelPrompt,
+          value: 'gpt-4o-mini',
+          validateInput: (v) => (v.trim().length === 0 ? msg.emptyError : null),
+        });
+        if (!model) {
+          return undefined;
+        }
+        const secretName = `rstrans.${id.trim()}`;
+        return {
+          id: id.trim(),
+          type: 'openaiCompatible',
+          enabled: true,
+          baseUrl: baseUrl.trim(),
+          model: model.trim(),
+          apiKeySecret: secretName,
+        };
+      },
+    },
+  ];
+}
 
 export async function manageProviders(
   secrets: vscode.SecretStorage,
@@ -106,6 +109,7 @@ export async function manageProviders(
   syncConfig: () => Promise<void>,
 ): Promise<void> {
   while (true) {
+    const msg = getMessages().providerManager;
     const providers = getRawProviders();
     const items: (vscode.QuickPickItem & { action: string; id?: string })[] = providers.map(
       (p, idx) => {
@@ -124,7 +128,7 @@ export async function manageProviders(
             ? `SecretStorage: ${p.apiKeySecret}`
             : p.apiKeyEnv
               ? `Env: ${p.apiKeyEnv}`
-              : '无需 API Key',
+              : msg.noApiKeyNeeded,
           action: 'edit',
           id: p.id,
         };
@@ -133,35 +137,36 @@ export async function manageProviders(
 
     items.push(
       {
-        label: '$(add) 添加引擎（预设）',
+        label: msg.addPresetLabel,
         description: 'Google2 / Google / Bing / DeepSeek / OpenAI-Compatible',
         action: 'add',
         alwaysShow: true,
       },
       {
-        label: '$(plug) 测试所有已启用 Provider 连通性',
+        label: msg.testAllLabel,
         action: 'test',
         alwaysShow: true,
       },
       {
-        label: '$(json) 在 settings.json 中编辑 rstrans.providers',
+        label: msg.editSettingsJsonLabel,
         action: 'openSettings',
         alwaysShow: true,
       },
     );
 
     const picked = await vscode.window.showQuickPick(items, {
-      title: 'RsTrans: 管理翻译 Provider（严格按顺序路由与降级）',
-      placeHolder: '选择 Provider 进行调整，或添加新预设',
+      title: msg.manageTitle,
+      placeHolder: msg.managePlaceholder,
     });
     if (!picked) {
       return;
     }
 
     if (picked.action === 'add') {
+      const presets = getProviderPresets(msg);
       const presetPick = await vscode.window.showQuickPick(
-        PRESETS.map((p) => ({ label: p.label, description: p.description, preset: p })),
-        { title: '选择要添加的 Provider 预设' },
+        presets.map((p) => ({ label: p.label, description: p.description, preset: p })),
+        { title: msg.choosePresetTitle },
       );
       if (!presetPick) {
         continue;
@@ -175,11 +180,11 @@ export async function manageProviders(
       const addedEntry = updated[updated.length - 1];
       if (addedEntry.apiKeySecret) {
         const answer = await vscode.window.showInformationMessage(
-          `已添加 Provider "${addedEntry.id}"。是否现在设置其 API Key (${addedEntry.apiKeySecret})？`,
-          '立即设置',
-          '稍后',
+          msg.promptSetApiKey(addedEntry.id, addedEntry.apiKeySecret),
+          msg.setNow,
+          msg.later,
         );
-        if (answer === '立即设置') {
+        if (answer === msg.setNow) {
           await setApiKeyInteractive(secrets, syncConfig, addedEntry.apiKeySecret);
           continue;
         }
@@ -206,27 +211,28 @@ export async function manageProviders(
       const idx = providers.findIndex((p) => p.id === picked.id);
       const actions: (vscode.QuickPickItem & { op: string })[] = [
         {
-          label: target.enabled ? '$(circle-slash) 禁用' : '$(check) 启用',
+          label: target.enabled ? msg.disableLabel : msg.enableLabel,
           op: 'toggle',
         },
       ];
       if (idx > 0) {
-        actions.push({ label: '$(arrow-up) 上移（提高优先级）', op: 'up' });
+        actions.push({ label: msg.moveUpLabel, op: 'up' });
       }
       if (idx < providers.length - 1) {
-        actions.push({ label: '$(arrow-down) 下移（降低优先级）', op: 'down' });
+        actions.push({ label: msg.moveDownLabel, op: 'down' });
       }
       if (target.apiKeySecret) {
         actions.push({
-          label: `$(key) 设置 API Key (${target.apiKeySecret})`,
+          label: msg.setApiKeyLabel(target.apiKeySecret),
           op: 'setKey',
         });
       }
-      actions.push({ label: '$(trash) 移除此 Provider', op: 'remove' });
+      actions.push({ label: msg.removeLabel, op: 'remove' });
 
       const displayName = formatProviderDisplayName(target.id, target.type);
+      const displayWithId = `${displayName}${displayName.toLowerCase() !== target.id.toLowerCase() ? ` (${target.id})` : ''}`;
       const opPick = await vscode.window.showQuickPick(actions, {
-        title: `管理翻译引擎: ${displayName}${displayName.toLowerCase() !== target.id.toLowerCase() ? ` (${target.id})` : ''}`,
+        title: msg.itemTitle(displayWithId),
       });
       if (!opPick) {
         continue;
@@ -245,9 +251,7 @@ export async function manageProviders(
         const next = removeProvider(providers, target.id);
         await updateProviders(next);
         if (next.length === 0) {
-          vscode.window.showInformationMessage(
-            'RsTrans: 翻译引擎列表已清空；默认将回退为单个 Google2。',
-          );
+          vscode.window.showInformationMessage(msg.emptyListFallback);
         }
         await syncConfig();
       } else if (opPick.op === 'setKey' && target.apiKeySecret) {
@@ -258,8 +262,9 @@ export async function manageProviders(
 }
 
 export async function testProviders(rpc: RpcClient): Promise<void> {
+  const msg = getMessages().providerManager;
   if (!rpc.isConnected()) {
-    vscode.window.showWarningMessage('RsTrans: 守护进程尚未就绪。');
+    vscode.window.showWarningMessage(msg.daemonNotReady);
     return;
   }
 
@@ -267,28 +272,28 @@ export async function testProviders(rpc: RpcClient): Promise<void> {
     const res = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: 'RsTrans: 正在测试翻译 Provider 连通性...',
+        title: msg.testingTitle,
       },
       () => rpc.request<ProviderTestResponse>(RpcMethods.PROVIDER_TEST, {}, 30_000),
     );
 
     if (res.results.length === 0) {
-      vscode.window.showInformationMessage('RsTrans: 当前没有可测试的已启用 Provider。');
+      vscode.window.showInformationMessage(msg.noEnabledProviders);
       return;
     }
 
     const items = res.results.map((r) => ({
       label: `${r.ok ? '$(check)' : '$(error)'} ${r.id} (${r.latencyMs}ms)`,
-      description: r.ok ? r.sampleTranslation ?? '连接正常' : r.error ?? '请求失败',
+      description: r.ok ? r.sampleTranslation ?? msg.okFallback : r.error ?? msg.failedFallback,
     }));
 
     await vscode.window.showQuickPick(items, {
-      title: 'RsTrans: Provider 连通性测试结果',
-      placeHolder: '按 Esc 关闭',
+      title: msg.testResultTitle,
+      placeHolder: msg.escToClose,
     });
   } catch (err) {
     vscode.window.showErrorMessage(
-      `RsTrans Provider 测试失败: ${err instanceof Error ? err.message : String(err)}`,
+      msg.testFailed(err instanceof Error ? err.message : String(err)),
     );
   }
 }

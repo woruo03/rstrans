@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { updateBrowseRememberedUris } from './config';
 import type { DocSyncManager } from './docSync';
 import { formatMarkdownHardBreaks, isSupportedDocumentScheme } from './helpers';
+import { getMessages } from './i18n';
 import type { Logger } from './logger';
 import type { CodeLensLineItem, PlaceholderCodeLensProvider } from './placeholderCodeLens';
 import { JsonRpcError, type RpcClient } from './rpcClient';
@@ -241,7 +242,7 @@ export class BrowseModeController implements vscode.Disposable {
     }
     const uri = editor.document.uri.toString();
     if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage('RsTrans: 注释下行对照仅支持本地文件或未保存文档。');
+      vscode.window.showWarningMessage(getMessages().browseMode.unsupportedScheme);
       return;
     }
     if (!this.states.has(uri)) {
@@ -269,7 +270,7 @@ export class BrowseModeController implements vscode.Disposable {
     }
     const uri = editor.document.uri.toString();
     if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage('RsTrans: 注释下行对照仅支持本地文件或未保存文档。');
+      vscode.window.showWarningMessage(getMessages().browseMode.unsupportedScheme);
       return;
     }
 
@@ -521,8 +522,9 @@ export class BrowseModeController implements vscode.Disposable {
         } else {
           if (!fallbackHover) {
             const formattedFull = formatMarkdownHardBreaks(comment.fullTranslation);
+            const browseMsg = getMessages().browseMode;
             fallbackHover = new vscode.MarkdownString(
-              `**原文 / 译文** (*${comment.providerId}${comment.fromCache ? ' · 缓存' : ''}*)\n\n${formattedFull}`,
+              `**${browseMsg.tooltipHeader}** (*${comment.providerId}${comment.fromCache ? browseMsg.cacheSuffix : ''}*)\n\n${formattedFull}`,
             );
           }
           const docLine = editor.document.lineAt(line.line);

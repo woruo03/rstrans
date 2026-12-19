@@ -2,6 +2,7 @@
  * Pure, testable helper functions with zero VS Code runtime dependency.
  */
 
+import { MESSAGES, type UiLocale } from './i18nCore';
 import {
   DEFAULT_PROVIDERS,
   type LogLevel,
@@ -409,6 +410,7 @@ export interface StatusBarDisplay {
 }
 
 export interface FormatStatusBarOptions {
+  locale?: UiLocale;
   targetLang?: string;
   targetLangLabel: string;
   targetLangShort: string;
@@ -429,17 +431,19 @@ function truncateErrorSnippet(raw: string, maxLen = 64): string {
 }
 
 export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDisplay {
+  const locale: UiLocale = options.locale ?? 'en';
+  const msg = MESSAGES[locale].statusBar;
   const headerLine = `**RsTrans** · ${options.targetLangLabel}`;
-  const switchLine = `$(comment) 悬停 ${options.hoverEnabled ? '开' : '关'} &nbsp;·&nbsp; $(split-vertical) 下行对照 ${options.browseActive ? '开' : '关'}`;
+  const switchLine = `$(comment) ${msg.hoverLabel} ${options.hoverEnabled ? msg.on : msg.off} &nbsp;·&nbsp; $(split-vertical) ${msg.browseLabel} ${options.browseActive ? msg.on : msg.off}`;
 
   if (!options.daemonConnected) {
     const tooltipMarkdown = [
       headerLine,
       switchLine,
       '---',
-      '$(sync~spin) 守护进程连接中…',
+      `$(sync~spin) ${msg.connecting}`,
       '---',
-      '[控制中心](command:rstrans.openControlCenter) · [重启守护进程](command:rstrans.restartDaemon) · [设置](command:rstrans.openSettings)',
+      `[${msg.linkControlCenter}](command:rstrans.openControlCenter) · [${msg.linkRestartDaemon}](command:rstrans.restartDaemon) · [${msg.linkSettings}](command:rstrans.openSettings)`,
     ].join('\n\n');
 
     return {
@@ -472,7 +476,7 @@ export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDispl
   let text: string;
   let isCooling = false;
   if (isAllCooling) {
-    text = `$(warning) 冷却 ${remaining}s`;
+    text = `$(warning) ${msg.cooling} ${remaining}s`;
     isCooling = true;
   } else if (isActiveCooling) {
     text = `$(warning) ${shortProvider} ${remaining}s`;
@@ -482,6 +486,7 @@ export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDispl
   }
 
   const tooltipMarkdown = buildProviderTooltipMarkdown({
+    locale,
     headerLine,
     switchLine,
     providers,
@@ -498,26 +503,26 @@ export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDispl
 }
 
 function buildProviderTooltipMarkdown(options: {
+  locale: UiLocale;
   headerLine: string;
   switchLine: string;
   providers: readonly ProviderStatus[];
   allCooling: boolean;
   remainingSecs: number | null;
 }): string {
+  const msg = MESSAGES[options.locale].statusBar;
   const sections: string[] = [options.headerLine, options.switchLine];
 
   if (options.allCooling) {
     const retryNote =
-      options.remainingSecs !== null
-        ? `$(warning) 所有启用引擎均处于冷却中，约 ${options.remainingSecs}s 后重试`
-        : '$(warning) 所有启用引擎均处于冷却中';
+      options.remainingSecs !== null ? msg.allCoolingWithSecs(options.remainingSecs) : msg.allCooling;
     sections.push(retryNote);
   }
 
   sections.push('---');
 
   if (options.providers.length === 0) {
-    sections.push('暂无已注册引擎');
+    sections.push(msg.noProviders);
   } else {
     const providerLines = options.providers.map((p) => {
       const displayName = formatProviderDisplayName(p.id, p.type);
@@ -528,29 +533,28 @@ function buildProviderTooltipMarkdown(options: {
       const typeSuffix = showTypeSuffix ? ` \`(${p.type})\`` : '';
 
       if (!p.enabled) {
-        return `- $(circle-slash) **${displayName}**${typeSuffix} · 已禁用`;
+        return `- $(circle-slash) **${displayName}**${typeSuffix} · ${msg.disabled}`;
       }
       if (p.state === 'open') {
         const secsPart = p.retryAfterSecs ? ` ${p.retryAfterSecs}s` : '';
         const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
-        return `- $(warning) **${displayName}**${typeSuffix} · 冷却${secsPart}${errPart}`;
+        return `- $(warning) **${displayName}**${typeSuffix} · ${msg.cooling}${secsPart}${errPart}`;
       }
       if (p.state === 'halfOpen') {
         const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
-        return `- $(sync) **${displayName}**${typeSuffix} · 探测中${errPart}`;
+        return `- $(sync) **${displayName}**${typeSuffix} · ${msg.probing}${errPart}`;
       }
-      return `- $(pass-filled) **${displayName}**${typeSuffix} · 正常`;
+      return `- $(pass-filled) **${displayName}**${typeSuffix} · ${msg.healthy}`;
     });
     sections.push(providerLines.join('\n'));
   }
 
   sections.push('---');
 
-  const baseLinks =
-    '[控制中心](command:rstrans.openControlCenter) · [目标语言](command:rstrans.changeTargetLanguage) · [引擎管理](command:rstrans.manageProviders) · [设置](command:rstrans.openSettings)';
+  const baseLinks = `[${msg.linkControlCenter}](command:rstrans.openControlCenter) · [${msg.linkTargetLang}](command:rstrans.changeTargetLanguage) · [${msg.linkProviders}](command:rstrans.manageProviders) · [${msg.linkSettings}](command:rstrans.openSettings)`;
   sections.push(
     options.allCooling
-      ? `[立即重置熔断](command:rstrans.resetCircuitBreakers) · ${baseLinks}`
+      ? `[${msg.linkResetBreakers}](command:rstrans.resetCircuitBreakers) · ${baseLinks}`
       : baseLinks,
   );
 
