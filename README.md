@@ -28,26 +28,26 @@ Providers are configured dynamically as an ordered array in `rstrans.providers` 
 
 ```json
 {
-  "rstrans.providers": [
-    {
-      "id": "google2",
-      "type": "google2",
-      "enabled": true
-    }
-  ],
-  "rstrans.languages.source": "auto",
-  "rstrans.languages.target": "zh-CN",
-  "rstrans.languages.secondary": "en",
-  "rstrans.languages.skipIfTargetLang": true,
-  "rstrans.hover.enabled": false,
-  "rstrans.hover.contentMode": "replace",
-  "rstrans.browse.defaultViewMode": "sideBySide",
-  "rstrans.editAssist.bidirectionalReplace": true,
-  "rstrans.editAssist.preserveCommentPrefix": true,
-  "rstrans.markdown.defaultViewMode": "bilingual",
-  "rstrans.glossary.enabled": true,
-  "rstrans.sidebar.historyEnabled": true,
-  "rstrans.logging.level": "info"
+    "rstrans.providers": [
+        {
+            "id": "google2",
+            "type": "google2",
+            "enabled": true
+        }
+    ],
+    "rstrans.languages.source": "auto",
+    "rstrans.languages.target": "zh-CN",
+    "rstrans.languages.secondary": "en",
+    "rstrans.languages.skipIfTargetLang": true,
+    "rstrans.hover.enabled": false,
+    "rstrans.hover.contentMode": "replace",
+    "rstrans.browse.defaultViewMode": "sideBySide",
+    "rstrans.editAssist.bidirectionalReplace": true,
+    "rstrans.editAssist.preserveCommentPrefix": true,
+    "rstrans.markdown.defaultViewMode": "bilingual",
+    "rstrans.glossary.enabled": true,
+    "rstrans.sidebar.historyEnabled": true,
+    "rstrans.logging.level": "info"
 }
 ```
 
@@ -55,10 +55,10 @@ Optional workspace glossary file (`.rstrans-glossary.json`):
 
 ```json
 {
-  "doNotTranslate": ["RsTrans", "Tokio"],
-  "terms": {
-    "daemon": "守护进程"
-  }
+    "doNotTranslate": ["RsTrans", "Tokio"],
+    "terms": {
+        "daemon": "守护进程"
+    }
 }
 ```
 
