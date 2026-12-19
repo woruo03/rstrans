@@ -3,8 +3,25 @@
   "displayName": "RsTrans",
   "description": "由 Rust 守护进程驱动的高性能代码翻译工具（悬停翻译、注释浏览模式、变量名生成、Markdown 双语预览与侧边栏快译）",
   "version": "0.1.1",
-  "publisher": "rstrans",
+  "publisher": "woruo03",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/woruo03/rstrans.git"
+  },
+  "homepage": "https://github.com/woruo03/rstrans#readme",
+  "bugs": {
+    "url": "https://github.com/woruo03/rstrans/issues"
+  },
+  "keywords": [
+    "translate",
+    "translation",
+    "comments",
+    "markdown",
+    "hover",
+    "rust",
+    "i18n"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
