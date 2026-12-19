@@ -244,6 +244,11 @@ impl TranslationCache {
             let ttl_days = l1.config.ttl_days;
             let start_gen = l1.generation;
             let start_clear_epoch = l1.clear_epoch;
+            if l1.cap.is_none() || l1.cache.is_empty() {
+                pending.reserve(digests.len());
+            } else {
+                pending.reserve(digests.len().min(64));
+            }
             for (index, digest) in digests.into_iter().enumerate() {
                 if let Some(entry) = l1.cache.get(&digest) {
                     if is_expired(entry.created_at, now_secs, ttl_days) {
@@ -280,7 +285,7 @@ impl TranslationCache {
 
         let same_clear_epoch = {
             let mut l1 = self.lock_l1()?;
-            let can_promote = l1.config.enabled && l1.generation == start_gen;
+            let can_promote = l1.config.enabled && l1.cap.is_some() && l1.generation == start_gen;
             let same_epoch = l1.clear_epoch == start_clear_epoch;
             for hit in l2_hits {
                 if can_promote {
@@ -991,6 +996,67 @@ mod tests {
         assert_eq!(stats.hits, 3, "two L1 hits + one L2 hit");
         assert_eq!(stats.misses, 1, "one missing key");
         assert_eq!(stats.memory_entries, 4, "L2 hit should be promoted into L1");
+
+        cache.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_batch_handles_over_500_keys_and_duplicates_in_order() {
+        let clock = Arc::new(MockClock::new(10_000));
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 0,
+            max_disk_entries: 1_000,
+            ttl_days: 30,
+        };
+        let clock_dyn: Arc<dyn Clock> = Arc::<MockClock>::clone(&clock);
+        let cache =
+            TranslationCache::open_with_clock(CacheBackend::InMemory, cfg, clock_dyn).unwrap();
+
+        let total_unique = 600_usize;
+        let entries: Vec<(CacheKey, String)> = (0..total_unique)
+            .map(|i| (key(&format!("batch-item-{i}")), format!("值-{i}")))
+            .collect();
+        cache.put_batch_owned(entries).await.unwrap();
+
+        let mut query_keys = Vec::with_capacity(total_unique + 6);
+        let mut expected = Vec::with_capacity(total_unique + 6);
+        for i in 0..total_unique {
+            query_keys.push(key(&format!("batch-item-{i}")));
+            expected.push(Some(format!("值-{i}")));
+        }
+        // Include duplicate keys across chunk boundaries and a missing key.
+        query_keys.push(key("batch-item-0"));
+        expected.push(Some("值-0".to_owned()));
+        query_keys.push(key("batch-item-499"));
+        expected.push(Some("值-499".to_owned()));
+        query_keys.push(key("batch-item-500"));
+        expected.push(Some("值-500".to_owned()));
+        query_keys.push(key("batch-item-599"));
+        expected.push(Some("值-599".to_owned()));
+        query_keys.push(key("batch-item-0"));
+        expected.push(Some("值-0".to_owned()));
+        query_keys.push(key("batch-missing"));
+        expected.push(None);
+
+        // First call runs with last_accessed == now_secs (skips write tx).
+        let results_same_ts = cache.get_batch(&query_keys).await.unwrap();
+        assert_eq!(
+            results_same_ts, expected,
+            "chunked get_batch with duplicates at same timestamp must match request order"
+        );
+
+        // Advance clock so all hits qualify for last_accessed touch update.
+        clock.advance(10);
+        let results_advanced_ts = cache.get_batch(&query_keys).await.unwrap();
+        assert_eq!(
+            results_advanced_ts, expected,
+            "chunked get_batch with duplicates after clock advance must match request order"
+        );
+
+        let stats = cache.stats().await.unwrap();
+        assert_eq!(stats.hits, 1_210, "all 605 hits counted per batch call");
+        assert_eq!(stats.misses, 2, "missing key counted per batch call");
 
         cache.shutdown().await.unwrap();
     }

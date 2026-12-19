@@ -105,12 +105,13 @@ impl DocumentSnapshot {
 
     /// Return all comment blocks overlapping any of `ranges`, expanded by `buffer_lines`.
     ///
-    /// Overlapping input ranges are deduplicated and results preserve document order.
+    /// Overlapping input ranges are merged and deduplicated, and results preserve
+    /// document order in O(M log M + log N + K) time.
     pub fn comments_in_ranges(&self, ranges: &[Range], buffer_lines: u32) -> Vec<CommentBlock> {
         if ranges.is_empty() || self.inner.comments.is_empty() {
             return Vec::new();
         }
-        let expanded: Vec<(u32, u32)> = ranges
+        let mut expanded: Vec<(u32, u32)> = ranges
             .iter()
             .map(|r| {
                 let start = r.start.line.saturating_sub(buffer_lines);
@@ -118,17 +119,39 @@ impl DocumentSnapshot {
                 (start, end)
             })
             .collect();
+        expanded.sort_unstable_by_key(|&(start, end)| (start, end));
 
-        self.inner
-            .comments
-            .iter()
-            .filter(|block| {
-                expanded
-                    .iter()
-                    .any(|&(start, end)| block.end_line >= start && block.start_line <= end)
-            })
-            .cloned()
-            .collect()
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(expanded.len());
+        for (start, end) in expanded {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut prev_end = 0;
+        for (lo, hi) in merged {
+            // Extracted comments are non-overlapping and sorted in document order, so
+            // `end_line` is non-decreasing.
+            let first = self.inner.comments.partition_point(|b| b.end_line < lo);
+            let start = first.max(prev_end);
+            let mut idx = start;
+            while let Some(block) = self.inner.comments.get(idx) {
+                if block.start_line > hi {
+                    break;
+                }
+                if block.end_line >= lo {
+                    out.push(block.clone());
+                }
+                idx += 1;
+            }
+            prev_end = idx;
+        }
+        out
     }
 
     /// Slice document text using a UTF-16 `Range`.
@@ -479,6 +502,102 @@ mod tests {
         assert_eq!(found.len(), 8, "deduplicated buffered comments");
         assert_eq!(found[0].start_line, 16, "starts at lower buffer edge");
         assert_eq!(found[7].start_line, 30, "ends at upper buffer edge");
+    }
+
+    #[test]
+    fn comments_in_ranges_finds_multiline_block_spanning_into_viewport() {
+        let mut lines: Vec<String> = (0..5_u32).map(|i| format!("let a{i} = {i};")).collect();
+        lines.push("/* start of long block".to_owned());
+        for i in 6..20_u32 {
+            lines.push(format!(" * middle line {i}"));
+        }
+        lines.push(" * end of long block */".to_owned());
+        for i in 21..30_u32 {
+            lines.push(format!("let b{i} = {i};"));
+        }
+        let src = lines.join("\n");
+        let store = DocStore::new();
+        store.sync(
+            sync_params("file:///block.rs", 1, "rust", &src),
+            1024 * 1024,
+        );
+
+        let viewport = [Range {
+            start: Position {
+                line: 15,
+                character: 0,
+            },
+            end: Position {
+                line: 25,
+                character: 0,
+            },
+        }];
+
+        let found = store
+            .comments_in_ranges("file:///block.rs", &viewport, 0)
+            .unwrap();
+        assert_eq!(found.len(), 1, "spanning block comment must be found");
+        assert_eq!(found[0].start_line, 5, "block starts on line 5");
+        assert_eq!(found[0].end_line, 20, "block ends on line 20");
+    }
+
+    #[test]
+    fn comments_in_ranges_handles_disjoint_unsorted_ranges_without_duplicates() {
+        let mut lines = Vec::new();
+        for i in 0..30_u32 {
+            lines.push(format!("// c{i}"));
+            lines.push(format!("let v{i} = {i};"));
+        }
+        let src = lines.join("\n");
+        let store = DocStore::new();
+        store.sync(
+            sync_params("file:///multi.rs", 1, "rust", &src),
+            1024 * 1024,
+        );
+
+        // Unsorted, non-overlapping ranges plus an adjacent range.
+        let ranges = [
+            Range {
+                start: Position {
+                    line: 40,
+                    character: 0,
+                },
+                end: Position {
+                    line: 42,
+                    character: 0,
+                },
+            },
+            Range {
+                start: Position {
+                    line: 4,
+                    character: 0,
+                },
+                end: Position {
+                    line: 6,
+                    character: 0,
+                },
+            },
+            Range {
+                start: Position {
+                    line: 7,
+                    character: 0,
+                },
+                end: Position {
+                    line: 8,
+                    character: 0,
+                },
+            },
+        ];
+
+        let found = store
+            .comments_in_ranges("file:///multi.rs", &ranges, 0)
+            .unwrap();
+        let start_lines: Vec<u32> = found.iter().map(|b| b.start_line).collect();
+        assert_eq!(
+            start_lines,
+            vec![4, 6, 8, 40, 42],
+            "results must be deduplicated and in document order"
+        );
     }
 
     #[test]

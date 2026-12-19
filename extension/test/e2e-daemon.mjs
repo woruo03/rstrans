@@ -178,11 +178,9 @@ async function run() {
           showReplaceAction: true,
         },
         browse: {
-          defaultViewMode: 'sideBySide',
           viewportBufferLines: 15,
           scrollDebounceMs: 300,
           maxLineWidth: 80,
-          autoRevealOnCursor: true,
           rememberPerWorkspace: false,
           rememberedUris: [],
         },

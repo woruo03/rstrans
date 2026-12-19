@@ -79,7 +79,7 @@ export interface CancelParams {
 // Config types (mirrors config.rs)
 // ---------------------------------------------------------------------------
 
-export type ProviderType = 'google2' | 'google1' | 'bing' | 'openaiCompatible';
+export type ProviderType = 'google2' | 'google' | 'bing' | 'openaiCompatible';
 
 export interface RateLimitConfig {
   maxConcurrency: number;
@@ -154,14 +154,10 @@ export interface HoverConfig {
   showReplaceAction: boolean;
 }
 
-export type BrowseViewMode = 'sideBySide' | 'replace';
-
 export interface BrowseConfig {
-  defaultViewMode: BrowseViewMode;
   viewportBufferLines: number;
   scrollDebounceMs: number;
   maxLineWidth: number;
-  autoRevealOnCursor: boolean;
   rememberPerWorkspace: boolean;
   rememberedUris: string[];
 }
@@ -294,7 +290,6 @@ export interface ViewportRequest {
 
 export interface RenderedCommentLine {
   line: number;
-  originalRange: Range;
   text: string;
 }
 

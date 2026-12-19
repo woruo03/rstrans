@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { getRawProviders, updateProviders } from './config';
 import {
   addProvider,
+  formatProviderDisplayName,
   moveProvider,
   removeProvider,
   toggleProviderEnabled,
@@ -22,17 +23,17 @@ interface ProviderPreset {
 
 const PRESETS: readonly ProviderPreset[] = [
   {
-    label: 'google2',
+    label: 'Google2',
     description: 'Google 翻译 v2（免费，无需 API Key）',
     create: async () => ({ id: 'google2', type: 'google2', enabled: true }),
   },
   {
-    label: 'google1',
-    description: 'Google 翻译 v1（免费，无需 API Key）',
-    create: async () => ({ id: 'google1', type: 'google1', enabled: true }),
+    label: 'Google',
+    description: 'Google 翻译标准接口（免费，无需 API Key）',
+    create: async () => ({ id: 'google', type: 'google', enabled: true }),
   },
   {
-    label: 'bing',
+    label: 'Bing',
     description: 'Microsoft Bing 翻译（免费，无需 API Key）',
     create: async () => ({ id: 'bing', type: 'bing', enabled: true }),
   },
@@ -107,23 +108,33 @@ export async function manageProviders(
   while (true) {
     const providers = getRawProviders();
     const items: (vscode.QuickPickItem & { action: string; id?: string })[] = providers.map(
-      (p, idx) => ({
-        label: `${idx + 1}. ${p.enabled ? '$(check)' : '$(circle-slash)'} ${p.id}`,
-        description: `${p.type}${p.model ? ` · ${p.model}` : ''}${p.baseUrl ? ` · ${p.baseUrl}` : ''}`,
-        detail: p.apiKeySecret
-          ? `SecretStorage: ${p.apiKeySecret}`
-          : p.apiKeyEnv
-            ? `Env: ${p.apiKeyEnv}`
-            : '无需 API Key',
-        action: 'edit',
-        id: p.id,
-      }),
+      (p, idx) => {
+        const displayName = formatProviderDisplayName(p.id, p.type);
+        const showRawId = displayName.toLowerCase() !== p.id.toLowerCase();
+        const descParts = [
+          showRawId ? p.id : undefined,
+          p.type !== 'google2' && p.type !== 'google' && p.type !== 'bing' ? p.type : undefined,
+          p.model,
+          p.baseUrl,
+        ].filter((part): part is string => Boolean(part));
+        return {
+          label: `${idx + 1}. ${p.enabled ? '$(check)' : '$(circle-slash)'} ${displayName}`,
+          description: descParts.join(' · '),
+          detail: p.apiKeySecret
+            ? `SecretStorage: ${p.apiKeySecret}`
+            : p.apiKeyEnv
+              ? `Env: ${p.apiKeyEnv}`
+              : '无需 API Key',
+          action: 'edit',
+          id: p.id,
+        };
+      },
     );
 
     items.push(
       {
-        label: '$(add) 添加 Provider（预设）',
-        description: 'google2 / google1 / bing / DeepSeek / OpenAI-Compatible',
+        label: '$(add) 添加引擎（预设）',
+        description: 'Google2 / Google / Bing / DeepSeek / OpenAI-Compatible',
         action: 'add',
         alwaysShow: true,
       },
@@ -213,8 +224,9 @@ export async function manageProviders(
       }
       actions.push({ label: '$(trash) 移除此 Provider', op: 'remove' });
 
+      const displayName = formatProviderDisplayName(target.id, target.type);
       const opPick = await vscode.window.showQuickPick(actions, {
-        title: `管理 Provider: ${target.id} [${target.type}]`,
+        title: `管理翻译引擎: ${displayName}${displayName.toLowerCase() !== target.id.toLowerCase() ? ` (${target.id})` : ''}`,
       });
       if (!opPick) {
         continue;
@@ -234,7 +246,7 @@ export async function manageProviders(
         await updateProviders(next);
         if (next.length === 0) {
           vscode.window.showInformationMessage(
-            'RsTrans: Provider 列表已清空；默认将回退为单个 google2。',
+            'RsTrans: 翻译引擎列表已清空；默认将回退为单个 Google2。',
           );
         }
         await syncConfig();

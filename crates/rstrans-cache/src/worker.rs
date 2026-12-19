@@ -1,11 +1,13 @@
 //! Dedicated SQLite worker thread managing L2 cache and history persistence.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
 use rstrans_protocol::types::HistoryEntry;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::CacheError;
@@ -16,6 +18,8 @@ const SCHEMA_VERSION: i64 = 2;
 pub(crate) const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 /// Bounded worker command queue capacity for backpressure under burst writes.
 pub(crate) const COMMAND_QUEUE_CAPACITY: usize = 256;
+/// Maximum number of bind parameters per chunked `IN (...)` lookup query.
+const GET_BATCH_CHUNK_SIZE: usize = 500;
 
 /// Storage backend selection for the SQLite L2 tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,25 +351,60 @@ impl DbWorker {
             return Ok(Vec::new());
         }
 
+        // Deduplicate lookup keys while preserving every caller index so duplicate
+        // keys in one batch all receive their hit in request order.
+        let mut indices_by_key: HashMap<&str, Vec<usize>> = HashMap::with_capacity(lookups.len());
+        let mut unique_keys: Vec<&str> = Vec::with_capacity(lookups.len());
+        for lookup in lookups {
+            let key = lookup.digest.as_str();
+            if let Some(indices) = indices_by_key.get_mut(key) {
+                indices.push(lookup.index);
+            } else {
+                unique_keys.push(key);
+                indices_by_key.insert(key, vec![lookup.index]);
+            }
+        }
+
         let mut hits = Vec::new();
+        // Because `unique_keys` is deduplicated and `cache_key` is a PRIMARY KEY,
+        // each key is returned at most once across all chunks.
+        let mut to_touch = Vec::new();
         let mut expired_keys = Vec::new();
 
-        {
-            let mut select_stmt = self.conn.prepare_cached(
-                "SELECT translated, created_at FROM translations WHERE cache_key = ?1",
-            )?;
+        for chunk in unique_keys.chunks(GET_BATCH_CHUNK_SIZE) {
+            let sql = format!(
+                "SELECT cache_key, translated, created_at, last_accessed \
+                 FROM translations WHERE cache_key IN ({})",
+                build_numbered_placeholders(chunk.len())
+            );
+            let mut select_stmt = self.conn.prepare_cached(&sql)?;
+            let mut rows = select_stmt.query(params_from_iter(chunk.iter().copied()))?;
 
-            for lookup in lookups {
-                let mut rows = select_stmt.query(params![lookup.digest])?;
-                if let Some(row) = rows.next()? {
-                    let translated: String = row.get(0)?;
-                    let created_at: i64 = row.get(1)?;
-                    if is_expired(created_at, now_secs, ttl_days) {
-                        expired_keys.push(lookup.digest.clone());
-                    } else {
+            while let Some(row) = rows.next()? {
+                let cache_key: String = row.get(0)?;
+                let translated: String = row.get(1)?;
+                let created_at: i64 = row.get(2)?;
+                let last_accessed: i64 = row.get(3)?;
+                if is_expired(created_at, now_secs, ttl_days) {
+                    expired_keys.push(cache_key);
+                } else {
+                    if last_accessed < now_secs {
+                        to_touch.push(cache_key.clone());
+                    }
+                    if let Some(indices) = indices_by_key.get(cache_key.as_str())
+                        && let Some((&last_idx, rest)) = indices.split_last()
+                    {
+                        for &idx in rest {
+                            hits.push(LookupHit {
+                                index: idx,
+                                digest: cache_key.clone(),
+                                translated: translated.clone(),
+                                created_at,
+                            });
+                        }
                         hits.push(LookupHit {
-                            index: lookup.index,
-                            digest: lookup.digest.clone(),
+                            index: last_idx,
+                            digest: cache_key,
                             translated,
                             created_at,
                         });
@@ -374,7 +413,7 @@ impl DbWorker {
             }
         }
 
-        if hits.is_empty() && expired_keys.is_empty() {
+        if to_touch.is_empty() && expired_keys.is_empty() {
             return Ok(hits);
         }
 
@@ -383,12 +422,12 @@ impl DbWorker {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !hits.is_empty() {
+        if !to_touch.is_empty() {
             let mut touch_stmt = tx.prepare_cached(
                 "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2",
             )?;
-            for hit in &hits {
-                touch_stmt.execute(params![now_secs, hit.digest])?;
+            for key in &to_touch {
+                touch_stmt.execute(params![now_secs, key])?;
             }
         }
         if !expired_keys.is_empty() {
@@ -608,6 +647,17 @@ impl DbWorker {
         }
         Ok(())
     }
+}
+
+fn build_numbered_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(3));
+    for i in 1..=count {
+        if i > 1 {
+            out.push(',');
+        }
+        let _ = write!(out, "?{i}");
+    }
+    out
 }
 
 fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {

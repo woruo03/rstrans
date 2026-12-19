@@ -1,7 +1,7 @@
 //! Translation provider trait, shared HTTP client builder, and CAPTCHA/status classification.
 
 pub mod bing;
-pub mod google1;
+pub mod google;
 pub mod google2;
 pub mod openai;
 
@@ -183,9 +183,9 @@ pub fn build_provider(
                 google2::Google2Provider::new(cfg.id.clone(), &base, api_key, proxy, timeout_ms)?;
             Ok(Arc::new(provider))
         }
-        ProviderType::Google1 => {
-            let base = resolve_endpoint(cfg, google1::DEFAULT_BASE_URL);
-            let provider = google1::Google1Provider::new(cfg.id.clone(), &base, proxy, timeout_ms)?;
+        ProviderType::Google => {
+            let base = resolve_endpoint(cfg, google::DEFAULT_BASE_URL);
+            let provider = google::GoogleProvider::new(cfg.id.clone(), &base, proxy, timeout_ms)?;
             Ok(Arc::new(provider))
         }
         ProviderType::Bing => {
@@ -235,7 +235,7 @@ pub fn provider_config_fingerprint(cfg: &ProviderConfig, network: &NetworkConfig
     let mut hasher = blake3::Hasher::new();
     let type_tag = match cfg.r#type {
         ProviderType::Google2 => "google2",
-        ProviderType::Google1 => "google1",
+        ProviderType::Google => "google",
         ProviderType::Bing => "bing",
         ProviderType::OpenaiCompatible => "openaiCompatible",
     };
@@ -331,6 +331,60 @@ pub(crate) fn normalize_base_url(raw: &str) -> String {
     }
 }
 
+/// Return whether `haystack` contains `lower_needle` (which must be lowercase ASCII)
+/// using ASCII case-insensitive comparison without heap allocation.
+fn contains_ascii_ci(haystack: &str, lower_needle: &[u8]) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    hay.windows(lower_needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(lower_needle)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+/// Send an HTTP request and read its text body while honoring `cancel`.
+pub(crate) async fn send_cancellable_text(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, HeaderMap, reqwest::Url, String), EngineError> {
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    let final_url = response.url().clone();
+    let body = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+
+    Ok((status, headers, final_url, body))
+}
+
+/// Send an HTTP request, read its body cancellably, classify non-2xx statuses,
+/// and detect HTTP 200 CAPTCHA challenge pages.
+pub(crate) async fn send_checked_text(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let (status, headers, _url, body) = send_cancellable_text(req, cancel).await?;
+    if !status.is_success() {
+        return Err(classify_http_error(status, &headers, &body));
+    }
+    if is_captcha_response(&headers, &body) {
+        return Err(EngineError::CaptchaDetected);
+    }
+    Ok(body)
+}
+
 /// Check whether an HTTP response is a CAPTCHA/unusual-traffic challenge page.
 ///
 /// Returns `false` when the `Content-Type` header indicates JSON (preventing legitimate
@@ -340,8 +394,7 @@ pub(crate) fn is_captcha_response(headers: &HeaderMap, body: &str) -> bool {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
-            let lower = ct.to_ascii_lowercase();
-            lower.contains("application/json") || lower.contains("+json")
+            contains_ascii_ci(ct, b"application/json") || contains_ascii_ci(ct, b"+json")
         });
     if is_json {
         return false;
@@ -358,24 +411,24 @@ pub fn detect_captcha_html(body: &str) -> bool {
         return false;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let looks_like_html = lower.contains("<html")
-        || lower.contains("<!doctype")
-        || lower.contains("<form")
-        || lower.contains("<title")
-        || lower.contains("<div");
+    let looks_like_html = contains_ascii_ci(trimmed, b"<html")
+        || contains_ascii_ci(trimmed, b"<!doctype")
+        || contains_ascii_ci(trimmed, b"<form")
+        || contains_ascii_ci(trimmed, b"<title")
+        || contains_ascii_ci(trimmed, b"<div");
 
     if !looks_like_html {
-        return lower.contains("google.com/sorry") || lower.contains("/sorry/index");
+        return contains_ascii_ci(trimmed, b"google.com/sorry")
+            || contains_ascii_ci(trimmed, b"/sorry/index");
     }
 
-    lower.contains("/sorry/")
-        || lower.contains("unusual traffic")
-        || lower.contains("recaptcha")
-        || lower.contains("g-recaptcha")
-        || lower.contains("captcha-form")
-        || lower.contains("captcha")
-        || lower.contains("our systems have detected")
+    contains_ascii_ci(trimmed, b"/sorry/")
+        || contains_ascii_ci(trimmed, b"unusual traffic")
+        || contains_ascii_ci(trimmed, b"recaptcha")
+        || contains_ascii_ci(trimmed, b"g-recaptcha")
+        || contains_ascii_ci(trimmed, b"captcha-form")
+        || contains_ascii_ci(trimmed, b"captcha")
+        || contains_ascii_ci(trimmed, b"our systems have detected")
 }
 
 /// Classify a non-success HTTP response into the appropriate [`EngineError`].

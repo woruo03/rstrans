@@ -66,7 +66,7 @@ if [[ "$TARGET" != win32-* ]]; then
 fi
 
 echo "==> Building VS Code extension bundle"
-pnpm --dir extension build
+pnpm --dir extension run build:prod
 
 echo "==> Packaging VSIX"
 mkdir -p "$ROOT_DIR/dist"

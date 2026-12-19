@@ -7,6 +7,7 @@ import {
   type LogLevel,
   type ProviderConfig,
   type ProviderStatus,
+  type ProviderType,
   type Range,
   type StatusNotification,
 } from './types';
@@ -111,7 +112,7 @@ export function sanitizeProviders(raw: unknown): ProviderConfig[] {
     return DEFAULT_PROVIDERS.map(cloneProvider);
   }
 
-  const validTypes = new Set(['google2', 'google1', 'bing', 'openaiCompatible']);
+  const validTypes = new Set(['google2', 'google', 'bing', 'openaiCompatible']);
   const seenIds = new Set<string>();
   const result: ProviderConfig[] = [];
 
@@ -121,15 +122,15 @@ export function sanitizeProviders(raw: unknown): ProviderConfig[] {
     }
     const rec = item as Record<string, unknown>;
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
-    const type = typeof rec.type === 'string' ? rec.type : '';
-    if (id.length === 0 || !validTypes.has(type) || seenIds.has(id)) {
+    const rawType = typeof rec.type === 'string' ? rec.type : '';
+    if (id.length === 0 || !validTypes.has(rawType) || seenIds.has(id)) {
       continue;
     }
     seenIds.add(id);
 
     const entry: ProviderConfig = {
       id,
-      type: type as ProviderConfig['type'],
+      type: rawType as ProviderType,
       enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
     };
 
@@ -364,127 +365,196 @@ export class HoverReplaceStore {
 }
 
 // ---------------------------------------------------------------------------
-// Range overlap & browse cursor auto-reveal helpers
+// Provider display names & status bar formatting
 // ---------------------------------------------------------------------------
 
-export function rangesOverlap(a: Range, b: Range): boolean {
-  const aEndBeforeBStart =
-    a.end.line < b.start.line ||
-    (a.end.line === b.start.line && a.end.character < b.start.character);
-  const bEndBeforeAStart =
-    b.end.line < a.start.line ||
-    (b.end.line === a.start.line && b.end.character < a.start.character);
-  return !aEndBeforeBStart && !bEndBeforeAStart;
+export function formatShortProviderName(id: string, type?: ProviderType): string {
+  const idLower = id.toLowerCase();
+  const typeLower = (type ?? '').toLowerCase();
+  if (idLower === 'deepseek') {
+    return 'DS';
+  }
+  if (typeLower === 'google2' || idLower === 'google2') {
+    return 'G2';
+  }
+  if (typeLower === 'google' || idLower === 'google') {
+    return 'G';
+  }
+  if (typeLower === 'bing' || idLower === 'bing') {
+    return 'Bing';
+  }
+  return id.length <= 6 ? id : `${id.slice(0, 5)}…`;
 }
 
-export function selectionIntersectsBlockLines(selection: Range, block: Range): boolean {
-  return selection.end.line >= block.start.line && selection.start.line <= block.end.line;
+export function formatProviderDisplayName(id: string, type?: ProviderType): string {
+  const idLower = id.toLowerCase();
+  const typeLower = (type ?? '').toLowerCase();
+  if (typeLower === 'google2' || idLower === 'google2') {
+    return 'Google2';
+  }
+  if (typeLower === 'google' || idLower === 'google') {
+    return 'Google';
+  }
+  if (typeLower === 'bing' || idLower === 'bing') {
+    return 'Bing';
+  }
+  return id;
 }
-
-// ---------------------------------------------------------------------------
-// Status bar formatting & log level helpers
-// ---------------------------------------------------------------------------
 
 export interface StatusBarDisplay {
   text: string;
-  tooltip: string;
+  tooltipMarkdown: string;
   isCooling: boolean;
-  command: 'rstrans.resetCircuitBreakers' | 'rstrans.manageProviders';
+  command: 'rstrans.openControlCenter';
 }
 
-export function formatStatusBar(options: {
+export interface FormatStatusBarOptions {
+  targetLang?: string;
+  targetLangLabel: string;
+  targetLangShort: string;
   hoverEnabled: boolean;
   browseActive: boolean;
   status: StatusNotification | null;
   primaryProviderId: string;
   remainingCooldownSecs: number | null;
   daemonConnected: boolean;
-}): StatusBarDisplay {
-  const flags: string[] = [];
-  if (options.hoverEnabled) {
-    flags.push('H');
+}
+
+function truncateErrorSnippet(raw: string, maxLen = 64): string {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLen) {
+    return compact;
   }
-  if (options.browseActive) {
-    flags.push('B');
-  }
-  const flagSuffix = flags.length > 0 ? ` [${flags.join('')}]` : '';
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
+export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDisplay {
+  const headerLine = `**RsTrans** · ${options.targetLangLabel}`;
+  const switchLine = `$(comment) 悬停 ${options.hoverEnabled ? '开' : '关'} &nbsp;·&nbsp; $(split-vertical) 下行对照 ${options.browseActive ? '开' : '关'}`;
 
   if (!options.daemonConnected) {
+    const tooltipMarkdown = [
+      headerLine,
+      switchLine,
+      '---',
+      '$(sync~spin) 守护进程连接中…',
+      '---',
+      '[控制中心](command:rstrans.openControlCenter) · [重启守护进程](command:rstrans.restartDaemon) · [设置](command:rstrans.openSettings)',
+    ].join('\n\n');
+
     return {
-      text: `$(sync~spin) RsTrans${flagSuffix}`,
-      tooltip: 'RsTrans 守护进程未连接，点击管理 Provider',
+      text: '$(sync~spin) RsTrans',
+      tooltipMarkdown,
       isCooling: false,
-      command: 'rstrans.manageProviders',
+      command: 'rstrans.openControlCenter',
     };
   }
 
-  const coolingProviders = (options.status?.providers ?? []).filter(
-    (p) => p.enabled && p.state === 'open',
+  const providers = options.status?.providers ?? [];
+  const activeProviderId = options.status?.activeProviderId ?? options.primaryProviderId;
+  const activeProviderStatus = providers.find((p) => p.id === activeProviderId);
+  const shortProvider = formatShortProviderName(
+    activeProviderId || 'none',
+    activeProviderStatus?.type,
   );
-  const hasCooling =
-    (options.remainingCooldownSecs !== null && options.remainingCooldownSecs > 0) ||
-    Boolean(options.status?.allCooling) ||
-    coolingProviders.length > 0;
+  const remaining =
+    options.remainingCooldownSecs !== null && options.remainingCooldownSecs > 0
+      ? options.remainingCooldownSecs
+      : null;
 
-  const activeProvider = options.status?.activeProviderId ?? options.primaryProviderId;
+  const isAllCooling = Boolean(options.status?.allCooling) && remaining !== null;
+  const isActiveCooling =
+    !isAllCooling &&
+    Boolean(activeProviderStatus?.enabled) &&
+    activeProviderStatus?.state === 'open' &&
+    remaining !== null;
 
-  if (options.status?.allCooling && options.remainingCooldownSecs !== null && options.remainingCooldownSecs > 0) {
-    return {
-      text: `$(warning) RsTrans 冷却 ${options.remainingCooldownSecs}s${flagSuffix}`,
-      tooltip: buildProviderTooltip(options.status?.providers ?? [], true, options.remainingCooldownSecs),
-      isCooling: true,
-      command: 'rstrans.resetCircuitBreakers',
-    };
+  let text: string;
+  let isCooling = false;
+  if (isAllCooling) {
+    text = `$(warning) 冷却 ${remaining}s`;
+    isCooling = true;
+  } else if (isActiveCooling) {
+    text = `$(warning) ${shortProvider} ${remaining}s`;
+    isCooling = true;
+  } else {
+    text = `$(globe) ${options.targetLangShort} · ${shortProvider}`;
   }
 
-  if (hasCooling && options.remainingCooldownSecs !== null && options.remainingCooldownSecs > 0) {
-    return {
-      text: `$(warning) ${activeProvider} (${options.remainingCooldownSecs}s)${flagSuffix}`,
-      tooltip: buildProviderTooltip(options.status?.providers ?? [], false, options.remainingCooldownSecs),
-      isCooling: true,
-      command: 'rstrans.resetCircuitBreakers',
-    };
-  }
+  const tooltipMarkdown = buildProviderTooltipMarkdown({
+    headerLine,
+    switchLine,
+    providers,
+    allCooling: isAllCooling,
+    remainingSecs: remaining,
+  });
 
-  const label = activeProvider || 'none';
   return {
-    text: `$(globe) ${label}${flagSuffix}`,
-    tooltip: buildProviderTooltip(options.status?.providers ?? [], false, null),
-    isCooling: false,
-    command: 'rstrans.manageProviders',
+    text,
+    tooltipMarkdown,
+    isCooling,
+    command: 'rstrans.openControlCenter',
   };
 }
 
-function buildProviderTooltip(
-  providers: readonly ProviderStatus[],
-  allCooling: boolean,
-  remainingSecs: number | null,
-): string {
-  const lines: string[] = ['RsTrans 翻译服务状态'];
-  if (allCooling) {
-    lines.push(
-      remainingSecs !== null
-        ? `所有启用 Provider 均处于冷却状态（${remainingSecs}s 后重试），点击重置熔断器`
-        : '所有启用 Provider 均处于冷却状态，点击重置熔断器',
-    );
+function buildProviderTooltipMarkdown(options: {
+  headerLine: string;
+  switchLine: string;
+  providers: readonly ProviderStatus[];
+  allCooling: boolean;
+  remainingSecs: number | null;
+}): string {
+  const sections: string[] = [options.headerLine, options.switchLine];
+
+  if (options.allCooling) {
+    const retryNote =
+      options.remainingSecs !== null
+        ? `$(warning) 所有启用引擎均处于冷却中，约 ${options.remainingSecs}s 后重试`
+        : '$(warning) 所有启用引擎均处于冷却中';
+    sections.push(retryNote);
   }
-  if (providers.length === 0) {
-    lines.push('点击管理翻译 Provider');
-    return lines.join('\n');
+
+  sections.push('---');
+
+  if (options.providers.length === 0) {
+    sections.push('暂无已注册引擎');
+  } else {
+    const providerLines = options.providers.map((p) => {
+      const displayName = formatProviderDisplayName(p.id, p.type);
+      const showTypeSuffix =
+        p.id.toLowerCase() !== p.type.toLowerCase() &&
+        p.type !== 'google2' &&
+        p.type !== 'google';
+      const typeSuffix = showTypeSuffix ? ` \`(${p.type})\`` : '';
+
+      if (!p.enabled) {
+        return `- $(circle-slash) **${displayName}**${typeSuffix} · 已禁用`;
+      }
+      if (p.state === 'open') {
+        const secsPart = p.retryAfterSecs ? ` ${p.retryAfterSecs}s` : '';
+        const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
+        return `- $(warning) **${displayName}**${typeSuffix} · 冷却${secsPart}${errPart}`;
+      }
+      if (p.state === 'halfOpen') {
+        const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
+        return `- $(sync) **${displayName}**${typeSuffix} · 探测中${errPart}`;
+      }
+      return `- $(pass-filled) **${displayName}**${typeSuffix} · 正常`;
+    });
+    sections.push(providerLines.join('\n'));
   }
-  for (const p of providers) {
-    const enabledTag = p.enabled ? '' : ' (已禁用)';
-    const stateLabel =
-      p.state === 'open'
-        ? `熔断冷却${p.retryAfterSecs ? ` ${p.retryAfterSecs}s` : ''}`
-        : p.state === 'halfOpen'
-          ? '半开探测'
-          : '正常';
-    const err = p.lastError ? ` — ${p.lastError}` : '';
-    lines.push(`• ${p.id} [${p.type}]${enabledTag}: ${stateLabel}${err}`);
-  }
-  lines.push(allCooling ? '点击：立即重置熔断器' : '点击：管理翻译 Provider');
-  return lines.join('\n');
+
+  sections.push('---');
+
+  const baseLinks =
+    '[控制中心](command:rstrans.openControlCenter) · [目标语言](command:rstrans.changeTargetLanguage) · [引擎管理](command:rstrans.manageProviders) · [设置](command:rstrans.openSettings)';
+  sections.push(
+    options.allCooling
+      ? `[立即重置熔断](command:rstrans.resetCircuitBreakers) · ${baseLinks}`
+      : baseLinks,
+  );
+
+  return sections.join('\n\n');
 }
 
 const LOG_LEVEL_RANK: Record<LogLevel, number> = {
@@ -513,4 +583,39 @@ export function makeHoverLockKey(uri: string, line: number, character: number): 
 
 export function sanitizeNonceBytes(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9]/g, '');
+}
+
+/**
+ * Convert ordinary single line breaks inside prose to Markdown hard line breaks
+ * (`  \n`) so structured comment lines (e.g. `@param`, `@throws`, list items) stay
+ * on separate lines in VS Code Hover popups while keeping paragraph breaks (`\n\n`)
+ * and fenced code blocks untouched.
+ */
+export function formatMarkdownHardBreaks(text: string): string {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const next = i + 1 < lines.length ? lines[i + 1] : undefined;
+    const shouldHardBreak =
+      line.trim().length > 0 &&
+      next !== undefined &&
+      next.trim().length > 0 &&
+      !next.trimStart().startsWith('```') &&
+      !next.trimStart().startsWith('~~~');
+    out.push(shouldHardBreak ? `${line.trimEnd()}  ` : line);
+  }
+  return out.join('\n');
 }

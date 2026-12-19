@@ -169,8 +169,6 @@ pub struct ViewportRequest {
 pub struct RenderedCommentLine {
     /// Zero-based line index in the document.
     pub line: u32,
-    /// Original comment span on this line.
-    pub original_range: Range,
     /// Wrapped translated line text.
     pub text: String,
 }

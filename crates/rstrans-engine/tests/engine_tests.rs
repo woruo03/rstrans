@@ -755,7 +755,7 @@ fn test_protect_and_restore_both_styles() {
 
     let source = "Use `tokio::spawn` with %s and {count} via ${HOME} or https://example.com/api for the rate limiter in MyCustomSDK and borrow checker:\n```rust\nlet x = 1;\n```";
 
-    // OpaqueToken style (google1 / openaiCompatible).
+    // OpaqueToken style (google / openaiCompatible).
     let masked_opaque = protect(source, ProtectionStyle::OpaqueToken, &glossary);
     assert!(
         masked_opaque.masked.contains("__RST0__"),
@@ -1000,10 +1000,10 @@ fn test_language_detection_and_bidirectional_target() {
     );
 }
 
-// Extra: Google1 GET query parsing + SingleFlight dedup + update_config selective breaker reset.
+// Extra: Google GET query parsing + SingleFlight dedup + update_config selective breaker reset.
 #[tokio::test]
-async fn test_google1_single_flight_and_selective_config_reset() {
-    let g1_srv = MockServer::start().await;
+async fn test_google_single_flight_and_selective_config_reset() {
+    let g_srv = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/translate_a/single"))
         .and(query_param("client", "gtx"))
@@ -1013,16 +1013,16 @@ async fn test_google1_single_flight_and_selective_config_reset() {
                 .set_body_json(json!([[["你好", "hello"], ["世界", "world"]]])),
         )
         .expect(1)
-        .mount(&g1_srv)
+        .mount(&g_srv)
         .await;
 
     let store = Arc::new(InMemoryTestStore::default());
-    let g1_cfg = ProviderConfig {
-        id: "google1".to_owned(),
-        r#type: ProviderType::Google1,
+    let g_cfg = ProviderConfig {
+        id: "google".to_owned(),
+        r#type: ProviderType::Google,
         enabled: true,
         mirror: None,
-        base_url: Some(g1_srv.uri()),
+        base_url: Some(g_srv.uri()),
         model: None,
         api_key_secret: None,
         api_key_env: None,
@@ -1034,7 +1034,7 @@ async fn test_google1_single_flight_and_selective_config_reset() {
 
     let clock = Arc::new(MockClock::new());
     let engine = TranslationEngine::with_clock(
-        base_config(vec![g1_cfg.clone()]),
+        base_config(vec![g_cfg.clone()]),
         Arc::<InMemoryTestStore>::clone(&store),
         clock,
     )
@@ -1058,26 +1058,26 @@ async fn test_google1_single_flight_and_selective_config_reset() {
     }
     for h in handles {
         let item = h.await.unwrap();
-        assert_eq!(item.text, "你好世界", "google1 should join segments");
+        assert_eq!(item.text, "你好世界", "google should join segments");
     }
     assert_eq!(store.len(), 1, "translated entry must be cached");
 
     // Verify the initial 5 concurrent requests coalesced into 1 HTTP call before tripping breaker.
-    assert_selective_breaker_reset(&g1_srv, &engine, g1_cfg).await;
+    assert_selective_breaker_reset(&g_srv, &engine, g_cfg).await;
 }
 
 async fn assert_selective_breaker_reset(
-    g1_srv: &MockServer,
+    g_srv: &MockServer,
     engine: &TranslationEngine,
-    g1_cfg: ProviderConfig,
+    g_cfg: ProviderConfig,
 ) {
-    g1_srv.verify().await;
-    g1_srv.reset().await;
+    g_srv.verify().await;
+    g_srv.reset().await;
     Mock::given(method("GET"))
         .and(path("/translate_a/single"))
         .respond_with(ResponseTemplate::new(429))
         .expect(1)
-        .mount(g1_srv)
+        .mount(g_srv)
         .await;
 
     let trip_err = engine
@@ -1097,14 +1097,14 @@ async fn assert_selective_breaker_reset(
     assert_eq!(
         engine.provider_statuses()[0].state,
         CircuitBreakerStateKind::Open,
-        "google1 breaker must be Open after 429"
+        "google breaker must be Open after 429"
     );
 
     // Update config with unchanged URL (must keep breaker Open) vs changed URL (must reset to Closed).
     let cb_status = ProviderEnabled::from(true);
     assert!(cb_status.as_flag(), "enabled flag round-trip");
 
-    let mut unchanged = base_config(vec![g1_cfg.clone()]);
+    let mut unchanged = base_config(vec![g_cfg.clone()]);
     "ja".clone_into(&mut unchanged.languages.target);
     let resets = engine
         .update_config(unchanged)
@@ -1113,23 +1113,23 @@ async fn assert_selective_breaker_reset(
     assert_eq!(
         engine.provider_statuses()[0].state,
         CircuitBreakerStateKind::Open,
-        "google1 breaker must stay Open when URL is unchanged"
+        "google breaker must stay Open when URL is unchanged"
     );
 
-    let mut changed_cfg = g1_cfg;
+    let mut changed_cfg = g_cfg;
     changed_cfg.base_url = Some("http://127.0.0.1:9".to_owned());
     let resets2 = engine
         .update_config(base_config(vec![changed_cfg]))
         .expect("changed update_config ok");
     assert_eq!(
         resets2,
-        vec!["google1".to_owned()],
+        vec!["google".to_owned()],
         "changed base_url must reset provider breaker"
     );
     assert_eq!(
         engine.provider_statuses()[0].state,
         CircuitBreakerStateKind::Closed,
-        "google1 breaker must be Closed after base_url change"
+        "google breaker must be Closed after base_url change"
     );
 }
 
@@ -2006,9 +2006,9 @@ async fn test_openai_rejects_empty_and_malformed_json_responses() {
     );
 }
 
-// Regression (ENG-11): Google1 rejects non-string malformed segment arrays.
+// Regression (ENG-11): Google rejects non-string malformed segment arrays.
 #[tokio::test]
-async fn test_google1_rejects_empty_non_string_segments() {
+async fn test_google_rejects_empty_non_string_segments() {
     let srv = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/translate_a/single"))
@@ -2016,9 +2016,9 @@ async fn test_google1_rejects_empty_non_string_segments() {
         .mount(&srv)
         .await;
 
-    let g1 = ProviderConfig {
-        id: "g1".to_owned(),
-        r#type: ProviderType::Google1,
+    let g = ProviderConfig {
+        id: "g".to_owned(),
+        r#type: ProviderType::Google,
         enabled: true,
         mirror: None,
         base_url: Some(srv.uri()),
@@ -2030,7 +2030,7 @@ async fn test_google1_rejects_empty_non_string_segments() {
         batch: None,
         timeout_ms: Some(5_000),
     };
-    let engine = TranslationEngine::new(base_config(vec![g1]), Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(base_config(vec![g]), Arc::new(NoopStore)).unwrap();
     let err = engine
         .translate_single(
             "hello",
@@ -2043,7 +2043,7 @@ async fn test_google1_rejects_empty_non_string_segments() {
         .unwrap_err();
     assert!(
         matches!(err, EngineError::InvalidResponse(_)),
-        "malformed google1 segments must error instead of caching empty string, got {err:?}"
+        "malformed google segments must error instead of caching empty string, got {err:?}"
     );
 }
 
@@ -2422,9 +2422,9 @@ async fn test_google2_attaches_default_public_api_key_when_unset() {
     );
 }
 
-// Regression: Google1 falls back to clients5 dict-chrome-ex when gtx hits CAPTCHA.
+// Regression: Google falls back to clients5 dict-chrome-ex when gtx hits CAPTCHA.
 #[tokio::test]
-async fn test_google1_falls_back_to_clients5_on_captcha() {
+async fn test_google_falls_back_to_clients5_on_captcha() {
     let gtx_srv = MockServer::start().await;
     let c5_srv = MockServer::start().await;
 
@@ -2457,14 +2457,14 @@ async fn test_google1_falls_back_to_clients5_on_captcha() {
         .mount(&c5_srv)
         .await;
 
-    let provider = rstrans_engine::providers::google1::Google1Provider::with_fallback(
-        "google1".to_owned(),
+    let provider = rstrans_engine::providers::google::GoogleProvider::with_fallback(
+        "google".to_owned(),
         &gtx_srv.uri(),
         Some(&c5_srv.uri()),
         None,
         5_000,
     )
-    .expect("google1 provider should build");
+    .expect("google provider should build");
 
     let auto_out = provider
         .translate_batch(
@@ -2579,5 +2579,100 @@ async fn test_bing_web_v3_auth_extract_translate_and_refresh() {
         auth_hits.load(Ordering::SeqCst),
         2,
         "expected initial + 1 refresh auth fetch"
+    );
+}
+
+#[test]
+fn test_glossary_regex_boundaries_and_precedence() {
+    let mut terms = BTreeMap::new();
+    terms.insert("API".to_owned(), "接口".to_owned());
+    terms.insert("borrow".to_owned(), "借用".to_owned());
+    terms.insert("borrow checker".to_owned(), "借用检查器".to_owned());
+    terms.insert("Café".to_owned(), "咖啡馆".to_owned());
+    let glossary = Glossary::from_config(&GlossaryConfig {
+        enabled: true,
+        use_builtin_tech_terms: true,
+        do_not_translate: vec!["C++".to_owned()],
+        terms,
+    });
+
+    // Word boundary rejects embedded matches while matching standalone tokens and punctuation terms.
+    let boundary = protect(
+        "myAPI and foo_API stay plain, while Node.js and C++ match",
+        ProtectionStyle::OpaqueToken,
+        &glossary,
+    );
+    assert!(
+        boundary.masked.contains("myAPI"),
+        "myAPI must not match API: {}",
+        boundary.masked
+    );
+    assert!(
+        boundary.masked.contains("foo_API"),
+        "foo_API must not match API: {}",
+        boundary.masked
+    );
+    assert!(
+        boundary
+            .placeholders
+            .iter()
+            .any(|p| p.original == "Node.js" && p.replacement == "Node.js"),
+        "Node.js should match DNT: {:?}",
+        boundary.placeholders
+    );
+    assert!(
+        boundary
+            .placeholders
+            .iter()
+            .any(|p| p.original == "C++" && p.replacement == "C++"),
+        "C++ should match DNT: {:?}",
+        boundary.placeholders
+    );
+
+    // Explicit terms override built-in DNT (API -> 接口 beats built-in DNT API).
+    let override_case = protect("Call the API now", ProtectionStyle::OpaqueToken, &glossary);
+    let restored_override = restore(&override_case, &override_case.masked);
+    assert_eq!(
+        restored_override.text, "Call the 接口 now",
+        "explicit term override must beat built-in DNT"
+    );
+
+    // Multi-word term beats shorter overlapping term.
+    let multi = protect(
+        "The borrow checker validates references",
+        ProtectionStyle::OpaqueToken,
+        &glossary,
+    );
+    let restored_multi = restore(&multi, &multi.masked);
+    assert_eq!(
+        restored_multi.text, "The 借用检查器 validates references",
+        "multi-word term must beat shorter term"
+    );
+
+    // Unicode case-insensitive match maps to target override.
+    let unicode = protect(
+        "Visit a café today",
+        ProtectionStyle::OpaqueToken,
+        &glossary,
+    );
+    let restored_unicode = restore(&unicode, &unicode.masked);
+    assert_eq!(
+        restored_unicode.text, "Visit a 咖啡馆 today",
+        "Unicode term Café should match café case-insensitively"
+    );
+
+    // Glossary match_terms/match_dnt respect boundaries via precompiled regex.
+    assert!(
+        glossary.match_dnt("myAPI foo_API").is_empty(),
+        "match_dnt must not match API inside identifiers"
+    );
+    assert!(
+        glossary.match_terms("myAPI foo_API").is_empty(),
+        "match_terms must not match API inside identifiers"
+    );
+    assert_eq!(
+        glossary.match_terms("call API and café"),
+        vec![("Café", "咖啡馆"), ("API", "接口")],
+        "match_terms should return matched overrides ordered longest-first"
     );
 }

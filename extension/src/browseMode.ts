@@ -1,30 +1,70 @@
 import * as vscode from 'vscode';
-import {
-  getBrowseDefaultViewMode,
-  updateBrowseDefaultViewMode,
-  updateBrowseRememberedUris,
-} from './config';
+import { updateBrowseRememberedUris } from './config';
 import type { DocSyncManager } from './docSync';
-import { isSupportedDocumentScheme, selectionIntersectsBlockLines } from './helpers';
+import { formatMarkdownHardBreaks, isSupportedDocumentScheme } from './helpers';
 import type { Logger } from './logger';
+import type { CodeLensLineItem, PlaceholderCodeLensProvider } from './placeholderCodeLens';
 import { JsonRpcError, type RpcClient } from './rpcClient';
 import type { StatusBarController } from './statusBar';
 import {
   RpcErrorCodes,
   RpcMethods,
-  type BrowseViewMode,
   type RenderedComment,
   type StatusNotification,
   type ViewportRequest,
   type ViewportResponse,
 } from './types';
 
+interface LineInterval {
+  start: number;
+  end: number;
+}
+
 interface ActiveBrowseState {
   uri: string;
-  viewMode: BrowseViewMode;
-  comments: RenderedComment[];
+  /** Accumulated translated comments for the current document version, keyed by blockRange. */
+  commentCache: Map<string, RenderedComment>;
+  /** Line intervals already scanned for `lastRenderedVersion` to skip redundant RPCs on scroll. */
+  scannedIntervals: LineInterval[];
   lastRenderedVersion: number;
   pausedByCooldown: boolean;
+  /** Timestamp until which visibleRanges events caused by CodeLens insertion are ignored. */
+  ignoreVisibleRangeUntil: number;
+}
+
+interface CachedBrowseConfig {
+  viewportBufferLines: number;
+  scrollDebounceMs: number;
+  maxLineWidth: number;
+  rememberPerWorkspace: boolean;
+  rememberedUris: string[];
+}
+
+function commentKey(c: RenderedComment): string {
+  return `${c.blockRange.start.line}:${c.blockRange.start.character}-${c.blockRange.end.line}:${c.blockRange.end.character}`;
+}
+
+function isRangeCovered(intervals: readonly LineInterval[], start: number, end: number): boolean {
+  for (const iv of intervals) {
+    if (iv.start <= start && iv.end >= end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mergeInterval(intervals: LineInterval[], start: number, end: number): LineInterval[] {
+  const next = [...intervals, { start, end }].sort((a, b) => a.start - b.start);
+  const merged: LineInterval[] = [];
+  for (const iv of next) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end + 1) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ ...iv });
+    }
+  }
+  return merged;
 }
 
 export class BrowseModeController implements vscode.Disposable {
@@ -33,37 +73,46 @@ export class BrowseModeController implements vscode.Disposable {
   private readonly inFlightCancels = new Map<string, () => void>();
   private readonly disposables: vscode.Disposable[] = [];
 
-  private readonly sideBySideDecoration: vscode.TextEditorDecorationType;
-  private readonly replaceHiddenDecoration: vscode.TextEditorDecorationType;
-  private readonly replaceTextDecoration: vscode.TextEditorDecorationType;
+  private readonly loadingDecoration: vscode.TextEditorDecorationType;
+  private readonly fallbackAfterDecoration: vscode.TextEditorDecorationType;
+  private onActiveChange?: (active: boolean) => void;
 
+  private browseConfig: CachedBrowseConfig = {
+    viewportBufferLines: 15,
+    scrollDebounceMs: 300,
+    maxLineWidth: 80,
+    rememberPerWorkspace: false,
+    rememberedUris: [],
+  };
   private wasAllCooling = false;
 
   constructor(
     private readonly rpc: RpcClient,
     private readonly docSync: DocSyncManager,
     private readonly statusBar: StatusBarController,
+    private readonly codeLens: PlaceholderCodeLensProvider,
     private readonly logger: Logger,
+    loadingIconPath?: string,
   ) {
-    this.sideBySideDecoration = vscode.window.createTextEditorDecorationType({
+    this.refreshConfig();
+
+    this.loadingDecoration = vscode.window.createTextEditorDecorationType(
+      loadingIconPath
+        ? {
+            after: {
+              contentIconPath: loadingIconPath,
+              margin: '0 0 0 0.5em',
+            },
+          }
+        : {},
+    );
+
+    // Proven `after` decoration declared on the DecorationType itself (used for last-line fallback).
+    this.fallbackAfterDecoration = vscode.window.createTextEditorDecorationType({
       after: {
         color: new vscode.ThemeColor('editorCodeLens.foreground'),
         fontStyle: 'italic',
         margin: '0 0 0 1.5em',
-      },
-    });
-
-    this.replaceHiddenDecoration = vscode.window.createTextEditorDecorationType({
-      opacity: '0',
-      letterSpacing: '-1000em',
-      textDecoration: 'none; display: inline-block; width: 0; overflow: hidden;',
-    });
-
-    this.replaceTextDecoration = vscode.window.createTextEditorDecorationType({
-      before: {
-        color: new vscode.ThemeColor('editor.foreground'),
-        backgroundColor: new vscode.ThemeColor('editor.inactiveSelectionBackground'),
-        margin: '0 0.25em 0 0',
       },
     });
 
@@ -79,22 +128,35 @@ export class BrowseModeController implements vscode.Disposable {
         }
       }),
       vscode.window.onDidChangeTextEditorVisibleRanges((event) => {
-        if (this.states.has(event.textEditor.document.uri.toString())) {
-          this.scheduleViewportScan(event.textEditor, false);
-        }
-      }),
-      vscode.window.onDidChangeTextEditorSelection((event) => {
         const uri = event.textEditor.document.uri.toString();
         const state = this.states.get(uri);
-        if (state && state.viewMode === 'replace') {
-          this.applyDecorations(event.textEditor);
+        if (!state) {
+          return;
         }
+        // Ignore self-inflicted viewport shifts caused by CodeLens insertion/removal.
+        if (Date.now() < state.ignoreVisibleRangeUntil) {
+          return;
+        }
+        // Skip scanning if all currently visible lines are already covered in cache for this version.
+        if (
+          state.lastRenderedVersion === event.textEditor.document.version &&
+          event.visibleRanges.length > 0 &&
+          event.visibleRanges.every((r) =>
+            isRangeCovered(state.scannedIntervals, r.start.line, r.end.line),
+          )
+        ) {
+          return;
+        }
+        this.scheduleViewportScan(event.textEditor, false);
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
         const uri = event.document.uri.toString();
-        if (!this.states.has(uri)) {
+        const state = this.states.get(uri);
+        if (!state) {
           return;
         }
+        // Document changed: invalidate scanned coverage so edited lines are re-translated.
+        state.scannedIntervals = [];
         const editor = vscode.window.visibleTextEditors.find(
           (e) => e.document.uri.toString() === uri,
         );
@@ -106,6 +168,7 @@ export class BrowseModeController implements vscode.Disposable {
         const uri = doc.uri.toString();
         this.cancelPending(uri);
         this.states.delete(uri);
+        this.codeLens.clear(uri);
         this.updateContextKeys(vscode.window.activeTextEditor);
       }),
     );
@@ -115,6 +178,30 @@ export class BrowseModeController implements vscode.Disposable {
       this.maybeRestoreRemembered(editor);
     }
     this.updateContextKeys(vscode.window.activeTextEditor);
+  }
+
+  refreshConfig(): void {
+    const cfg = vscode.workspace.getConfiguration('rstrans');
+    const rememberedRaw = cfg.get<string[]>('browse.rememberedUris', []);
+    this.browseConfig = {
+      viewportBufferLines: Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15)),
+      scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
+      maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
+      rememberPerWorkspace: cfg.get<boolean>('browse.rememberPerWorkspace', false),
+      rememberedUris: Array.isArray(rememberedRaw)
+        ? rememberedRaw.filter((s) => typeof s === 'string')
+        : [],
+    };
+  }
+
+  setOnActiveChange(listener: (active: boolean) => void): void {
+    this.onActiveChange = listener;
+    this.onActiveChange(this.isActiveForActiveEditor());
+  }
+
+  isActiveForActiveEditor(): boolean {
+    const editor = vscode.window.activeTextEditor;
+    return editor ? this.states.has(editor.document.uri.toString()) : false;
   }
 
   isActiveFor(uri: string): boolean {
@@ -141,6 +228,7 @@ export class BrowseModeController implements vscode.Disposable {
       const state = this.states.get(editor.document.uri.toString());
       if (state && state.pausedByCooldown) {
         state.pausedByCooldown = false;
+        state.scannedIntervals = [];
         this.scheduleViewportScan(editor, true);
       }
     }
@@ -153,7 +241,7 @@ export class BrowseModeController implements vscode.Disposable {
     }
     const uri = editor.document.uri.toString();
     if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage('RsTrans: 注释浏览模式仅支持本地文件或未保存文档。');
+      vscode.window.showWarningMessage('RsTrans: 注释下行对照仅支持本地文件或未保存文档。');
       return;
     }
     if (!this.states.has(uri)) {
@@ -181,7 +269,7 @@ export class BrowseModeController implements vscode.Disposable {
     }
     const uri = editor.document.uri.toString();
     if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage('RsTrans: 注释浏览模式仅支持本地文件或未保存文档。');
+      vscode.window.showWarningMessage('RsTrans: 注释下行对照仅支持本地文件或未保存文档。');
       return;
     }
 
@@ -194,48 +282,26 @@ export class BrowseModeController implements vscode.Disposable {
     }
   }
 
-  async toggleViewMode(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      return;
-    }
-    const uri = editor.document.uri.toString();
-    const state = this.states.get(uri);
-    const currentMode = state?.viewMode ?? getBrowseDefaultViewMode();
-    const nextMode: BrowseViewMode = currentMode === 'sideBySide' ? 'replace' : 'sideBySide';
-
-    await updateBrowseDefaultViewMode(nextMode);
-
-    if (state) {
-      state.viewMode = nextMode;
-      this.applyDecorations(editor);
-      this.scheduleViewportScan(editor, true);
-    } else {
-      this.enableForEditor(editor, nextMode);
-    }
-
-    vscode.window.setStatusBarMessage(
-      `RsTrans: 注释浏览视图已切换为 ${nextMode === 'sideBySide' ? '并排对照' : '原位替换'}`,
-      2500,
-    );
-  }
-
   rescanActiveEditors(): void {
     for (const editor of vscode.window.visibleTextEditors) {
-      if (this.states.has(editor.document.uri.toString())) {
+      const state = this.states.get(editor.document.uri.toString());
+      if (state) {
+        state.commentCache.clear();
+        state.scannedIntervals = [];
         this.scheduleViewportScan(editor, true);
       }
     }
   }
 
-  private enableForEditor(editor: vscode.TextEditor, viewMode?: BrowseViewMode): void {
+  private enableForEditor(editor: vscode.TextEditor): void {
     const uri = editor.document.uri.toString();
     const state: ActiveBrowseState = {
       uri,
-      viewMode: viewMode ?? getBrowseDefaultViewMode(),
-      comments: [],
+      commentCache: new Map(),
+      scannedIntervals: [],
       lastRenderedVersion: -1,
       pausedByCooldown: false,
+      ignoreVisibleRangeUntil: 0,
     };
     this.states.set(uri, state);
     this.updateContextKeys(editor);
@@ -246,42 +312,42 @@ export class BrowseModeController implements vscode.Disposable {
     const uri = editor.document.uri.toString();
     this.cancelPending(uri);
     this.states.delete(uri);
-    editor.setDecorations(this.sideBySideDecoration, []);
-    editor.setDecorations(this.replaceHiddenDecoration, []);
-    editor.setDecorations(this.replaceTextDecoration, []);
+    this.codeLens.clear(uri);
+    editor.setDecorations(this.loadingDecoration, []);
+    editor.setDecorations(this.fallbackAfterDecoration, []);
     this.updateContextKeys(vscode.window.activeTextEditor);
   }
 
   private maybeRestoreRemembered(editor: vscode.TextEditor): void {
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    if (!cfg.get<boolean>('browse.rememberPerWorkspace', false)) {
+    if (!this.browseConfig.rememberPerWorkspace) {
       return;
     }
-    const remembered = cfg.get<string[]>('browse.rememberedUris', []);
     const uri = editor.document.uri.toString();
-    if (remembered.includes(uri) && !this.states.has(uri)) {
+    if (this.browseConfig.rememberedUris.includes(uri) && !this.states.has(uri)) {
       this.enableForEditor(editor);
     }
   }
 
   private async persistRememberedUri(uri: string, active: boolean): Promise<void> {
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    if (!cfg.get<boolean>('browse.rememberPerWorkspace', false)) {
+    if (!this.browseConfig.rememberPerWorkspace) {
       return;
     }
-    const current = new Set(cfg.get<string[]>('browse.rememberedUris', []));
+    const current = new Set(this.browseConfig.rememberedUris);
     if (active) {
       current.add(uri);
     } else {
       current.delete(uri);
     }
-    await updateBrowseRememberedUris(Array.from(current));
+    const next = Array.from(current);
+    this.browseConfig.rememberedUris = next;
+    await updateBrowseRememberedUris(next);
   }
 
   private updateContextKeys(editor?: vscode.TextEditor): void {
     const active = editor ? this.states.has(editor.document.uri.toString()) : false;
     void vscode.commands.executeCommand('setContext', 'rstrans.browseModeActive', active);
     this.statusBar.setBrowseActive(active || this.states.size > 0);
+    this.onActiveChange?.(active);
   }
 
   private scheduleViewportScan(editor: vscode.TextEditor, immediate: boolean): void {
@@ -292,10 +358,7 @@ export class BrowseModeController implements vscode.Disposable {
       this.scrollTimers.delete(uri);
     }
 
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    const debounceMs = immediate
-      ? 0
-      : Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300));
+    const debounceMs = immediate ? 0 : Math.max(0, this.browseConfig.scrollDebounceMs);
 
     const timer = setTimeout(() => {
       this.scrollTimers.delete(uri);
@@ -311,7 +374,6 @@ export class BrowseModeController implements vscode.Disposable {
       return;
     }
 
-    // Auto-pause scroll-triggered network requests when all providers are cooling down.
     if (this.statusBar.isAllCooling()) {
       state.pausedByCooldown = true;
       const secs = this.statusBar.getRemainingCooldownSecs();
@@ -333,17 +395,25 @@ export class BrowseModeController implements vscode.Disposable {
       this.inFlightCancels.delete(uri);
     }
 
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    const bufferLines = Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15));
-    const maxLineWidth = Math.max(20, cfg.get<number>('browse.maxLineWidth', 80));
+    if (state.commentCache.size === 0 && editor.visibleRanges.length > 0) {
+      const topLine = editor.visibleRanges[0].start.line;
+      const lineEnd = editor.document.lineAt(Math.min(topLine, editor.document.lineCount - 1)).range.end;
+      editor.setDecorations(this.loadingDecoration, [new vscode.Range(lineEnd, lineEnd)]);
+    }
+
+    const bufferLines = this.browseConfig.viewportBufferLines;
+    const maxLineWidth = this.browseConfig.maxLineWidth;
+
+    const docVersion = editor.document.version;
+    const requestedRanges = editor.visibleRanges.map((r) => ({
+      start: { line: r.start.line, character: r.start.character },
+      end: { line: r.end.line, character: r.end.character },
+    }));
 
     const params: ViewportRequest = {
       uri,
-      version: editor.document.version,
-      visibleRanges: editor.visibleRanges.map((r) => ({
-        start: { line: r.start.line, character: r.start.character },
-        end: { line: r.end.line, character: r.end.character },
-      })),
+      version: docVersion,
+      visibleRanges: requestedRanges,
       bufferLines,
       maxLineWidth,
     };
@@ -380,9 +450,12 @@ export class BrowseModeController implements vscode.Disposable {
       if (this.inFlightCancels.get(uri) === handle.cancel) {
         this.inFlightCancels.delete(uri);
       }
+      const liveForLoading = vscode.window.visibleTextEditors.find(
+        (e) => e.document.uri.toString() === uri,
+      );
+      liveForLoading?.setDecorations(this.loadingDecoration, []);
     }
 
-    // Re-check state after async call
     const currentState = this.states.get(uri);
     if (!currentState) {
       return;
@@ -390,13 +463,36 @@ export class BrowseModeController implements vscode.Disposable {
     if (response.allProvidersCooling) {
       currentState.pausedByCooldown = true;
     }
-    currentState.comments = response.comments;
-    currentState.lastRenderedVersion = editor.document.version;
+
+    // If document version changed since last render, replace cache cleanly; otherwise merge
+    // so scrolling never drops already-translated CodeLenses or causes layout thrashing.
+    if (currentState.lastRenderedVersion !== docVersion) {
+      currentState.commentCache.clear();
+      currentState.scannedIntervals = [];
+      currentState.lastRenderedVersion = docVersion;
+    }
+
+    let cacheChanged = false;
+    for (const c of response.comments) {
+      const key = commentKey(c);
+      const prev = currentState.commentCache.get(key);
+      if (!prev || prev.fullTranslation !== c.fullTranslation || prev.lines.length !== c.lines.length) {
+        currentState.commentCache.set(key, c);
+        cacheChanged = true;
+      }
+    }
+
+    const maxLine = Math.max(0, editor.document.lineCount - 1);
+    for (const r of requestedRanges) {
+      const covStart = Math.max(0, r.start.line - bufferLines);
+      const covEnd = Math.min(maxLine, r.end.line + bufferLines);
+      currentState.scannedIntervals = mergeInterval(currentState.scannedIntervals, covStart, covEnd);
+    }
 
     const liveEditor = vscode.window.visibleTextEditors.find(
       (e) => e.document.uri.toString() === uri,
     );
-    if (liveEditor) {
+    if (liveEditor && (cacheChanged || currentState.commentCache.size === 0)) {
       this.applyDecorations(liveEditor);
     }
   }
@@ -408,78 +504,34 @@ export class BrowseModeController implements vscode.Disposable {
       return;
     }
 
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    const autoRevealOnCursor = cfg.get<boolean>('browse.autoRevealOnCursor', true);
+    // Below-line contrast mode: render each translated line as a native CodeLens
+    // directly above `line + 1` (i.e., right underneath the comment line).
+    const codeLensItems: CodeLensLineItem[] = [];
+    const fallbackOptions: vscode.DecorationOptions[] = [];
 
-    if (state.viewMode === 'sideBySide') {
-      const options: vscode.DecorationOptions[] = [];
-      for (const comment of state.comments) {
-        const hover = new vscode.MarkdownString(
-          `**原文 / 译文** (*${comment.providerId}${comment.fromCache ? ' · 缓存' : ''}*)\n\n${comment.fullTranslation}`,
-        );
-        for (const line of comment.lines) {
-          if (line.line >= editor.document.lineCount || line.text.trim().length === 0) {
-            continue;
+    for (const comment of state.commentCache.values()) {
+      let fallbackHover: vscode.MarkdownString | undefined;
+      for (const line of comment.lines) {
+        if (line.line >= editor.document.lineCount || line.text.trim().length === 0) {
+          continue;
+        }
+        const nextLine = line.line + 1;
+        if (nextLine < editor.document.lineCount) {
+          codeLensItems.push({ line: nextLine, text: line.text });
+        } else {
+          if (!fallbackHover) {
+            const formattedFull = formatMarkdownHardBreaks(comment.fullTranslation);
+            fallbackHover = new vscode.MarkdownString(
+              `**原文 / 译文** (*${comment.providerId}${comment.fromCache ? ' · 缓存' : ''}*)\n\n${formattedFull}`,
+            );
           }
           const docLine = editor.document.lineAt(line.line);
           const pos = docLine.range.end;
-          options.push({
+          fallbackOptions.push({
             range: new vscode.Range(pos, pos),
-            hoverMessage: hover,
+            hoverMessage: fallbackHover,
             renderOptions: {
               after: {
-                contentText: `// ${line.text}`,
-              },
-            },
-          });
-        }
-      }
-      editor.setDecorations(this.replaceHiddenDecoration, []);
-      editor.setDecorations(this.replaceTextDecoration, []);
-      editor.setDecorations(this.sideBySideDecoration, options);
-      return;
-    }
-
-    // Replace view mode: mask original comment spans with translated text,
-    // lifting the mask when cursor/selection overlaps the comment block.
-    const hiddenOptions: vscode.DecorationOptions[] = [];
-    const textOptions: vscode.DecorationOptions[] = [];
-
-    const selections = editor.selections.map((s) => ({
-      start: { line: s.start.line, character: s.start.character },
-      end: { line: s.end.line, character: s.end.character },
-    }));
-
-    for (const comment of state.comments) {
-      const isCursorInside =
-        autoRevealOnCursor &&
-        selections.some((sel) => selectionIntersectsBlockLines(sel, comment.blockRange));
-
-      if (isCursorInside) {
-        // Lift mask so the user can read/edit the original comment directly.
-        continue;
-      }
-
-      const hover = new vscode.MarkdownString(
-        `**译文** (*${comment.providerId}${comment.fromCache ? ' · 缓存' : ''}*)\n\n${comment.fullTranslation}\n\n*将光标移入此注释块可还原原文编辑*`,
-      );
-
-      for (const line of comment.lines) {
-        const range = new vscode.Range(
-          line.originalRange.start.line,
-          line.originalRange.start.character,
-          line.originalRange.end.line,
-          line.originalRange.end.character,
-        );
-        if (!range.isEmpty) {
-          hiddenOptions.push({ range, hoverMessage: hover });
-        }
-        if (line.text.trim().length > 0) {
-          textOptions.push({
-            range: new vscode.Range(range.start, range.start),
-            hoverMessage: hover,
-            renderOptions: {
-              before: {
                 contentText: line.text,
               },
             },
@@ -488,9 +540,13 @@ export class BrowseModeController implements vscode.Disposable {
       }
     }
 
-    editor.setDecorations(this.sideBySideDecoration, []);
-    editor.setDecorations(this.replaceHiddenDecoration, hiddenOptions);
-    editor.setDecorations(this.replaceTextDecoration, textOptions);
+    // Sort by line number for stable diff comparison inside PlaceholderCodeLensProvider.
+    codeLensItems.sort((a, b) => a.line - b.line);
+    const changed = this.codeLens.setItems(uri, codeLensItems);
+    if (changed) {
+      state.ignoreVisibleRangeUntil = Date.now() + 450;
+    }
+    editor.setDecorations(this.fallbackAfterDecoration, fallbackOptions);
   }
 
   private cancelPending(uri: string): void {
@@ -515,9 +571,10 @@ export class BrowseModeController implements vscode.Disposable {
       cancel();
     }
     this.inFlightCancels.clear();
-    this.sideBySideDecoration.dispose();
-    this.replaceHiddenDecoration.dispose();
-    this.replaceTextDecoration.dispose();
+    this.states.clear();
+    this.loadingDecoration.dispose();
+    this.fallbackAfterDecoration.dispose();
+    this.codeLens.clearAll();
     for (const d of this.disposables) {
       d.dispose();
     }

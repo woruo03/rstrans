@@ -46,7 +46,8 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
     match notif.method.as_str() {
         methods::DOC_SYNC => match parse_params::<DocSyncParams>(notif.params) {
             Ok(params) => {
-                let extract_cfg = state.config_snapshot().extract;
+                let cfg = state.config_snapshot();
+                let extract_cfg = &cfg.extract;
                 let merge_mode = if extract_cfg.merge_adjacent_line_comments {
                     MergeLineComments::Enabled
                 } else {
@@ -178,7 +179,7 @@ async fn handle_config_update(state: &DaemonState, params: Value) -> Result<Valu
 
     if let Err(err) = state.cache.update_config(effective_cfg.cache.clone()).await {
         // Roll back engine config so cache and engine remain consistent.
-        if let Err(rollback_err) = state.engine.update_config(prev_cfg) {
+        if let Err(rollback_err) = state.engine.update_config((*prev_cfg).clone()) {
             tracing::error!(error = %rollback_err, "failed to roll back engine config");
         }
         return Err(RpcError::new(

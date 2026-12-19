@@ -14,7 +14,7 @@ pub enum ProviderType {
     /// Google Translate mobile/web v2 endpoint.
     Google2,
     /// Google Translate legacy v1 endpoint.
-    Google1,
+    Google,
     /// Microsoft Bing Translator endpoint.
     Bing,
     /// OpenAI-compatible chat completions endpoint.
@@ -325,31 +325,16 @@ impl Default for HoverConfig {
     }
 }
 
-/// Default rendering mode for browse-mode comment translation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BrowseViewMode {
-    /// Render translation beside the original code.
-    #[default]
-    SideBySide,
-    /// Visually replace original comment text with translated text.
-    Replace,
-}
-
 /// Viewport comment browse-mode settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrowseConfig {
-    /// Default view mode when enabling browse translation.
-    pub default_view_mode: BrowseViewMode,
     /// Extra lines above and below the visible range to prefetch.
     pub viewport_buffer_lines: u32,
     /// Scroll debounce delay in milliseconds.
     pub scroll_debounce_ms: u64,
     /// Target column width for wrapped comment lines.
     pub max_line_width: usize,
-    /// Temporarily reveal original text when the cursor enters a comment.
-    pub auto_reveal_on_cursor: bool,
     /// Persist active browse URIs per workspace.
     pub remember_per_workspace: bool,
     /// URIs remembered for automatic browse activation.
@@ -359,11 +344,9 @@ pub struct BrowseConfig {
 impl Default for BrowseConfig {
     fn default() -> Self {
         Self {
-            default_view_mode: BrowseViewMode::SideBySide,
             viewport_buffer_lines: 15,
             scroll_debounce_ms: 300,
             max_line_width: 80,
-            auto_reveal_on_cursor: true,
             remember_per_workspace: false,
             remembered_uris: Vec::new(),
         }

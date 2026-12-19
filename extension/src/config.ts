@@ -2,7 +2,6 @@ import * as vscode from 'vscode';
 import { cloneProvider, sanitizeProviders } from './helpers';
 import {
   DEFAULT_VAR_NAME_STYLES,
-  type BrowseViewMode,
   type HoverDisplayMode,
   type LogLevel,
   type MarkdownViewMode,
@@ -12,6 +11,102 @@ import {
 } from './types';
 
 const SECTION = 'rstrans';
+
+export const TARGET_LANGUAGES: ReadonlyArray<readonly [string, string]> = [
+  ['zh-CN', '简体中文'],
+  ['zh-TW', '繁體中文'],
+  ['en', 'English'],
+  ['ja', '日本語'],
+  ['ko', '한국어'],
+  ['fr', 'Français'],
+  ['de', 'Deutsch'],
+  ['es', 'Español'],
+  ['ru', 'Русский'],
+];
+
+const TARGET_LANGUAGE_MAP = new Map<string, string>(TARGET_LANGUAGES);
+
+const SHORT_TARGET_LANGUAGE_MAP = new Map<string, string>([
+  ['zh-CN', '中'],
+  ['zh-TW', '繁'],
+  ['en', 'EN'],
+  ['ja', '日'],
+  ['ko', '韩'],
+  ['fr', 'FR'],
+  ['de', 'DE'],
+  ['es', 'ES'],
+  ['ru', 'RU'],
+]);
+
+export function getTargetLanguageLabel(code: string): string {
+  return TARGET_LANGUAGE_MAP.get(code) ?? code;
+}
+
+export function getShortTargetLanguageLabel(code: string): string {
+  return SHORT_TARGET_LANGUAGE_MAP.get(code) ?? code.toUpperCase();
+}
+
+export async function selectTargetLanguageInteractive(): Promise<string | undefined> {
+  const current = getTargetLanguage();
+  const items: vscode.QuickPickItem[] = TARGET_LANGUAGES.map(([code, label]) => ({
+    label,
+    description: code,
+    detail: code === current ? '当前目标语言' : undefined,
+  }));
+
+  const currentIdx = items.findIndex((i) => i.description === current);
+  if (currentIdx > 0) {
+    const [picked] = items.splice(currentIdx, 1);
+    items.unshift(picked);
+  }
+
+  return await new Promise<string | undefined>((resolve) => {
+    const qp = vscode.window.createQuickPick();
+    qp.items = items;
+    qp.placeholder = '选择翻译目标语言';
+
+    const switchProviderBtn: vscode.QuickInputButton = {
+      iconPath: new vscode.ThemeIcon('sync'),
+      tooltip: '管理 / 切换翻译引擎',
+    };
+    const settingsBtn: vscode.QuickInputButton = {
+      iconPath: new vscode.ThemeIcon('settings-gear'),
+      tooltip: '打开 RsTrans 设置',
+    };
+    qp.buttons = [switchProviderBtn, settingsBtn];
+
+    let resolved = false;
+    const finish = (val: string | undefined): void => {
+      if (resolved) {
+        return;
+      }
+      resolved = true;
+      qp.dispose();
+      resolve(val);
+    };
+
+    qp.onDidTriggerButton(async (btn) => {
+      if (btn === switchProviderBtn) {
+        finish(undefined);
+        await vscode.commands.executeCommand('rstrans.manageProviders');
+      } else if (btn === settingsBtn) {
+        finish(undefined);
+        await vscode.commands.executeCommand('rstrans.openSettings');
+      }
+    });
+
+    qp.onDidAccept(() => {
+      const selected = qp.selectedItems[0];
+      finish(selected?.description);
+    });
+
+    qp.onDidHide(() => {
+      finish(undefined);
+    });
+
+    qp.show();
+  });
+}
 
 export function getRawProviders(): ProviderConfig[] {
   const cfg = vscode.workspace.getConfiguration(SECTION);
@@ -122,11 +217,9 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
       showReplaceAction: cfg.get<boolean>('hover.showReplaceAction', true),
     },
     browse: {
-      defaultViewMode: cfg.get<BrowseViewMode>('browse.defaultViewMode', 'sideBySide'),
       viewportBufferLines: Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15)),
       scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
       maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
-      autoRevealOnCursor: cfg.get<boolean>('browse.autoRevealOnCursor', true),
       rememberPerWorkspace: cfg.get<boolean>('browse.rememberPerWorkspace', false),
       rememberedUris,
     },
@@ -176,12 +269,12 @@ export async function updateProviders(providers: readonly ProviderConfig[]): Pro
   await updateSetting('providers', clean);
 }
 
-export async function updateHoverEnabled(enabled: boolean): Promise<void> {
-  await updateSetting('hover.enabled', enabled);
+export async function updateTargetLanguage(target: string): Promise<void> {
+  await updateSetting('languages.target', target);
 }
 
-export async function updateBrowseDefaultViewMode(mode: BrowseViewMode): Promise<void> {
-  await updateSetting('browse.defaultViewMode', mode);
+export async function updateHoverEnabled(enabled: boolean): Promise<void> {
+  await updateSetting('hover.enabled', enabled);
 }
 
 export async function updateBrowseRememberedUris(uris: string[]): Promise<void> {
@@ -190,6 +283,10 @@ export async function updateBrowseRememberedUris(uris: string[]): Promise<void> 
 
 export async function updateMarkdownDefaultViewMode(mode: MarkdownViewMode): Promise<void> {
   await updateSetting('markdown.defaultViewMode', mode);
+}
+
+export function getTargetLanguage(): string {
+  return vscode.workspace.getConfiguration(SECTION).get<string>('languages.target', 'zh-CN');
 }
 
 export function getHoverEnabled(): boolean {
@@ -201,12 +298,6 @@ export function getHoverDebounceMs(): number {
     0,
     vscode.workspace.getConfiguration(SECTION).get<number>('hover.debounceMs', 100),
   );
-}
-
-export function getBrowseDefaultViewMode(): BrowseViewMode {
-  return vscode.workspace
-    .getConfiguration(SECTION)
-    .get<BrowseViewMode>('browse.defaultViewMode', 'sideBySide');
 }
 
 export function getMarkdownDefaultViewMode(): MarkdownViewMode {

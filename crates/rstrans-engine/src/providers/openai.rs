@@ -12,8 +12,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, is_captcha_response, is_localhost_url, map_reqwest_error,
-    normalize_base_url, resolve_endpoint, resolve_optional_api_key,
+    is_localhost_url, normalize_base_url, resolve_endpoint, resolve_optional_api_key,
+    send_checked_text,
 };
 
 /// Default base URL for OpenAI-compatible API calls (`DeepSeek`).
@@ -116,28 +116,7 @@ impl OpenAiProvider {
             req = req.bearer_auth(key);
         }
 
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let resp_body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &resp_body));
-        }
-
-        if is_captcha_response(&headers, &resp_body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
+        let resp_body = send_checked_text(req, cancel).await?;
         extract_assistant_content(&resp_body)
     }
 }

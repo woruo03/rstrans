@@ -11,8 +11,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider,
-    build_http_client_for_url, classify_http_error, is_captcha_response, map_reqwest_error,
-    normalize_base_url,
+    build_http_client_for_url, normalize_base_url, send_checked_text,
 };
 
 /// Default base URL for Google Translate v2.
@@ -89,28 +88,7 @@ impl Google2Provider {
             .header("X-Goog-Api-Key", &self.api_key)
             .body(serialized);
 
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
+        let body = send_checked_text(req, cancel).await?;
         parse_google2_response(&body, items.len())
     }
 }

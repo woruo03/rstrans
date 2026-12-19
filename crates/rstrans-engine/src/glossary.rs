@@ -1,8 +1,10 @@
 //! Built-in CS/tech terminology preset merged with user `GlossaryConfig`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
+use regex::Regex;
 use rstrans_protocol::config::GlossaryConfig;
 
 /// Default technical terms preserved verbatim when `use_builtin_tech_terms` is enabled.
@@ -83,12 +85,36 @@ pub const BUILTIN_TECH_DNT: &[&str] = &[
     "CD",
 ];
 
-#[derive(Debug, PartialEq, Eq)]
 struct GlossaryInner {
     enabled: bool,
     do_not_translate: Vec<String>,
     terms: Vec<(String, String)>,
+    terms_lower: HashMap<String, String>,
+    terms_regex: Option<Regex>,
+    dnt_regex: Option<Regex>,
     hash: String,
+}
+
+impl PartialEq for GlossaryInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.hash == other.hash
+            && self.do_not_translate == other.do_not_translate
+            && self.terms == other.terms
+    }
+}
+
+impl Eq for GlossaryInner {}
+
+impl fmt::Debug for GlossaryInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlossaryInner")
+            .field("enabled", &self.enabled)
+            .field("do_not_translate", &self.do_not_translate)
+            .field("terms", &self.terms)
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Compiled, cheaply cloneable glossary used for placeholder protection and LLM prompt injection.
@@ -114,6 +140,9 @@ impl Glossary {
                     enabled: false,
                     do_not_translate: Vec::new(),
                     terms: Vec::new(),
+                    terms_lower: HashMap::new(),
+                    terms_regex: None,
+                    dnt_regex: None,
                     hash: hasher.finalize().to_hex().to_string(),
                 }),
             };
@@ -166,11 +195,23 @@ impl Glossary {
             update_len_prefixed(&mut hasher, dst.as_bytes());
         }
 
+        let mut terms_lower = HashMap::with_capacity(terms.len());
+        for (src, dst) in &terms {
+            terms_lower
+                .entry(src.to_lowercase())
+                .or_insert_with(|| dst.clone());
+        }
+        let terms_regex = build_alternation_regex(terms.iter().map(|(src, _)| src.as_str()));
+        let dnt_regex = build_alternation_regex(do_not_translate.iter().map(String::as_str));
+
         Self {
             inner: Arc::new(GlossaryInner {
                 enabled: true,
                 do_not_translate,
                 terms,
+                terms_lower,
+                terms_regex,
+                dnt_regex,
                 hash: hasher.finalize().to_hex().to_string(),
             }),
         }
@@ -196,10 +237,42 @@ impl Glossary {
         &self.inner.terms
     }
 
+    /// Return precompiled alternation regex matching explicit glossary terms, if available.
+    pub(crate) fn terms_regex(&self) -> Option<&Regex> {
+        self.inner.terms_regex.as_ref()
+    }
+
+    /// Return precompiled alternation regex matching do-not-translate terms, if available.
+    pub(crate) fn dnt_regex(&self) -> Option<&Regex> {
+        self.inner.dnt_regex.as_ref()
+    }
+
+    /// Look up the target override for a matched term string (Unicode case-insensitive).
+    pub(crate) fn lookup_term_override(&self, matched: &str) -> Option<&str> {
+        let lower = matched.to_lowercase();
+        self.inner.terms_lower.get(&lower).map(String::as_str)
+    }
+
     /// Return explicit glossary terms appearing in `text` (case-insensitive boundary check).
     pub fn match_terms(&self, text: &str) -> Vec<(&str, &str)> {
         if !self.inner.enabled {
             return Vec::new();
+        }
+        if let Some(re) = &self.inner.terms_regex {
+            let mut matched = HashSet::new();
+            for mat in re.find_iter(text) {
+                matched.insert(mat.as_str().to_lowercase());
+            }
+            if matched.is_empty() {
+                return Vec::new();
+            }
+            return self
+                .inner
+                .terms
+                .iter()
+                .filter(|(src, _)| matched.contains(&src.to_lowercase()))
+                .map(|(src, dst)| (src.as_str(), dst.as_str()))
+                .collect();
         }
         self.inner
             .terms
@@ -213,6 +286,22 @@ impl Glossary {
     pub fn match_dnt(&self, text: &str) -> Vec<&str> {
         if !self.inner.enabled {
             return Vec::new();
+        }
+        if let Some(re) = &self.inner.dnt_regex {
+            let mut matched = HashSet::new();
+            for mat in re.find_iter(text) {
+                matched.insert(mat.as_str().to_lowercase());
+            }
+            if matched.is_empty() {
+                return Vec::new();
+            }
+            return self
+                .inner
+                .do_not_translate
+                .iter()
+                .filter(|term| matched.contains(&term.to_lowercase()))
+                .map(String::as_str)
+                .collect();
         }
         self.inner
             .do_not_translate
@@ -370,6 +459,36 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
         }
     }
     None
+}
+
+fn build_alternation_regex<'a>(entries: impl IntoIterator<Item = &'a str>) -> Option<Regex> {
+    let mut pattern = String::from("(?i)");
+    let mut count = 0usize;
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        if count > 0 {
+            pattern.push('|');
+        }
+        if entry.is_ascii() {
+            let bytes = entry.as_bytes();
+            if is_word_byte(bytes[0]) {
+                pattern.push_str(r"\b");
+            }
+            pattern.push_str(&regex::escape(entry));
+            if is_word_byte(bytes[bytes.len() - 1]) {
+                pattern.push_str(r"\b");
+            }
+        } else {
+            pattern.push_str(&regex::escape(entry));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Regex::new(&pattern).ok()
 }
 
 fn is_word_byte(b: u8) -> bool {

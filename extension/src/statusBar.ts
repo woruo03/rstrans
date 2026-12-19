@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { formatStatusBar } from './helpers';
+import { getShortTargetLanguageLabel, getTargetLanguageLabel } from './config';
+import { formatProviderDisplayName, formatStatusBar } from './helpers';
 import type { StatusNotification } from './types';
 
 export class StatusBarController implements vscode.Disposable {
@@ -8,6 +9,7 @@ export class StatusBarController implements vscode.Disposable {
   private browseActive = false;
   private daemonConnected = false;
   private primaryProviderId = 'google2';
+  private targetLanguage = 'zh-CN';
   private status: StatusNotification | null = null;
   private cooldownEndsAtMs: number | null = null;
   private countdownTimer: NodeJS.Timeout | null = null;
@@ -15,6 +17,7 @@ export class StatusBarController implements vscode.Disposable {
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
+    this.item.command = 'rstrans.openControlCenter';
     this.item.show();
     this.render();
   }
@@ -26,6 +29,11 @@ export class StatusBarController implements vscode.Disposable {
 
   setBrowseActive(active: boolean): void {
     this.browseActive = active;
+    this.render();
+  }
+
+  setTargetLanguage(lang: string): void {
+    this.targetLanguage = lang;
     this.render();
   }
 
@@ -47,6 +55,12 @@ export class StatusBarController implements vscode.Disposable {
     this.onCooldownExpired = cb;
   }
 
+  getActiveProviderDisplay(): string {
+    const activeId = this.status?.activeProviderId ?? this.primaryProviderId;
+    const providerStatus = this.status?.providers.find((p) => p.id === activeId);
+    return formatProviderDisplayName(activeId || 'none', providerStatus?.type);
+  }
+
   updateStatus(status: StatusNotification): void {
     this.status = status;
 
@@ -55,8 +69,14 @@ export class StatusBarController implements vscode.Disposable {
       minRetrySecs = status.nextRetryAfterSecs;
     } else {
       for (const p of status.providers) {
-        if (p.enabled && p.state === 'open' && typeof p.retryAfterSecs === 'number' && p.retryAfterSecs > 0) {
-          minRetrySecs = minRetrySecs === null ? p.retryAfterSecs : Math.min(minRetrySecs, p.retryAfterSecs);
+        if (
+          p.enabled &&
+          p.state === 'open' &&
+          typeof p.retryAfterSecs === 'number' &&
+          p.retryAfterSecs > 0
+        ) {
+          minRetrySecs =
+            minRetrySecs === null ? p.retryAfterSecs : Math.min(minRetrySecs, p.retryAfterSecs);
         }
       }
     }
@@ -125,6 +145,9 @@ export class StatusBarController implements vscode.Disposable {
   private render(): void {
     const remaining = this.getRemainingCooldownSecs();
     const display = formatStatusBar({
+      targetLang: this.targetLanguage,
+      targetLangLabel: getTargetLanguageLabel(this.targetLanguage),
+      targetLangShort: getShortTargetLanguageLabel(this.targetLanguage),
       hoverEnabled: this.hoverEnabled,
       browseActive: this.browseActive,
       status: this.status,
@@ -134,8 +157,13 @@ export class StatusBarController implements vscode.Disposable {
     });
 
     this.item.text = display.text;
-    this.item.tooltip = display.tooltip;
     this.item.command = display.command;
+
+    const md = new vscode.MarkdownString(display.tooltipMarkdown, true);
+    md.isTrusted = true;
+    md.supportHtml = false;
+    this.item.tooltip = md;
+
     this.item.backgroundColor = display.isCooling
       ? new vscode.ThemeColor('statusBarItem.warningBackground')
       : undefined;

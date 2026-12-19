@@ -15,12 +15,19 @@ export class DocSyncManager implements vscode.Disposable {
   constructor(
     private readonly rpc: RpcClient,
     private readonly logger: Logger,
+    private readonly shouldAutoSync: (uri: string) => boolean = () => true,
   ) {
     this.disposables.push(
       vscode.workspace.onDidOpenTextDocument((doc) => {
+        if (!this.shouldAutoSync(doc.uri.toString())) {
+          return;
+        }
         this.syncDocument(doc, true);
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
+        if (!this.shouldAutoSync(event.document.uri.toString())) {
+          return;
+        }
         this.scheduleSync(event.document);
       }),
       vscode.workspace.onDidCloseTextDocument((doc) => {
@@ -32,7 +39,9 @@ export class DocSyncManager implements vscode.Disposable {
   resyncAllOpenDocuments(): void {
     this.syncedVersions.clear();
     for (const doc of vscode.workspace.textDocuments) {
-      this.syncDocument(doc, true);
+      if (this.shouldAutoSync(doc.uri.toString())) {
+        this.syncDocument(doc, true);
+      }
     }
   }
 
@@ -58,6 +67,9 @@ export class DocSyncManager implements vscode.Disposable {
     }
     const timer = setTimeout(() => {
       this.debounceTimers.delete(key);
+      if (!this.shouldAutoSync(key)) {
+        return;
+      }
       this.syncDocument(doc, false);
     }, CHANGE_DEBOUNCE_MS);
     this.debounceTimers.set(key, timer);
@@ -67,18 +79,19 @@ export class DocSyncManager implements vscode.Disposable {
     if (!this.rpc.isConnected() || !isSupportedDocumentScheme(doc.uri.scheme)) {
       return false;
     }
+    const key = doc.uri.toString();
+    if (!force && this.syncedVersions.get(key) === doc.version) {
+      return true;
+    }
+
     const text = doc.getText();
     const maxBytes = getMaxFileSizeBytes();
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
       this.logger.debug(
         'docSync',
-        `Skipping ${doc.uri.toString()} (exceeds maxFileSizeBytes=${maxBytes})`,
+        `Skipping ${key} (exceeds maxFileSizeBytes=${maxBytes})`,
       );
       return false;
-    }
-    const key = doc.uri.toString();
-    if (!force && this.syncedVersions.get(key) === doc.version) {
-      return true;
     }
 
     const params: DocSyncParams = {

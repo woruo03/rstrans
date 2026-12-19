@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   addProvider,
+  formatProviderDisplayName,
+  formatShortProviderName,
   formatStatusBar,
   generateUniqueProviderId,
   HoverReplaceStore,
@@ -9,13 +11,11 @@ import {
   makeHoverLockKey,
   moveProvider,
   NdjsonLineBuffer,
-  rangesOverlap,
   redactProviderForLog,
   removeProvider,
   sanitizeNonceBytes,
   sanitizeProviders,
   ScrollSyncLock,
-  selectionIntersectsBlockLines,
   shouldLogLevel,
   toggleProviderEnabled,
 } from '../src/helpers';
@@ -210,9 +210,30 @@ describe('HoverReplaceStore', () => {
   });
 });
 
+describe('Provider naming helpers', () => {
+  it('formats short provider names for status bar compactness', () => {
+    assert.equal(formatShortProviderName('google2', 'google2'), 'G2');
+    assert.equal(formatShortProviderName('google', 'google'), 'G');
+    assert.equal(formatShortProviderName('bing', 'bing'), 'Bing');
+    assert.equal(formatShortProviderName('deepseek', 'openaiCompatible'), 'DS');
+    assert.equal(formatShortProviderName('openai', 'openaiCompatible'), 'openai');
+    assert.equal(formatShortProviderName('custom-llm', 'openaiCompatible'), 'custo…');
+  });
+
+  it('formats friendly provider display names', () => {
+    assert.equal(formatProviderDisplayName('google2', 'google2'), 'Google2');
+    assert.equal(formatProviderDisplayName('google', 'google'), 'Google');
+    assert.equal(formatProviderDisplayName('bing', 'bing'), 'Bing');
+    assert.equal(formatProviderDisplayName('deepseek', 'openaiCompatible'), 'deepseek');
+  });
+});
+
 describe('Status bar formatting', () => {
   it('shows spinner when daemon is disconnected', () => {
     const display = formatStatusBar({
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: '中',
       hoverEnabled: true,
       browseActive: false,
       status: null,
@@ -220,13 +241,14 @@ describe('Status bar formatting', () => {
       remainingCooldownSecs: null,
       daemonConnected: false,
     });
-    assert.match(display.text, /sync~spin/);
-    assert.match(display.text, /\[H\]/);
+    assert.equal(display.text, '$(sync~spin) RsTrans');
     assert.equal(display.isCooling, false);
-    assert.equal(display.command, 'rstrans.manageProviders');
+    assert.equal(display.command, 'rstrans.openControlCenter');
+    assert.match(display.tooltipMarkdown, /守护进程连接中/);
+    assert.match(display.tooltipMarkdown, /悬停 开/);
   });
 
-  it('shows countdown and resetCircuitBreakers command when all cooling', () => {
+  it('shows compact cooldown text and reset link when all cooling', () => {
     const status: StatusNotification = {
       providers: [
         {
@@ -245,6 +267,9 @@ describe('Status bar formatting', () => {
       activeProviderId: 'google2',
     };
     const display = formatStatusBar({
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: '中',
       hoverEnabled: true,
       browseActive: true,
       status,
@@ -252,15 +277,67 @@ describe('Status bar formatting', () => {
       remainingCooldownSecs: 42,
       daemonConnected: true,
     });
-    assert.match(display.text, /42s/);
-    assert.match(display.text, /\[HB\]/);
+    assert.equal(display.text, '$(warning) 冷却 42s');
     assert.equal(display.isCooling, true);
-    assert.equal(display.command, 'rstrans.resetCircuitBreakers');
-    assert.match(display.tooltip, /HTTP 429/);
+    assert.equal(display.command, 'rstrans.openControlCenter');
+    assert.match(display.tooltipMarkdown, /HTTP 429/);
+    assert.match(display.tooltipMarkdown, /\*\*Google2\*\*/);
+    assert.doesNotMatch(display.tooltipMarkdown, /google2 \[google2\]/);
+    assert.match(display.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
+    assert.match(display.tooltipMarkdown, /悬停 开/);
+    assert.match(display.tooltipMarkdown, /下行对照 开/);
   });
 
-  it('shows active provider when healthy', () => {
+  it('shows compact healthy text with short target lang and provider', () => {
     const display = formatStatusBar({
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: '中',
+      hoverEnabled: false,
+      browseActive: false,
+      status: {
+        providers: [
+          {
+            id: 'google2',
+            type: 'google2',
+            enabled: true,
+            state: 'closed',
+            consecutiveFailures: 0,
+            consecutiveTrips: 0,
+          },
+          {
+            id: 'google',
+            type: 'google',
+            enabled: false,
+            state: 'closed',
+            consecutiveFailures: 0,
+            consecutiveTrips: 0,
+          },
+        ],
+        allCooling: false,
+        activeProviderId: 'google2',
+      },
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: null,
+      daemonConnected: true,
+    });
+    assert.equal(display.text, '$(globe) 中 · G2');
+    assert.equal(display.isCooling, false);
+    assert.equal(display.command, 'rstrans.openControlCenter');
+    assert.match(display.tooltipMarkdown, /\*\*RsTrans\*\* · 简体中文/);
+    assert.match(display.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · 正常/);
+    assert.match(display.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · 已禁用/);
+    assert.doesNotMatch(display.tooltipMarkdown, /\[google2\]/);
+    assert.doesNotMatch(display.tooltipMarkdown, /`\(google2\)`/);
+    assert.doesNotMatch(display.tooltipMarkdown, /`\(google\)`/);
+    assert.doesNotMatch(display.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
+  });
+
+  it('shows warning with short provider when active provider is cooling in partial cooldown', () => {
+    const display = formatStatusBar({
+      targetLang: 'zh-CN',
+      targetLangLabel: '简体中文',
+      targetLangShort: '中',
       hoverEnabled: false,
       browseActive: false,
       status: {
@@ -268,6 +345,15 @@ describe('Status bar formatting', () => {
           {
             id: 'deepseek',
             type: 'openaiCompatible',
+            enabled: true,
+            state: 'open',
+            retryAfterSecs: 18,
+            consecutiveFailures: 3,
+            consecutiveTrips: 1,
+          },
+          {
+            id: 'google2',
+            type: 'google2',
             enabled: true,
             state: 'closed',
             consecutiveFailures: 0,
@@ -277,17 +363,21 @@ describe('Status bar formatting', () => {
         allCooling: false,
         activeProviderId: 'deepseek',
       },
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
+      primaryProviderId: 'deepseek',
+      remainingCooldownSecs: 18,
       daemonConnected: true,
     });
-    assert.match(display.text, /deepseek/);
-    assert.equal(display.isCooling, false);
-    assert.equal(display.command, 'rstrans.manageProviders');
+    assert.equal(display.text, '$(warning) DS 18s');
+    assert.equal(display.isCooling, true);
+    assert.equal(display.command, 'rstrans.openControlCenter');
+    assert.match(display.tooltipMarkdown, /\*\*deepseek\*\* `\(openaiCompatible\)` · 冷却 18s/);
   });
 
   it('clears cooling state once remainingCooldownSecs reaches null after expiry', () => {
     const display = formatStatusBar({
+      targetLang: 'en',
+      targetLangLabel: 'English',
+      targetLangShort: 'EN',
       hoverEnabled: false,
       browseActive: true,
       status: {
@@ -309,38 +399,13 @@ describe('Status bar formatting', () => {
       daemonConnected: true,
     });
     assert.equal(display.isCooling, false);
-    assert.match(display.text, /google2/);
-    assert.match(display.text, /\[B\]/);
-    assert.equal(display.command, 'rstrans.manageProviders');
+    assert.equal(display.text, '$(globe) EN · G2');
+    assert.equal(display.command, 'rstrans.openControlCenter');
+    assert.match(display.tooltipMarkdown, /\$\(sync\) \*\*Google2\*\* · 探测中/);
   });
 });
 
 describe('Misc pure helpers', () => {
-  it('checks range overlap and cursor block intersection', () => {
-    const block = { start: { line: 5, character: 0 }, end: { line: 8, character: 20 } };
-    assert.equal(
-      selectionIntersectsBlockLines(
-        { start: { line: 6, character: 2 }, end: { line: 6, character: 2 } },
-        block,
-      ),
-      true,
-    );
-    assert.equal(
-      selectionIntersectsBlockLines(
-        { start: { line: 4, character: 0 }, end: { line: 4, character: 10 } },
-        block,
-      ),
-      false,
-    );
-    assert.equal(
-      rangesOverlap(
-        { start: { line: 1, character: 0 }, end: { line: 1, character: 5 } },
-        { start: { line: 1, character: 5 }, end: { line: 1, character: 9 } },
-      ),
-      true,
-    );
-  });
-
   it('filters log levels, schemes, lock keys, and nonces', () => {
     assert.equal(shouldLogLevel('info', 'error'), true);
     assert.equal(shouldLogLevel('info', 'warn'), true);

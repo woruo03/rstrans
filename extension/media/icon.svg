@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1529" />
+      <stop offset="48%" stop-color="#17347A" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <clipPath id="whiteBubbleClip">
+      <rect x="96" y="108" width="176" height="164" rx="32" />
+    </clipPath>
+  </defs>
+
+  
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGrad)" />
+
+  
+  <rect x="96" y="108" width="176" height="164" rx="32" fill="#FFFFFF" />
+  <path d="M128 268 L128 300 C128 308 136 312 142 306 L176 268 Z" fill="#FFFFFF" />
+
+  
+  <path d="M192 152 L154 190 L192 228" stroke="#1A2F6E" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" />
+
+  
+  <rect x="232" y="220" width="184" height="166" rx="32" fill="#00B4D8" />
+  <path d="M332 384 L368 418 C374 423 382 419 382 411 L382 384 Z" fill="#00B4D8" />
+
+  
+  <rect x="232" y="220" width="184" height="166" rx="32" fill="#00E5FF" clip-path="url(#whiteBubbleClip)" />
+
+  
+  <path d="M314 265 L352 303 L314 341" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" />
+
+  
+  <path d="M318 224 C314 186 286 168 242 168" stroke="#00B4D8" stroke-width="13" stroke-linecap="round" />
+  <path d="M262 148 L240 168 L262 188" stroke="#00B4D8" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" />
+
+  
+  <path d="M188 270 C194 308 224 326 270 326" stroke="#FFFFFF" stroke-width="13" stroke-linecap="round" />
+  <path d="M250 306 L272 326 L250 346" stroke="#FFFFFF" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

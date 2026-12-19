@@ -51,7 +51,7 @@ pub(crate) enum DocCommand {
 #[derive(Debug)]
 pub(crate) struct DaemonState {
     pub(crate) started_at: Instant,
-    pub(crate) config: RwLock<RuntimeConfig>,
+    pub(crate) config: RwLock<Arc<RuntimeConfig>>,
     pub(crate) config_lock: Mutex<()>,
     pub(crate) cache: TranslationCache,
     pub(crate) engine: TranslationEngine,
@@ -78,7 +78,7 @@ impl DaemonState {
 
         let state = Arc::new(Self {
             started_at: Instant::now(),
-            config: RwLock::new(initial_config),
+            config: RwLock::new(Arc::new(initial_config)),
             config_lock: Mutex::new(()),
             cache,
             engine,
@@ -96,12 +96,12 @@ impl DaemonState {
         Ok((state, doc_worker))
     }
 
-    pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
-        self.config.read().expect("config rwlock poisoned").clone()
+    pub(crate) fn config_snapshot(&self) -> Arc<RuntimeConfig> {
+        Arc::clone(&self.config.read().expect("config rwlock poisoned"))
     }
 
     pub(crate) fn set_config(&self, config: RuntimeConfig) {
-        *self.config.write().expect("config rwlock poisoned") = config;
+        *self.config.write().expect("config rwlock poisoned") = Arc::new(config);
     }
 
     /// Wait until all previously queued `doc/sync` and `doc/close` commands have completed.

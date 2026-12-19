@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use rstrans_protocol::config::{BatchConfig, ProviderType, RateLimitConfig};
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -20,7 +20,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, is_captcha_response, map_reqwest_error,
+    classify_http_error, send_cancellable_text, send_checked_text,
 };
 
 /// Default Bing Web Translator page URL used to obtain `IG`/`IID`/abuse-prevention tokens.
@@ -179,23 +179,11 @@ impl BingProvider {
         translator_url: &str,
         cancel: &CancellationToken,
     ) -> Result<CachedWebAuth, EngineError> {
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .get(translator_url)
-                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let final_url = response.url().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
+        let req = self
+            .client
+            .get(translator_url)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        let (status, headers, final_url, body) = send_cancellable_text(req, cancel).await?;
 
         if !status.is_success() {
             return Err(classify_http_error(status, &headers, &body));
@@ -249,48 +237,23 @@ impl BingProvider {
             ("tryFetchingGenderDebiasedTranslations", "true"),
         ]);
 
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .post(&endpoint)
-                .query(&[
-                    ("isVertical", "1"),
-                    ("IG", auth.ig.as_str()),
-                    ("IID", iid_param.as_str()),
-                ])
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .header(reqwest::header::REFERER, &referer)
-                .header(reqwest::header::ORIGIN, &auth.origin)
-                .body(form_body)
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
+        let req = self
+            .client
+            .post(&endpoint)
+            .query(&[
+                ("isVertical", "1"),
+                ("IG", auth.ig.as_str()),
+                ("IID", iid_param.as_str()),
+            ])
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::REFERER, &referer)
+            .header(reqwest::header::ORIGIN, &auth.origin)
+            .body(form_body);
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            if is_captcha_response(&headers, &body) {
-                return Err(EngineError::CaptchaDetected);
-            }
-            if status == StatusCode::UNAUTHORIZED {
-                return Err(EngineError::Unauthorized401);
-            }
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
+        let body = send_checked_text(req, cancel).await?;
         parse_bing_web_response(&body)
     }
 
@@ -337,27 +300,8 @@ impl BingProvider {
         auth_url: &str,
         cancel: &CancellationToken,
     ) -> Result<CachedJwt, EngineError> {
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client.get(auth_url).send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
+        let req = self.client.get(auth_url);
+        let body = send_checked_text(req, cancel).await?;
 
         let token = body.trim().to_owned();
         if token.is_empty() {
@@ -400,39 +344,14 @@ impl BingProvider {
             query.push(("from", normalize_bing_lang(trimmed_src)));
         }
 
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .post(translate_url)
-                .query(&query)
-                .bearer_auth(jwt)
-                .json(&body_items)
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
+        let req = self
+            .client
+            .post(translate_url)
+            .query(&query)
+            .bearer_auth(jwt)
+            .json(&body_items);
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            if is_captcha_response(&headers, &body) {
-                return Err(EngineError::CaptchaDetected);
-            }
-            if status == StatusCode::UNAUTHORIZED {
-                return Err(EngineError::Unauthorized401);
-            }
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
+        let body = send_checked_text(req, cancel).await?;
         parse_bing_response(&body, items.len())
     }
 }

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { getHoverDebounceMs, getHoverEnabled } from './config';
 import type { DocSyncManager } from './docSync';
 import {
+  formatMarkdownHardBreaks,
   HoverReplaceStore,
   isSupportedDocumentScheme,
   makeHoverLockKey,
@@ -217,7 +218,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
     // 8. Build MarkdownString according to targetKind & displayMode.
     const md = new vscode.MarkdownString(undefined, true);
     const cacheTag = response.fromCache ? ' · 缓存' : '';
-    const translated = response.translatedText.trim();
+    const translated = formatMarkdownHardBreaks(response.translatedText.trim());
 
     if (response.targetKind === 'lsp' || response.targetKind === 'diagnostic') {
       // Render ONLY translated prose so VS Code displays it cleanly below the original LSP hover.
@@ -225,7 +226,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       md.appendMarkdown(`\n\n---\n*RsTrans · ${response.providerId}${cacheTag}*`);
     } else {
       if (response.displayMode === 'appendBelow') {
-        md.appendMarkdown(response.originalText.trim());
+        md.appendMarkdown(formatMarkdownHardBreaks(response.originalText.trim()));
         md.appendMarkdown('\n\n---\n\n');
         md.appendMarkdown(translated);
       } else {

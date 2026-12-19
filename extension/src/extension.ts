@@ -3,9 +3,13 @@ import { BrowseModeController } from './browseMode';
 import {
   getHoverEnabled,
   getLogLevel,
+  getTargetLanguage,
+  getTargetLanguageLabel,
   getWorkspaceRoots,
   readRuntimeConfig,
+  selectTargetLanguageInteractive,
   updateHoverEnabled,
+  updateTargetLanguage,
 } from './config';
 import { DocSyncManager } from './docSync';
 import { replaceFromHover, toVariableName, translateAndReplace } from './editAssist';
@@ -13,6 +17,7 @@ import { HoverReplaceStore } from './helpers';
 import { RsTransHoverProvider } from './hoverProvider';
 import { Logger } from './logger';
 import { MarkdownPreviewManager } from './markdownPreview';
+import { PlaceholderCodeLensProvider } from './placeholderCodeLens';
 import { manageProviders, testProviders } from './providerManager';
 import { RpcClient } from './rpcClient';
 import { clearApiKeyInteractive, setApiKeyInteractive } from './secrets';
@@ -26,12 +31,17 @@ import {
 
 let activeRpc: RpcClient | undefined;
 
+interface ControlCenterItem extends vscode.QuickPickItem {
+  command?: string;
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const logger = new Logger(getLogLevel());
   const statusBar = new StatusBarController();
   const hoverReplaceStore = new HoverReplaceStore();
 
   statusBar.setHoverEnabled(getHoverEnabled());
+  statusBar.setTargetLanguage(getTargetLanguage());
 
   let docSync!: DocSyncManager;
   let browseMode!: BrowseModeController;
@@ -42,10 +52,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const config = await readRuntimeConfig(context.secrets);
     logger.setLevel(config.logging.level);
     statusBar.setHoverEnabled(config.hover.enabled);
+    statusBar.setTargetLanguage(config.languages.target);
     const firstEnabled = config.providers.find((p) => p.enabled) ?? config.providers[0];
     if (firstEnabled) {
       statusBar.setPrimaryProviderId(firstEnabled.id);
     }
+    sidebarView?.updateStatus({
+      providerId: firstEnabled?.id,
+      connected: rpc.isConnected(),
+      sourceLang: config.languages.source,
+      targetLang: config.languages.target,
+    });
 
     if (!rpc.isConnected()) {
       return;
@@ -63,6 +80,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       );
       if (res.activeProviders.length > 0) {
         statusBar.setPrimaryProviderId(res.activeProviders[0]);
+        sidebarView?.updateStatus({
+          providerId: res.activeProviders[0],
+          connected: true,
+          sourceLang: config.languages.source,
+          targetLang: config.languages.target,
+        });
       }
       logger.debug(
         'config',
@@ -81,9 +104,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     onStatus: (status) => {
       statusBar.updateStatus(status);
       browseMode?.handleStatusNotification(status);
+      sidebarView?.updateStatus({
+        providerId: status.activeProviderId,
+        allCooling: status.allCooling,
+        connected: rpc.isConnected(),
+      });
     },
     onConnectionChange: (connected) => {
       statusBar.setDaemonConnected(connected);
+      sidebarView?.updateStatus({ connected });
     },
     onRestart: async () => {
       await syncConfig();
@@ -93,8 +122,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   activeRpc = rpc;
 
-  docSync = new DocSyncManager(rpc, logger);
-  browseMode = new BrowseModeController(rpc, docSync, statusBar, logger);
+  const placeholderCodeLens = new PlaceholderCodeLensProvider();
+  docSync = new DocSyncManager(
+    rpc,
+    logger,
+    (uri) => getHoverEnabled() || browseMode.isActiveFor(uri) || markdownPreview.isTracking(uri),
+  );
+  browseMode = new BrowseModeController(
+    rpc,
+    docSync,
+    statusBar,
+    placeholderCodeLens,
+    logger,
+    context.asAbsolutePath('media/loading.svg'),
+  );
   statusBar.setOnCooldownExpired(() => {
     browseMode.resumePausedAfterCooldown();
   });
@@ -108,17 +149,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     statusBar,
     rpc,
     docSync,
+    placeholderCodeLens,
     browseMode,
     markdownPreview,
+    vscode.languages.registerCodeLensProvider(
+      [{ scheme: 'file' }, { scheme: 'untitled' }],
+      placeholderCodeLens,
+    ),
     hoverProvider,
     vscode.languages.registerHoverProvider(
       [{ scheme: 'file' }, { scheme: 'untitled' }],
       hoverProvider,
     ),
-    vscode.window.registerWebviewViewProvider(SidebarViewProvider.viewId, sidebarView),
+    vscode.window.registerWebviewViewProvider(SidebarViewProvider.viewId, sidebarView, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (!event.affectsConfiguration('rstrans')) {
         return;
+      }
+      if (event.affectsConfiguration('rstrans.browse')) {
+        browseMode.refreshConfig();
       }
       if (event.affectsConfiguration('rstrans.markdown.defaultViewMode')) {
         markdownPreview.syncViewModeFromConfig();
@@ -135,10 +186,110 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // Register all commands
   context.subscriptions.push(
+    vscode.commands.registerCommand('rstrans.openControlCenter', async () => {
+      const hoverOn = getHoverEnabled();
+      const browseOn = browseMode.isActiveForActiveEditor();
+      const targetCode = getTargetLanguage();
+      const targetLabel = getTargetLanguageLabel(targetCode);
+      const activeDisplay = statusBar.getActiveProviderDisplay();
+
+      const items: ControlCenterItem[] = [];
+      if (statusBar.isAllCooling()) {
+        const secs = statusBar.getRemainingCooldownSecs() ?? 0;
+        items.push({
+          label: `$(debug-restart) 立即重置熔断器（冷却中 ${secs}s）`,
+          description: '清除所有冷却状态并重试',
+          command: 'rstrans.resetCircuitBreakers',
+        });
+      }
+
+      items.push(
+        { label: '常用开关', kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: '$(split-vertical) 注释下行对照',
+          description: browseOn ? '已开启' : '已关闭',
+          detail: 'Alt+Shift+Z',
+          command: 'rstrans.toggleBrowse',
+        },
+        {
+          label: '$(comment) 鼠标悬停翻译',
+          description: hoverOn ? '已开启' : '已关闭',
+          detail: 'Alt+Shift+H',
+          command: 'rstrans.toggleHover',
+        },
+        {
+          label: '$(globe) 切换目标语言',
+          description: `${targetLabel} (${targetCode})`,
+          command: 'rstrans.changeTargetLanguage',
+        },
+        { label: '翻译引擎', kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: '$(list-ordered) 管理翻译引擎',
+          description: `当前：${activeDisplay}`,
+          command: 'rstrans.manageProviders',
+        },
+        {
+          label: '$(plug) 连通性测试',
+          command: 'rstrans.testProviders',
+        },
+        {
+          label: '$(debug-restart) 重置熔断冷却',
+          command: 'rstrans.resetCircuitBreakers',
+        },
+        { label: '编辑与预览', kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: '$(symbol-variable) 翻译为变量名',
+          description: 'Alt+Shift+N',
+          command: 'rstrans.toVariableName',
+        },
+        {
+          label: '$(open-preview) Markdown 双语预览',
+          command: 'rstrans.openMarkdownPreview',
+        },
+        { label: '维护与设置', kind: vscode.QuickPickItemKind.Separator },
+        {
+          label: '$(clear-all) 清除翻译缓存',
+          command: 'rstrans.clearCache',
+        },
+        {
+          label: '$(sync) 重启守护进程',
+          command: 'rstrans.restartDaemon',
+        },
+        {
+          label: '$(gear) 打开 RsTrans 设置',
+          command: 'rstrans.openSettings',
+        },
+      );
+
+      const picked = await vscode.window.showQuickPick(items, {
+        title: 'RsTrans 控制中心',
+        placeHolder: `${targetLabel} · ${activeDisplay} — 选择操作`,
+      });
+      if (picked?.command) {
+        await vscode.commands.executeCommand(picked.command);
+      }
+    }),
+    vscode.commands.registerCommand('rstrans.changeTargetLanguage', async () => {
+      const target = await selectTargetLanguageInteractive();
+      if (target) {
+        await updateTargetLanguage(target);
+        statusBar.setTargetLanguage(target);
+        sidebarView.updateStatus({ targetLang: target });
+        await syncConfig();
+        browseMode.rescanActiveEditors();
+        vscode.window.setStatusBarMessage(
+          `RsTrans: 目标语言已切换为 ${getTargetLanguageLabel(target)}`,
+          2500,
+        );
+      }
+    }),
     vscode.commands.registerCommand('rstrans.toggleHover', async () => {
       const next = !getHoverEnabled();
       await updateHoverEnabled(next);
       statusBar.setHoverEnabled(next);
+      if (next && vscode.window.activeTextEditor) {
+        docSync.ensureSynced(vscode.window.activeTextEditor.document);
+      }
       vscode.window.setStatusBarMessage(
         `RsTrans: 悬停翻译已${next ? '开启' : '关闭'}`,
         2500,
@@ -152,9 +303,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('rstrans.disableBrowse', async () => {
       await browseMode.disable();
-    }),
-    vscode.commands.registerCommand('rstrans.toggleBrowseViewMode', async () => {
-      await browseMode.toggleViewMode();
     }),
     vscode.commands.registerCommand('rstrans.translateAndReplace', async () => {
       await translateAndReplace(rpc, docSync, logger);
@@ -233,18 +381,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
-  // Start daemon and send initial config + open documents
-  await rpc.start();
-  if (rpc.isConnected()) {
+  // Start the Rust daemon and push initial config
+  try {
+    await rpc.start();
     await syncConfig();
     docSync.resyncAllOpenDocuments();
     browseMode.rescanActiveEditors();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error('extension', `Failed to start rstrans-daemon: ${msg}`);
+    vscode.window.showErrorMessage(
+      `RsTrans 守护进程启动失败: ${msg}。请检查 rstrans-daemon 二进制是否存在。`,
+    );
   }
 }
 
 export async function deactivate(): Promise<void> {
   if (activeRpc) {
-    await activeRpc.stopGracefully();
+    activeRpc.dispose();
     activeRpc = undefined;
   }
 }

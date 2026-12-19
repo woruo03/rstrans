@@ -344,19 +344,44 @@ fn build_pending_line(
 fn finalize_line_group(group: &[PendingLine]) -> Option<CommentBlock> {
     let first = group.first()?;
     let last = group.last()?;
-    let clean_text = join_paragraphs(group.iter().map(|line| line.body.as_str()));
+    let filtered_bodies: Vec<&str> = group
+        .iter()
+        .map(|line| {
+            let trimmed = line.body.trim();
+            if is_decorative_comment_line(trimmed) {
+                ""
+            } else {
+                trimmed
+            }
+        })
+        .collect();
+    let clean_text = join_paragraphs(filtered_bodies.iter().copied());
     if clean_text.trim().is_empty() {
         return None;
     }
 
+    let first_content = filtered_bodies.iter().position(|b| !b.is_empty());
+    let last_content = filtered_bodies.iter().rposition(|b| !b.is_empty());
+
     let original_lines = group
         .iter()
-        .map(|line| CommentLineMeta {
-            line: line.start_line,
-            indent: line.indent.clone(),
-            prefix: line.prefix.clone(),
-            range: line.line_range,
-            role: CommentLineRole::Content,
+        .enumerate()
+        .map(|(idx, line)| {
+            let role = match (first_content, last_content) {
+                (Some(lo), Some(hi))
+                    if idx >= lo && idx <= hi && !is_decorative_comment_line(line.body.trim()) =>
+                {
+                    CommentLineRole::Content
+                }
+                _ => CommentLineRole::DelimiterOnly,
+            };
+            CommentLineMeta {
+                line: line.start_line,
+                indent: line.indent.clone(),
+                prefix: line.prefix.clone(),
+                range: line.line_range,
+                role,
+            }
         })
         .collect();
 
@@ -556,12 +581,23 @@ fn split_block_comment_lines(
             line_roles.push(CommentLineRole::DelimiterOnly);
         } else if allow_stars && let Some(after_star) = trimmed.strip_prefix('*') {
             line_prefixes.push("*".to_owned());
-            bodies.push(after_star.trim().to_owned());
-            line_roles.push(CommentLineRole::Content);
+            let body = after_star.trim();
+            if is_decorative_comment_line(body) {
+                bodies.push(String::new());
+                line_roles.push(CommentLineRole::DelimiterOnly);
+            } else {
+                bodies.push(body.to_owned());
+                line_roles.push(CommentLineRole::Content);
+            }
         } else {
             line_prefixes.push(String::new());
-            bodies.push(trimmed.to_owned());
-            line_roles.push(CommentLineRole::Content);
+            if is_decorative_comment_line(trimmed) {
+                bodies.push(String::new());
+                line_roles.push(CommentLineRole::DelimiterOnly);
+            } else {
+                bodies.push(trimmed.to_owned());
+                line_roles.push(CommentLineRole::Content);
+            }
         }
     }
 
@@ -613,22 +649,62 @@ fn build_block_line_metas(
     original_lines
 }
 
-/// Join comment line bodies into paragraphs, collapsing intra-paragraph line breaks
-/// into single spaces and keeping empty lines as `"\n\n"` paragraph breaks.
+/// Return `true` when a non-empty comment line consists solely of decorative
+/// punctuation/symbols (such as `===---===//` or `********`) with no letters or digits.
+fn is_decorative_comment_line(trimmed: &str) -> bool {
+    !trimmed.is_empty() && !trimmed.chars().any(char::is_alphanumeric)
+}
+
+/// Return `true` when a comment line starts a structured item (Doxygen/JSDoc `@tag`
+/// or `\tag`, Markdown heading, or list item) that must stay on its own line.
+fn starts_structured_comment_line(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed
+        .strip_prefix('@')
+        .or_else(|| trimmed.strip_prefix('\\'))
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(after_digits) = trimmed.get(digits..)
+        && (after_digits.starts_with(". ") || after_digits.starts_with(") "))
+    {
+        return true;
+    }
+    false
+}
+
+/// Join comment line bodies into paragraphs, collapsing ordinary wrapped prose into
+/// single spaces while preserving blank lines as `"\n\n"` and keeping structured
+/// lines (`@param`, `@throws`, list items, headings) on separate `"\n"` lines.
 fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
 
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_decorative_comment_line(trimmed) {
             if !current.is_empty() {
                 paragraphs.push(std::mem::take(&mut current));
             }
+        } else if current.is_empty() {
+            current.push_str(trimmed);
+        } else if starts_structured_comment_line(trimmed) {
+            current.push('\n');
+            current.push_str(trimmed);
         } else {
-            if !current.is_empty() {
-                current.push(' ');
-            }
+            current.push(' ');
             current.push_str(trimmed);
         }
     }
@@ -1043,6 +1119,68 @@ mod tests {
             line_comment_prefix("//// heading"),
             "//",
             "4+ slashes treated as plain line comment"
+        );
+    }
+
+    #[test]
+    fn preserves_doxygen_tag_line_breaks_and_skips_decorative_dividers() {
+        let dox = "/**\n * Constructor for the count-min sketch.\n *\n * @param width The width of the sketch matrix.\n * @param depth The depth of the sketch matrix.\n * @throws std::invalid_argument if width or depth are zero.\n */";
+        let dox_idx = LineIndex::new(dox);
+        let dox_raw = vec![RawComment {
+            byte_range: 0..dox.len(),
+            start_line: 0,
+            end_line: 6,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: dox.to_owned(),
+        }];
+        let dox_blocks = merge_comments(dox_raw, dox, &dox_idx);
+        assert_eq!(
+            dox_blocks[0].clean_text,
+            "Constructor for the count-min sketch.\n\n@param width The width of the sketch matrix.\n@param depth The depth of the sketch matrix.\n@throws std::invalid_argument if width or depth are zero.",
+            "Doxygen tags stay on distinct lines"
+        );
+
+        let banner = "//===------===//\n//\n// BusTub\n//\n//===------===//\n";
+        let banner_idx = LineIndex::new(banner);
+        let banner_raw = vec![
+            raw_line(banner, &banner_idx, 0, 0),
+            raw_line(banner, &banner_idx, 1, 0),
+            raw_line(banner, &banner_idx, 2, 0),
+            raw_line(banner, &banner_idx, 3, 0),
+            raw_line(banner, &banner_idx, 4, 0),
+        ];
+        let banner_blocks = merge_comments(banner_raw, banner, &banner_idx);
+        assert_eq!(
+            banner_blocks.len(),
+            1,
+            "banner header merges into one block"
+        );
+        assert_eq!(
+            banner_blocks[0].clean_text, "BusTub",
+            "decorative divider lines excluded from translatable text"
+        );
+        assert_eq!(
+            banner_blocks[0].original_lines[0].role,
+            CommentLineRole::DelimiterOnly,
+            "top divider marked DelimiterOnly"
+        );
+        assert_eq!(
+            banner_blocks[0].original_lines[1].role,
+            CommentLineRole::DelimiterOnly,
+            "leading blank line marked DelimiterOnly"
+        );
+        assert_eq!(
+            banner_blocks[0].original_lines[2].role,
+            CommentLineRole::Content,
+            "actual title line marked Content"
+        );
+        assert_eq!(
+            banner_blocks[0].original_lines[4].role,
+            CommentLineRole::DelimiterOnly,
+            "bottom divider marked DelimiterOnly"
         );
     }
 }

@@ -9,10 +9,10 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, is_captcha_response, map_reqwest_error, normalize_base_url,
+    normalize_base_url, send_checked_text,
 };
 
-/// Default base URL for Google Translate v1.
+/// Default base URL for Google Translate.
 pub const DEFAULT_BASE_URL: &str = "https://translate.googleapis.com";
 
 /// Fallback base URL (`dict-chrome-ex`) used when `gtx` and `at` hit CAPTCHA/429.
@@ -27,9 +27,9 @@ enum AtFallback {
     Disabled,
 }
 
-/// Google Translate legacy `GET /translate_a/single` backend.
+/// Google Translate `GET /translate_a/single` backend.
 #[derive(Debug)]
-pub struct Google1Provider {
+pub struct GoogleProvider {
     id: String,
     endpoint: String,
     fallback_endpoint: Option<String>,
@@ -37,8 +37,8 @@ pub struct Google1Provider {
     client: Client,
 }
 
-impl Google1Provider {
-    /// Construct a new [`Google1Provider`] targeting `{base_url}/translate_a/single`.
+impl GoogleProvider {
+    /// Construct a new [`GoogleProvider`] targeting `{base_url}/translate_a/single`.
     ///
     /// When `base_url` matches [`DEFAULT_BASE_URL`], automatic fallbacks to
     /// `POST /translate_a/single?client=at&dt=t&dj=1` and
@@ -68,7 +68,7 @@ impl Google1Provider {
         )
     }
 
-    /// Construct a [`Google1Provider`] with an explicit optional `clients5` fallback base URL.
+    /// Construct a [`GoogleProvider`] with an explicit optional `clients5` fallback base URL.
     pub fn with_fallback(
         id: String,
         base_url: &str,
@@ -116,38 +116,15 @@ impl Google1Provider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .get(&self.endpoint)
-                .query(&[
-                    ("client", "gtx"),
-                    ("sl", src),
-                    ("tl", target_lang),
-                    ("dt", "t"),
-                    ("q", text),
-                ])
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
-        parse_google1_response(&body)
+        let req = self.client.get(&self.endpoint).query(&[
+            ("client", "gtx"),
+            ("sl", src),
+            ("tl", target_lang),
+            ("dt", "t"),
+            ("q", text),
+        ]);
+        let body = send_checked_text(req, cancel).await?;
+        parse_google_response(&body)
     }
 
     async fn translate_via_at(
@@ -158,44 +135,24 @@ impl Google1Provider {
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
         let form_body = format!("q={}", encode_query_component(text));
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .post(&self.endpoint)
-                .query(&[
-                    ("client", "at"),
-                    ("sl", src),
-                    ("tl", target_lang),
-                    ("dt", "t"),
-                    ("dj", "1"),
-                ])
-                .header(reqwest::header::USER_AGENT, ANDROID_TRANSLATE_UA)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(form_body)
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
-        parse_google1_dj_response(&body)
+        let req = self
+            .client
+            .post(&self.endpoint)
+            .query(&[
+                ("client", "at"),
+                ("sl", src),
+                ("tl", target_lang),
+                ("dt", "t"),
+                ("dj", "1"),
+            ])
+            .header(reqwest::header::USER_AGENT, ANDROID_TRANSLATE_UA)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form_body);
+        let body = send_checked_text(req, cancel).await?;
+        parse_google_dj_response(&body)
     }
 
     async fn translate_via_clients5(
@@ -206,36 +163,13 @@ impl Google1Provider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .get(fallback_url)
-                .query(&[
-                    ("client", "dict-chrome-ex"),
-                    ("sl", src),
-                    ("tl", target_lang),
-                    ("q", text),
-                ])
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-        };
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
-
-        if is_captcha_response(&headers, &body) {
-            return Err(EngineError::CaptchaDetected);
-        }
-
+        let req = self.client.get(fallback_url).query(&[
+            ("client", "dict-chrome-ex"),
+            ("sl", src),
+            ("tl", target_lang),
+            ("q", text),
+        ]);
+        let body = send_checked_text(req, cancel).await?;
         parse_clients5_response(&body)
     }
 
@@ -266,7 +200,7 @@ impl Google1Provider {
             tracing::debug!(
                 provider = %self.id,
                 error = %first_err,
-                "google1 gtx blocked; trying client=at POST fallback"
+                "google gtx blocked; trying client=at POST fallback"
             );
             match self.translate_via_at(text, src, target_lang, cancel).await {
                 Ok(translated) => return Ok(translated),
@@ -283,7 +217,7 @@ impl Google1Provider {
             tracing::debug!(
                 provider = %self.id,
                 error = %first_err,
-                "google1 falling back to clients5 dict-chrome-ex"
+                "google falling back to clients5 dict-chrome-ex"
             );
             self.translate_via_clients5(fallback_url, text, src, target_lang, cancel)
                 .await
@@ -293,13 +227,13 @@ impl Google1Provider {
     }
 }
 
-impl TranslationProvider for Google1Provider {
+impl TranslationProvider for GoogleProvider {
     fn id(&self) -> &str {
         &self.id
     }
 
     fn provider_type(&self) -> ProviderType {
-        ProviderType::Google1
+        ProviderType::Google
     }
 
     fn protection_style(&self) -> ProtectionStyle {
@@ -348,15 +282,15 @@ impl TranslationProvider for Google1Provider {
     }
 }
 
-fn parse_google1_response(body: &str) -> Result<String, EngineError> {
+fn parse_google_response(body: &str) -> Result<String, EngineError> {
     let root: serde_json::Value = serde_json::from_str(body)
-        .map_err(|err| EngineError::InvalidResponse(format!("invalid google1 JSON: {err}")))?;
+        .map_err(|err| EngineError::InvalidResponse(format!("invalid google JSON: {err}")))?;
 
     let segments = root
         .get(0)
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
-            EngineError::InvalidResponse("google1 response missing segment array at [0]".to_owned())
+            EngineError::InvalidResponse("google response missing segment array at [0]".to_owned())
         })?;
 
     let mut out = String::new();
@@ -367,7 +301,7 @@ fn parse_google1_response(body: &str) -> Result<String, EngineError> {
     }
     if !segments.is_empty() && out.is_empty() {
         return Err(EngineError::InvalidResponse(
-            "google1 response contained no translatable string segments".to_owned(),
+            "google response contained no translatable string segments".to_owned(),
         ));
     }
     Ok(out)
@@ -375,15 +309,15 @@ fn parse_google1_response(body: &str) -> Result<String, EngineError> {
 
 /// Parse `POST /translate_a/single?client=at&dt=t&dj=1` JSON object responses:
 /// `{"sentences":[{"trans":"你好世界","orig":"Hello world"}]}`.
-fn parse_google1_dj_response(body: &str) -> Result<String, EngineError> {
+fn parse_google_dj_response(body: &str) -> Result<String, EngineError> {
     let root: serde_json::Value = serde_json::from_str(body)
-        .map_err(|err| EngineError::InvalidResponse(format!("invalid google1 dj JSON: {err}")))?;
+        .map_err(|err| EngineError::InvalidResponse(format!("invalid google dj JSON: {err}")))?;
 
     let sentences = root
         .get("sentences")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
-            EngineError::InvalidResponse("google1 dj response missing sentences array".to_owned())
+            EngineError::InvalidResponse("google dj response missing sentences array".to_owned())
         })?;
 
     let mut out = String::new();
@@ -394,7 +328,7 @@ fn parse_google1_dj_response(body: &str) -> Result<String, EngineError> {
     }
     if !sentences.is_empty() && out.is_empty() {
         return Err(EngineError::InvalidResponse(
-            "google1 dj response contained no translated sentences".to_owned(),
+            "google dj response contained no translated sentences".to_owned(),
         ));
     }
     Ok(out)
@@ -405,11 +339,11 @@ fn parse_google1_dj_response(body: &str) -> Result<String, EngineError> {
 /// - `sl=auto`: `[["translated", "detected_lang"]]`
 fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
     let root: serde_json::Value = serde_json::from_str(body).map_err(|err| {
-        EngineError::InvalidResponse(format!("invalid google1 clients5 JSON: {err}"))
+        EngineError::InvalidResponse(format!("invalid google clients5 JSON: {err}"))
     })?;
 
     let entries = root.as_array().ok_or_else(|| {
-        EngineError::InvalidResponse("google1 clients5 response root is not an array".to_owned())
+        EngineError::InvalidResponse("google clients5 response root is not an array".to_owned())
     })?;
 
     let mut out = String::new();
@@ -426,7 +360,7 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
     }
     if !entries.is_empty() && out.is_empty() {
         return Err(EngineError::InvalidResponse(
-            "google1 clients5 response contained no translated text".to_owned(),
+            "google clients5 response contained no translated text".to_owned(),
         ));
     }
     Ok(out)

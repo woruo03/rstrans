@@ -1,6 +1,8 @@
 //! Iterative `tree-sitter` extraction across all bundled language grammars.
 
-use tree_sitter::{Language, Parser};
+use std::cell::RefCell;
+
+use tree_sitter::{Language, Parser, Tree};
 
 use crate::error::ExtractError;
 use crate::filter::strip_string_quotes;
@@ -96,6 +98,46 @@ pub struct ExtractedSpans {
     pub strings: Vec<StringSpan>,
 }
 
+struct CachedParser {
+    parser: Parser,
+    lang: Option<TsLanguage>,
+}
+
+impl CachedParser {
+    fn new() -> Self {
+        Self {
+            parser: Parser::new(),
+            lang: None,
+        }
+    }
+
+    fn parse(&mut self, language: TsLanguage, text: &str) -> Result<Tree, ExtractError> {
+        if self.lang != Some(language) {
+            self.lang = None;
+            self.parser
+                .set_language(&language.to_tree_sitter_language())
+                .map_err(|err| ExtractError::ParseFailed {
+                    language: language.name().to_owned(),
+                    message: err.to_string(),
+                })?;
+            self.lang = Some(language);
+        }
+        self.parser.reset();
+        let Some(tree) = self.parser.parse(text, None) else {
+            self.parser.reset();
+            return Err(ExtractError::ParseFailed {
+                language: language.name().to_owned(),
+                message: "tree-sitter returned no syntax tree".to_owned(),
+            });
+        };
+        Ok(tree)
+    }
+}
+
+thread_local! {
+    static CACHED_PARSER: RefCell<CachedParser> = RefCell::new(CachedParser::new());
+}
+
 /// Parse `text` with `language` and extract all comments and string literals
 /// using an iterative DFS cursor (safe against deeply nested syntax trees).
 pub fn extract_with_tree_sitter(
@@ -103,20 +145,14 @@ pub fn extract_with_tree_sitter(
     text: &str,
     line_index: &LineIndex,
 ) -> Result<ExtractedSpans, ExtractError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.to_tree_sitter_language())
-        .map_err(|err| ExtractError::ParseFailed {
-            language: language.name().to_owned(),
-            message: err.to_string(),
-        })?;
-
-    let tree = parser
-        .parse(text, None)
-        .ok_or_else(|| ExtractError::ParseFailed {
-            language: language.name().to_owned(),
-            message: "tree-sitter returned no syntax tree".to_owned(),
-        })?;
+    let tree = CACHED_PARSER.with(|cell| {
+        if let Ok(mut cached) = cell.try_borrow_mut() {
+            cached.parse(language, text)
+        } else {
+            let mut local = CachedParser::new();
+            local.parse(language, text)
+        }
+    })?;
 
     let mut comments = Vec::new();
     let mut strings = Vec::new();

@@ -25,13 +25,22 @@ pub fn reflow_translation(
     }
     let width = max_line_width.max(1);
 
-    let paragraphs = split_paragraphs(translated);
     let mut wrapped: Vec<String> = Vec::new();
-    for (p_idx, paragraph) in paragraphs.iter().enumerate() {
-        if p_idx > 0 {
-            wrapped.push(String::new());
+    let mut prev_blank = false;
+    for raw_line in translated.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
+            if !wrapped.is_empty() && !prev_blank {
+                wrapped.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            prev_blank = false;
+            wrapped.extend(wrap_paragraph(line, width));
         }
-        wrapped.extend(wrap_paragraph(paragraph, width));
+    }
+    while wrapped.last().is_some_and(String::is_empty) {
+        wrapped.pop();
     }
 
     let content_indices: Vec<usize> = block
@@ -58,34 +67,9 @@ pub fn reflow_translation(
         .zip(fitted)
         .map(|(meta, text)| RenderedCommentLine {
             line: meta.line,
-            original_range: meta.range,
             text,
         })
         .collect()
-}
-
-fn split_paragraphs(text: &str) -> Vec<String> {
-    let mut paragraphs = Vec::new();
-    let mut current = String::new();
-
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
-        if line.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-        } else {
-            if !current.is_empty() && needs_space_between(&current, line) {
-                current.push(' ');
-            }
-            current.push_str(line);
-        }
-    }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-
-    paragraphs
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,5 +451,41 @@ mod tests {
             truncated[1].text, "你…",
             "overflow folds with ellipsis within width 3"
         );
+    }
+
+    #[test]
+    fn preserves_explicit_single_line_breaks_for_doxygen_tags() {
+        let src = "/**\n * Constructor.\n *\n * @param width Width.\n * @param depth Depth.\n * @throws err Error.\n */";
+        let idx = crate::line_index::LineIndex::new(src);
+        let raw = vec![crate::merge::RawComment {
+            byte_range: 0..src.len(),
+            start_line: 0,
+            end_line: 6,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: src.to_owned(),
+        }];
+        let blocks = crate::merge::merge_comments(raw, src, &idx);
+        let translated = "构造器。\n\n@param width 宽度。\n@param depth 深度。\n@throws err 错误。";
+        let rendered = reflow_translation(&blocks[0], translated, 80);
+        assert_eq!(rendered.len(), 7, "preserves all 7 lines");
+        assert_eq!(rendered[0].text, "", "opening /** stays empty");
+        assert_eq!(rendered[1].text, "构造器。", "summary on line 1");
+        assert_eq!(rendered[2].text, "", "blank separator on line 2");
+        assert_eq!(
+            rendered[3].text, "@param width 宽度。",
+            "first tag on line 3"
+        );
+        assert_eq!(
+            rendered[4].text, "@param depth 深度。",
+            "second tag on line 4"
+        );
+        assert_eq!(
+            rendered[5].text, "@throws err 错误。",
+            "third tag on line 5"
+        );
+        assert_eq!(rendered[6].text, "", "closing */ stays empty");
     }
 }

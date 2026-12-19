@@ -6,10 +6,10 @@ pub mod rpc;
 pub mod types;
 
 pub use config::{
-    BatchConfig, BrowseConfig, BrowseViewMode, CacheConfig, CircuitBreakerConfig, EditAssistConfig,
-    ExtractConfig, GlossaryConfig, HoverConfig, HoverDisplayMode, LanguagesConfig, LogLevel,
-    LoggingConfig, MarkdownConfig, MarkdownViewMode, NamingStyle, NetworkConfig, ProviderConfig,
-    ProviderType, RateLimitConfig, RuntimeConfig, SidebarConfig,
+    BatchConfig, BrowseConfig, CacheConfig, CircuitBreakerConfig, EditAssistConfig, ExtractConfig,
+    GlossaryConfig, HoverConfig, HoverDisplayMode, LanguagesConfig, LogLevel, LoggingConfig,
+    MarkdownConfig, MarkdownViewMode, NamingStyle, NetworkConfig, ProviderConfig, ProviderType,
+    RateLimitConfig, RuntimeConfig, SidebarConfig,
 };
 pub use error::{
     ALL_PROVIDERS_RATE_LIMITED, DOCUMENT_NOT_SYNCED, INTERNAL_ERROR, INVALID_CONFIG,
@@ -430,6 +430,23 @@ mod tests {
         let minimal: ProviderConfig =
             serde_json::from_str(r#"{"id":"x","type":"google2"}"#).expect("id+type valid");
         assert!(minimal.enabled, "enabled defaults to true");
+    }
+
+    #[test]
+    fn provider_type_google_serde() {
+        let canonical: ProviderType =
+            serde_json::from_str(r#""google""#).expect("google deserializes");
+        assert_eq!(
+            canonical,
+            ProviderType::Google,
+            "canonical name maps to Google"
+        );
+
+        let serialized = serde_json::to_string(&ProviderType::Google).expect("serialize Google");
+        assert_eq!(
+            serialized, r#""google""#,
+            "ProviderType::Google serializes as \"google\""
+        );
     }
 
     #[test]

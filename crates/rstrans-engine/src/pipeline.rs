@@ -102,10 +102,10 @@ pub struct BatchTranslateResult {
 
 #[derive(Debug, Clone)]
 struct ProviderSlot {
-    id: String,
+    id: Arc<str>,
     provider_type: ProviderType,
     enabled: ProviderEnabled,
-    fingerprint: String,
+    fingerprint: Arc<str>,
     provider: Option<Arc<dyn TranslationProvider>>,
     init_error: Option<String>,
     batch: BatchConfig,
@@ -201,8 +201,8 @@ impl TranslationEngine {
         state
             .slots
             .iter()
-            .find(|slot| slot.id == provider_id)
-            .map(|slot| slot.fingerprint.clone())
+            .find(|slot| slot.id.as_ref() == provider_id)
+            .map(|slot| slot.fingerprint.to_string())
     }
 
     /// Construct a cache [`StoreKey`] populated with the active `provider_fingerprint`
@@ -283,10 +283,10 @@ impl TranslationEngine {
         let reset_ids = {
             let mut state = write_state(&self.inner.state);
             // Borrow existing slots without draining so state stays intact if building unwinds.
-            let existing: HashMap<String, &ProviderSlot> = state
+            let existing: HashMap<Arc<str>, &ProviderSlot> = state
                 .slots
                 .iter()
-                .map(|slot| (slot.id.clone(), slot))
+                .map(|slot| (Arc::clone(&slot.id), slot))
                 .collect();
             let (new_slots, reset_ids) = build_slots(&config, &existing, &self.inner.clock);
             let new_glossary = Glossary::from_config(&config.glossary);
@@ -557,7 +557,7 @@ impl TranslationEngine {
 
             let Some(provider) = slot.provider.as_ref() else {
                 results.push(ProviderTestResult {
-                    id: slot.id,
+                    id: slot.id.to_string(),
                     ok: false,
                     latency_ms: 0,
                     sample_translation: None,
@@ -586,7 +586,7 @@ impl TranslationEngine {
 
             match outcome {
                 Ok(mut items) => results.push(ProviderTestResult {
-                    id: slot.id,
+                    id: slot.id.to_string(),
                     ok: true,
                     latency_ms,
                     sample_translation: items.pop(),
@@ -607,7 +607,7 @@ impl TranslationEngine {
                         }
                     }
                     results.push(ProviderTestResult {
-                        id: slot.id,
+                        id: slot.id.to_string(),
                         ok: false,
                         latency_ms,
                         sample_translation: None,
@@ -653,7 +653,7 @@ impl TranslationEngine {
                 Ok(items) => {
                     return Ok(items
                         .into_iter()
-                        .map(|text| (text, slot.id.clone()))
+                        .map(|text| (text, slot.id.to_string()))
                         .collect());
                 }
                 Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
@@ -771,7 +771,7 @@ impl TranslationEngine {
                 if let Some(hit) = cached.get(pos).and_then(Clone::clone) {
                     results[idx] = Some(BatchTranslateItem {
                         text: hit,
-                        provider_id: slot.id.clone(),
+                        provider_id: slot.id.to_string(),
                         from_cache: true,
                         skipped: false,
                     });
@@ -807,7 +807,7 @@ impl TranslationEngine {
             slot.circuit
                 .acquire()
                 .map_err(|retry_after_secs| EngineError::CircuitOpen {
-                    provider_id: slot.id.clone(),
+                    provider_id: slot.id.to_string(),
                     retry_after_secs,
                 })?;
 
@@ -973,7 +973,7 @@ impl TranslationEngine {
             slot.circuit
                 .acquire()
                 .map_err(|retry_after_secs| EngineError::CircuitOpen {
-                    provider_id: slot.id.clone(),
+                    provider_id: slot.id.to_string(),
                     retry_after_secs,
                 })?;
         let _rl_permit = slot.limiter.acquire(cancel).await?;
@@ -1059,7 +1059,7 @@ impl TranslationEngine {
                     ctx.mode,
                 ),
                 translation: restored.text.clone(),
-                provider_id: slot.id.clone(),
+                provider_id: slot.id.to_string(),
             });
             chunk_restored.push(restored.text);
         }
@@ -1089,7 +1089,7 @@ enum SlotAvailability {
 
 fn build_slots(
     config: &RuntimeConfig,
-    existing: &HashMap<String, &ProviderSlot>,
+    existing: &HashMap<Arc<str>, &ProviderSlot>,
     clock: &Arc<dyn Clock>,
 ) -> (Vec<ProviderSlot>, Vec<String>) {
     let mut slots = Vec::with_capacity(config.providers.len());
@@ -1097,8 +1097,8 @@ fn build_slots(
 
     for prov_cfg in &config.providers {
         let fingerprint = provider_config_fingerprint(prov_cfg, &config.network);
-        let prev = existing.get(&prov_cfg.id).copied();
-        let unchanged = prev.is_some_and(|slot| slot.fingerprint == fingerprint);
+        let prev = existing.get(prov_cfg.id.as_str()).copied();
+        let unchanged = prev.is_some_and(|slot| slot.fingerprint.as_ref() == fingerprint);
 
         let (provider, init_error, batch, limiter, circuit) = if let Some(prev_slot) = prev
             && unchanged
@@ -1111,7 +1111,7 @@ fn build_slots(
                     .as_ref()
                     .map_or_else(BatchConfig::default, |p| p.default_batch())
             });
-            if prov_cfg.r#type == ProviderType::Google1 {
+            if prov_cfg.r#type == ProviderType::Google {
                 batch.max_items = 1;
             }
             let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_else(|| {
@@ -1147,10 +1147,10 @@ fn build_slots(
         };
 
         slots.push(ProviderSlot {
-            id: prov_cfg.id.clone(),
+            id: Arc::from(prov_cfg.id.as_str()),
             provider_type: prov_cfg.r#type,
             enabled: ProviderEnabled::from(prov_cfg.enabled),
-            fingerprint,
+            fingerprint: Arc::from(fingerprint),
             provider,
             init_error,
             batch,
@@ -1177,7 +1177,7 @@ fn build_provider_runtime(
                 .batch
                 .clone()
                 .unwrap_or_else(|| provider.default_batch());
-            if prov_cfg.r#type == ProviderType::Google1 {
+            if prov_cfg.r#type == ProviderType::Google {
                 // Enforce one GET item per rate-limit token and circuit permit.
                 batch.max_items = 1;
             }
@@ -1189,7 +1189,7 @@ fn build_provider_runtime(
         }
         Err(err) => {
             let mut batch = prov_cfg.batch.clone().unwrap_or_default();
-            if prov_cfg.r#type == ProviderType::Google1 {
+            if prov_cfg.r#type == ProviderType::Google {
                 batch.max_items = 1;
             }
             let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_default();

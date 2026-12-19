@@ -83,6 +83,10 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     );
   }
 
+  isTracking(uri: string): boolean {
+    return this.panel !== null && this.activeUri === uri;
+  }
+
   async open(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.document.languageId !== 'markdown') {
@@ -311,6 +315,14 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   <style>
     :root {
       color-scheme: light dark;
+      --rs-surface: color-mix(in srgb, var(--vscode-editor-background) 82%, transparent);
+      --rs-border: var(--vscode-widget-border, var(--vscode-panel-border, color-mix(in srgb, var(--vscode-foreground) 14%, transparent)));
+      --rs-muted: var(--vscode-descriptionForeground);
+      --rs-hover: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 9%, transparent));
+      --rs-accent: var(--vscode-button-background);
+      --rs-accent-hover: var(--vscode-button-hoverBackground);
+      --rs-accent-fg: var(--vscode-button-foreground);
+      --rs-focus: var(--vscode-focusBorder);
     }
     * {
       box-sizing: border-box;
@@ -324,45 +336,112 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       color: var(--vscode-editor-foreground);
       background: var(--vscode-editor-background);
     }
-    .toolbar {
+    .toolbar-shell {
       position: sticky;
       top: 0;
       z-index: 10;
+      container-type: inline-size;
+      background: var(--rs-surface);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--rs-border);
+    }
+    .toolbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
       padding: 8px 16px;
-      background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
-      border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, rgba(127,127,127,0.25)));
     }
     .toolbar-actions {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
+      flex-shrink: 0;
     }
-    button {
-      border: 1px solid var(--vscode-button-border, transparent);
-      background: var(--vscode-button-secondaryBackground, rgba(127,127,127,0.18));
-      color: var(--vscode-button-secondaryForeground, var(--vscode-editor-foreground));
+    .segmented {
+      display: inline-flex;
+      align-items: stretch;
+      border: 1px solid var(--rs-border);
+      border-radius: 4px;
+      overflow: hidden;
+      background: transparent;
+    }
+    .seg-btn {
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      color: var(--rs-muted);
       padding: 4px 10px;
-      border-radius: 3px;
       cursor: pointer;
+      font-family: inherit;
       font-size: 12px;
+      font-weight: 500;
+      line-height: 1.4;
+      white-space: nowrap;
+      transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    button:hover {
-      background: var(--vscode-button-secondaryHoverBackground, rgba(127,127,127,0.3));
+    .seg-btn + .seg-btn {
+      border-left: 1px solid var(--rs-border);
     }
-    button.active {
-      background: var(--vscode-button-background);
-      color: var(--vscode-button-foreground);
+    .seg-btn:hover {
+      background: var(--rs-hover);
+      color: var(--vscode-editor-foreground);
+    }
+    .seg-btn.active,
+    .seg-btn[aria-pressed="true"] {
+      background: var(--rs-accent);
+      color: var(--rs-accent-fg);
+    }
+    .seg-btn.active:hover,
+    .seg-btn[aria-pressed="true"]:hover {
+      background: var(--rs-accent-hover);
+    }
+    .toolbar-btn {
+      border: 1px solid var(--rs-border);
+      background: transparent;
+      color: var(--vscode-editor-foreground);
+      padding: 4px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.4;
+      white-space: nowrap;
+      transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .toolbar-btn:hover {
+      background: var(--rs-hover);
+    }
+    .seg-btn:focus-visible,
+    .toolbar-btn:focus-visible {
+      outline: 1px solid var(--rs-focus);
+      outline-offset: -2px;
     }
     .status {
+      min-inline-size: 0;
       font-size: 12px;
-      color: var(--vscode-descriptionForeground);
+      font-variant-numeric: tabular-nums;
+      color: var(--rs-muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    @container (max-width: 360px) {
+      .toolbar {
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 7px 12px;
+      }
+      .status {
+        flex-basis: 100%;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
     }
     main {
       max-width: 920px;
@@ -465,13 +544,17 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   </style>
 </head>
 <body>
-  <header class="toolbar">
-    <div class="toolbar-actions">
-      <button id="btnBilingual" type="button">双语对照</button>
-      <button id="btnReplace" type="button">仅看译文</button>
-      <button id="btnRefresh" type="button">刷新</button>
+  <header class="toolbar-shell">
+    <div class="toolbar">
+      <div class="toolbar-actions">
+        <div class="segmented" role="group" aria-label="预览视图">
+          <button id="btnBilingual" class="seg-btn" type="button" aria-pressed="false">双语对照</button>
+          <button id="btnReplace" class="seg-btn" type="button" aria-pressed="false">仅看译文</button>
+        </div>
+        <button id="btnRefresh" class="toolbar-btn" type="button" title="强制重新渲染">刷新</button>
+      </div>
+      <span id="status" class="status">准备就绪</span>
     </div>
-    <span id="status" class="status">准备就绪</span>
   </header>
   <main id="content">
     <p class="empty">正在等待 RsTrans 守护进程渲染 Markdown...</p>
@@ -489,8 +572,12 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       let suppressScrollUntil = 0;
 
       function setModeButtons(mode) {
-        btnBilingual.classList.toggle('active', mode === 'bilingual');
-        btnReplace.classList.toggle('active', mode === 'replace');
+        const isBilingual = mode === 'bilingual';
+        const isReplace = mode === 'replace';
+        btnBilingual.classList.toggle('active', isBilingual);
+        btnBilingual.setAttribute('aria-pressed', String(isBilingual));
+        btnReplace.classList.toggle('active', isReplace);
+        btnReplace.setAttribute('aria-pressed', String(isReplace));
       }
 
       btnBilingual.addEventListener('click', () => {
