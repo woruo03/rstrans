@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: Package ${{ matrix.vsce_target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            vsce_target: linux-x64
+            rust_target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            vsce_target: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            vsce_target: darwin-arm64
+            rust_target: aarch64-apple-darwin
+          - os: macos-13
+            vsce_target: darwin-x64
+            rust_target: x86_64-apple-darwin
+          - os: windows-latest
+            vsce_target: win32-x64
+            rust_target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Install extension dependencies
+        run: pnpm --dir extension install --frozen-lockfile
+      - name: Build daemon and package VSIX
+        shell: bash
+        run: ./scripts/package-vsix.sh "${{ matrix.vsce_target }}" "${{ matrix.rust_target }}"
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rstrans-${{ matrix.vsce_target }}
+          path: dist/rstrans-${{ matrix.vsce_target }}.vsix

@@ -1427,7 +1427,6 @@ dependencies = [
  "rand",
  "regex",
  "reqwest",
- "rstrans-cache",
  "rstrans-protocol",
  "serde",
  "serde_json",
@@ -1470,9 +1469,6 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "rstrans-protocol",
- "serde",
- "thiserror",
- "tracing",
 ]
 
 [[package]]

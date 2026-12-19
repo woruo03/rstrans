@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust checks & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+
+  extension:
+    name: Extension checks & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Build daemon binary for E2E
+        run: cargo build --release -p rstrans-daemon
+      - name: Install extension dependencies
+        run: pnpm --dir extension install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm --dir extension run typecheck
+      - name: Unit tests
+        run: pnpm --dir extension run test:unit
+      - name: Build bundle
+        run: pnpm --dir extension run build
+      - name: E2E daemon test
+        run: pnpm --dir extension run test:e2e
