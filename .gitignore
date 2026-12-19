@@ -1,0 +1,7 @@
+target/
+dist/
+extension/node_modules/
+extension/dist/
+extension/bin/
+*.vsix
+.DS_Store
