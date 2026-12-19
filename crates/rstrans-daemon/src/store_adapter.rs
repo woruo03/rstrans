@@ -4,13 +4,10 @@ use rstrans_cache::{CacheKey, TranslationCache};
 use rstrans_engine::error::EngineError;
 use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
 
-/// Shared provider bucket used in `CacheKey` so failover providers share cached entries.
-pub(crate) const CACHE_PROVIDER_BUCKET: &str = "engine";
-
-/// Convert an engine [`StoreKey`] into a cache [`CacheKey`].
+/// Convert an engine [`StoreKey`] into a cache [`CacheKey`], isolated per `provider_id`.
 pub(crate) fn to_cache_key(key: &StoreKey) -> CacheKey {
     CacheKey::new(
-        CACHE_PROVIDER_BUCKET,
+        &key.provider_id,
         &key.source_lang,
         &key.target_lang,
         &key.glossary_hash,

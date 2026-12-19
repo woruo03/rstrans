@@ -40,9 +40,10 @@ export async function translateAndReplace(
   }
 
   const sel = editor.selection;
+  const startVersion = editor.document.version;
   const params: ReplaceRequest = {
     uri: editor.document.uri.toString(),
-    version: editor.document.version,
+    version: startVersion,
     position: { line: sel.active.line, character: sel.active.character },
     ...(!sel.isEmpty
       ? {
@@ -62,6 +63,14 @@ export async function translateAndReplace(
       },
       () => rpc.request<ReplaceResponse>(RpcMethods.TRANSLATE_REPLACE, params, 20_000),
     );
+
+    if (editor.document.version !== startVersion) {
+      vscode.window.setStatusBarMessage(
+        'RsTrans: 文档在翻译期间已被修改，已取消替换。',
+        3500,
+      );
+      return;
+    }
 
     const range = new vscode.Range(
       res.range.start.line,
@@ -129,9 +138,11 @@ export async function toVariableName(rpc: RpcClient, logger: Logger): Promise<vo
 
   let inputText = '';
   let replaceRange: vscode.Range | undefined;
+  let replaceStartVersion: number | undefined;
   if (editor && !editor.selection.isEmpty) {
     inputText = editor.document.getText(editor.selection).trim();
     replaceRange = editor.selection;
+    replaceStartVersion = editor.document.version;
   }
 
   if (inputText.length === 0) {
@@ -182,6 +193,13 @@ export async function toVariableName(rpc: RpcClient, logger: Logger): Promise<vo
   }
 
   if (editor) {
+    if (replaceRange && replaceStartVersion !== undefined && editor.document.version !== replaceStartVersion) {
+      vscode.window.setStatusBarMessage(
+        'RsTrans: 文档已修改，已取消变量名替换。',
+        3500,
+      );
+      return;
+    }
     await editor.edit((editBuilder) => {
       if (replaceRange) {
         editBuilder.replace(replaceRange, picked.label);

@@ -1,6 +1,7 @@
 //! Stderr-only tracing initialization and optional `rstrans/log` notification forwarding.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rstrans_protocol::config::LogLevel;
@@ -9,9 +10,9 @@ use rstrans_protocol::types::LogNotification;
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Registry, reload};
 
 /// Shared handle allowing the tracing layer to forward log events over the
 /// serialized NDJSON stdout channel once the writer task has started.
@@ -106,6 +107,7 @@ impl Visit for MessageVisitor {
 
 struct NotificationLayer {
     sink: Arc<LogSink>,
+    min_level: Arc<AtomicU8>,
 }
 
 impl<S: Subscriber> tracing_subscriber::Layer<S> for NotificationLayer {
@@ -118,8 +120,7 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for NotificationLayer {
             Level::DEBUG => LogLevel::Debug,
             Level::TRACE => LogLevel::Trace,
         };
-        // Forward warnings and errors (and info lifecycle events) without flooding stdout.
-        if !matches!(level, LogLevel::Error | LogLevel::Warn | LogLevel::Info) {
+        if level_rank(level) > self.min_level.load(Ordering::Relaxed) {
             return;
         }
         let mut visitor = MessageVisitor::new();
@@ -130,6 +131,40 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for NotificationLayer {
             message: visitor.finish(),
         };
         self.sink.emit(&notification);
+    }
+}
+
+/// Handle allowing runtime updates to both stderr `EnvFilter` and `rstrans/log` forwarding threshold.
+pub(crate) struct LogController {
+    reload_handle: Option<reload::Handle<EnvFilter, Registry>>,
+    min_level: Arc<AtomicU8>,
+}
+
+impl fmt::Debug for LogController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogController")
+            .field("min_level_rank", &self.min_level.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LogController {
+    /// Update the active log level for both stderr output and forwarded `rstrans/log` notifications.
+    pub(crate) fn set_level(&self, level: LogLevel) {
+        self.min_level.store(level_rank(level), Ordering::Relaxed);
+        if let Some(handle) = self.reload_handle.as_ref() {
+            let _ = handle.reload(EnvFilter::new(level_directive(level)));
+        }
+    }
+}
+
+fn level_rank(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Error => 1,
+        LogLevel::Warn => 2,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 4,
+        LogLevel::Trace => 5,
     }
 }
 
@@ -147,21 +182,32 @@ pub(crate) fn level_directive(level: LogLevel) -> &'static str {
 /// Initialize global tracing strictly writing formatted logs to `stderr`.
 ///
 /// Stdout is exclusively reserved for NDJSON JSON-RPC frames.
-pub(crate) fn init_tracing(level: LogLevel, sink: Arc<LogSink>) {
+pub(crate) fn init_tracing(level: LogLevel, sink: Arc<LogSink>) -> LogController {
     let default_filter = level_directive(level);
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let (filter_layer, reload_handle) = reload::Layer::new(env_filter);
+    let min_level = Arc::new(AtomicU8::new(level_rank(level)));
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .with_target(true);
 
-    let notif_layer = NotificationLayer { sink };
+    let notif_layer = NotificationLayer {
+        sink,
+        min_level: Arc::clone(&min_level),
+    };
 
-    let _ = tracing_subscriber::registry()
-        .with(env_filter)
+    let init_ok = tracing_subscriber::registry()
+        .with(filter_layer)
         .with(fmt_layer)
         .with(notif_layer)
-        .try_init();
+        .try_init()
+        .is_ok();
+
+    LogController {
+        reload_handle: init_ok.then_some(reload_handle),
+        min_level,
+    }
 }

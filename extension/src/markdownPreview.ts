@@ -468,7 +468,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       const btnReplace = document.getElementById('btnReplace');
       const btnRefresh = document.getElementById('btnRefresh');
 
-      const blockCache = new Map();
+      const htmlByHash = new Map();
       let suppressScrollUntil = 0;
 
       function setModeButtons(mode) {
@@ -483,52 +483,62 @@ export class MarkdownPreviewManager implements vscode.Disposable {
         vscode.postMessage({ type: 'toggleViewMode', mode: 'replace' });
       });
       btnRefresh.addEventListener('click', () => {
-        blockCache.clear();
+        htmlByHash.clear();
         vscode.postMessage({ type: 'refresh' });
       });
 
       function applyPatch(payload) {
         setModeButtons(payload.viewMode);
-        const byHash = new Map();
-        for (const p of payload.patches) {
-          byHash.set(p.hash, p);
+        const patches = Array.isArray(payload.patches) ? payload.patches : [];
+        const emptyEl = contentEl.querySelector(':scope > p.empty');
+        if (emptyEl) {
+          emptyEl.remove();
+        }
+
+        for (const p of patches) {
           if (!p.unchanged) {
-            blockCache.set(p.hash, {
-              html: p.html,
-              startLine: p.startLine,
-              endLine: p.endLine,
-            });
-          } else if (blockCache.has(p.hash)) {
-            const cached = blockCache.get(p.hash);
-            cached.startLine = p.startLine;
-            cached.endLine = p.endLine;
+            htmlByHash.set(p.hash, p.html);
           }
         }
 
-        const fragment = document.createDocumentFragment();
-        const validHashes = new Set(payload.blockOrder);
-        for (const hash of payload.blockOrder) {
-          const entry = blockCache.get(hash);
-          const patch = byHash.get(hash);
-          const startLine = patch ? patch.startLine : (entry ? entry.startLine : 0);
-          const endLine = patch ? patch.endLine : (entry ? entry.endLine : startLine);
+        for (let i = 0; i < patches.length; i++) {
+          const p = patches[i];
+          const existing = contentEl.children[i];
+          if (
+            existing &&
+            existing.tagName === 'SECTION' &&
+            existing.dataset.hash === p.hash &&
+            p.unchanged
+          ) {
+            existing.dataset.sourceLine = String(p.startLine);
+            existing.dataset.endLine = String(p.endLine);
+            continue;
+          }
           const wrapper = document.createElement('section');
           wrapper.className = 'rst-block';
-          wrapper.dataset.hash = hash;
-          wrapper.dataset.sourceLine = String(startLine);
-          wrapper.dataset.endLine = String(endLine);
-          wrapper.innerHTML = entry ? entry.html : '';
-          fragment.appendChild(wrapper);
-        }
-
-        for (const key of Array.from(blockCache.keys())) {
-          if (!validHashes.has(key)) {
-            blockCache.delete(key);
+          wrapper.dataset.hash = p.hash;
+          wrapper.dataset.sourceLine = String(p.startLine);
+          wrapper.dataset.endLine = String(p.endLine);
+          wrapper.innerHTML = p.unchanged ? (htmlByHash.get(p.hash) || '') : p.html;
+          if (existing) {
+            contentEl.replaceChild(wrapper, existing);
+          } else {
+            contentEl.appendChild(wrapper);
           }
         }
 
-        contentEl.replaceChildren(fragment);
-        if (payload.blockOrder.length === 0) {
+        while (contentEl.children.length > patches.length) {
+          contentEl.lastElementChild.remove();
+        }
+
+        const validHashes = new Set(payload.blockOrder);
+        for (const key of Array.from(htmlByHash.keys())) {
+          if (!validHashes.has(key)) {
+            htmlByHash.delete(key);
+          }
+        }
+
+        if (patches.length === 0) {
           const empty = document.createElement('p');
           empty.className = 'empty';
           empty.textContent = '当前文档为空。';
@@ -546,7 +556,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           clearTimeout(scrollTimer);
         }
         scrollTimer = setTimeout(() => {
-          const blocks = contentEl.querySelectorAll('[data-source-line]');
+          const blocks = contentEl.querySelectorAll(':scope > section.rst-block[data-source-line]');
           const threshold = window.scrollY + 60;
           let currentLine = 0;
           for (const el of blocks) {
@@ -579,7 +589,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           return;
         }
         if (msg.type === 'scrollToLine' && typeof msg.line === 'number') {
-          const blocks = contentEl.querySelectorAll('[data-source-line]');
+          const blocks = contentEl.querySelectorAll(':scope > section.rst-block[data-source-line]');
           let target = null;
           for (const el of blocks) {
             const line = Number(el.getAttribute('data-source-line') || '0');

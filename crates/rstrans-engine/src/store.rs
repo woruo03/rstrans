@@ -12,6 +12,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Cache lookup key uniquely identifying a translatable segment and its effective settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StoreKey {
+    /// Provider instance ID isolating cached translations per provider.
+    pub provider_id: String,
     /// Original source text before placeholder masking.
     pub text: String,
     /// Normalized source language code (e.g. `"auto"`, `"en"`).
@@ -26,6 +28,8 @@ impl StoreKey {
     /// Compute a deterministic BLAKE3 hex key for flat key-value caches.
     pub fn blake3_hex(&self) -> String {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(self.provider_id.as_bytes());
+        hasher.update(b"\0");
         hasher.update(self.source_lang.as_bytes());
         hasher.update(b"\0");
         hasher.update(self.target_lang.as_bytes());

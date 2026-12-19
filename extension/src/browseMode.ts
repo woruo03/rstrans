@@ -128,16 +128,50 @@ export class BrowseModeController implements vscode.Disposable {
   handleStatusNotification(status: StatusNotification): void {
     const isCoolingNow = status.allCooling;
     if (this.wasAllCooling && !isCoolingNow) {
-      this.logger.info('browse', 'Provider cooldown expired; resuming viewport scans');
-      for (const editor of vscode.window.visibleTextEditors) {
-        const state = this.states.get(editor.document.uri.toString());
-        if (state && state.pausedByCooldown) {
-          state.pausedByCooldown = false;
-          this.scheduleViewportScan(editor, true);
-        }
-      }
+      this.resumePausedAfterCooldown();
+      return;
     }
     this.wasAllCooling = isCoolingNow;
+  }
+
+  resumePausedAfterCooldown(): void {
+    this.wasAllCooling = false;
+    this.logger.info('browse', 'Provider cooldown expired; resuming viewport scans');
+    for (const editor of vscode.window.visibleTextEditors) {
+      const state = this.states.get(editor.document.uri.toString());
+      if (state && state.pausedByCooldown) {
+        state.pausedByCooldown = false;
+        this.scheduleViewportScan(editor, true);
+      }
+    }
+  }
+
+  async enable(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      return;
+    }
+    const uri = editor.document.uri.toString();
+    if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
+      vscode.window.showWarningMessage('RsTrans: 注释浏览模式仅支持本地文件或未保存文档。');
+      return;
+    }
+    if (!this.states.has(uri)) {
+      this.enableForEditor(editor);
+      await this.persistRememberedUri(uri, true);
+    }
+  }
+
+  async disable(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      return;
+    }
+    const uri = editor.document.uri.toString();
+    if (this.states.has(uri)) {
+      this.disableForEditor(editor);
+      await this.persistRememberedUri(uri, false);
+    }
   }
 
   async toggle(): Promise<void> {
@@ -377,7 +411,7 @@ export class BrowseModeController implements vscode.Disposable {
           `**原文 / 译文** (*${comment.providerId}${comment.fromCache ? ' · 缓存' : ''}*)\n\n${comment.fullTranslation}`,
         );
         for (const line of comment.lines) {
-          if (line.line >= editor.document.lineCount) {
+          if (line.line >= editor.document.lineCount || line.text.trim().length === 0) {
             continue;
           }
           const docLine = editor.document.lineAt(line.line);
@@ -430,16 +464,20 @@ export class BrowseModeController implements vscode.Disposable {
           line.originalRange.end.line,
           line.originalRange.end.character,
         );
-        hiddenOptions.push({ range, hoverMessage: hover });
-        textOptions.push({
-          range: new vscode.Range(range.start, range.start),
-          hoverMessage: hover,
-          renderOptions: {
-            before: {
-              contentText: line.text,
+        if (!range.isEmpty) {
+          hiddenOptions.push({ range, hoverMessage: hover });
+        }
+        if (line.text.trim().length > 0) {
+          textOptions.push({
+            range: new vscode.Range(range.start, range.start),
+            hoverMessage: hover,
+            renderOptions: {
+              before: {
+                contentText: line.text,
+              },
             },
-          },
-        });
+          });
+        }
       }
     }
 

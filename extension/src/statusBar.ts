@@ -11,6 +11,7 @@ export class StatusBarController implements vscode.Disposable {
   private status: StatusNotification | null = null;
   private cooldownEndsAtMs: number | null = null;
   private countdownTimer: NodeJS.Timeout | null = null;
+  private onCooldownExpired?: () => void;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
@@ -40,6 +41,10 @@ export class StatusBarController implements vscode.Disposable {
   setPrimaryProviderId(id: string): void {
     this.primaryProviderId = id;
     this.render();
+  }
+
+  setOnCooldownExpired(cb: () => void): void {
+    this.onCooldownExpired = cb;
   }
 
   updateStatus(status: StatusNotification): void {
@@ -80,7 +85,7 @@ export class StatusBarController implements vscode.Disposable {
       return false;
     }
     const remaining = this.getRemainingCooldownSecs();
-    return remaining === null || remaining > 0;
+    return remaining !== null && remaining > 0;
   }
 
   private startTimer(): void {
@@ -92,6 +97,19 @@ export class StatusBarController implements vscode.Disposable {
       if (remaining === null || remaining <= 0) {
         this.cooldownEndsAtMs = null;
         this.stopTimer();
+        const wasAllCooling = Boolean(this.status?.allCooling);
+        if (this.status?.allCooling) {
+          this.status = {
+            ...this.status,
+            allCooling: false,
+            nextRetryAfterSecs: undefined,
+          };
+        }
+        this.render();
+        if (wasAllCooling) {
+          this.onCooldownExpired?.();
+        }
+        return;
       }
       this.render();
     }, 1000);

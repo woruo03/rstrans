@@ -61,6 +61,140 @@ pub fn strip_string_quotes(raw: &str) -> &str {
     trimmed
 }
 
+/// Format a translated string back into its original literal delimiter style,
+/// escaping internal quotes, backslashes, and newlines as needed.
+pub fn format_string_replacement(raw_text: &str, translated: &str) -> String {
+    let lead_len = raw_text.len().saturating_sub(raw_text.trim_start().len());
+    let trail_len = raw_text.len().saturating_sub(raw_text.trim_end().len());
+    let leading = &raw_text[..lead_len];
+    let trailing = &raw_text[raw_text.len().saturating_sub(trail_len)..];
+    let trimmed = raw_text.trim();
+
+    let formatted = if let Some(raw_replaced) = format_rust_raw_string(trimmed, translated) {
+        raw_replaced
+    } else if let Some(delim_replaced) = format_delimited_string(trimmed, translated) {
+        delim_replaced
+    } else {
+        translated.to_owned()
+    };
+
+    let mut out = String::with_capacity(leading.len() + formatted.len() + trailing.len());
+    out.push_str(leading);
+    out.push_str(&formatted);
+    out.push_str(trailing);
+    out
+}
+
+fn format_rust_raw_string(trimmed: &str, translated: &str) -> Option<String> {
+    let (prefix_tag, rest) = if let Some(after) = trimmed.strip_prefix("br") {
+        ("br", after)
+    } else {
+        let after = trimmed.strip_prefix('r')?;
+        ("r", after)
+    };
+    let mut hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let after_hashes = &rest[hashes..];
+    let inner = after_hashes.strip_prefix('"')?;
+    let suffix = &rest[..hashes];
+    let without_suffix = inner.strip_suffix(suffix)?;
+    let _content = without_suffix.strip_suffix('"')?;
+
+    while translated.contains(&format!("\"{}", "#".repeat(hashes))) {
+        hashes += 1;
+    }
+    let fence = "#".repeat(hashes);
+    Some(format!("{prefix_tag}{fence}\"{translated}\"{fence}"))
+}
+
+fn format_delimited_string(trimmed: &str, translated: &str) -> Option<String> {
+    let prefix_len = trimmed
+        .bytes()
+        .take(2)
+        .take_while(|b| matches!(b, b'b' | b'B' | b'f' | b'F' | b'r' | b'R' | b'u' | b'U'))
+        .count();
+    let prefix = &trimmed[..prefix_len];
+    let candidate = &trimmed[prefix_len..];
+    let is_raw = prefix.bytes().any(|b| matches!(b, b'r' | b'R'));
+
+    for delim in ["\"\"\"", "'''"] {
+        if candidate.len() >= delim.len() * 2
+            && candidate.starts_with(delim)
+            && candidate.ends_with(delim)
+        {
+            let quote = delim.chars().next()?;
+            let escaped = if is_raw && !translated.contains(delim) && !translated.ends_with(quote) {
+                translated.to_owned()
+            } else {
+                escape_triple_quoted(translated, delim, quote)
+            };
+            return Some(format!("{prefix}{delim}{escaped}{delim}"));
+        }
+    }
+
+    for delim in ["\"", "'", "`"] {
+        if candidate.len() >= delim.len() * 2
+            && candidate.starts_with(delim)
+            && candidate.ends_with(delim)
+        {
+            let quote = delim.chars().next()?;
+            let newline_mode = if quote == '`' {
+                StringNewlineMode::Preserve
+            } else {
+                StringNewlineMode::Escape
+            };
+            let escaped = if is_raw
+                && !translated.contains(quote)
+                && (newline_mode == StringNewlineMode::Preserve || !translated.contains('\n'))
+            {
+                translated.to_owned()
+            } else {
+                escape_single_delimited(translated, quote, newline_mode)
+            };
+            return Some(format!("{prefix}{delim}{escaped}{delim}"));
+        }
+    }
+
+    None
+}
+
+fn escape_triple_quoted(text: &str, delim: &str, quote: char) -> String {
+    let mut out = text.replace('\\', "\\\\");
+    let escaped_delim: String = delim.chars().flat_map(|c| ['\\', c]).collect();
+    out = out.replace(delim, &escaped_delim);
+    if out.ends_with(quote) {
+        let len = out.len();
+        let before = &out[..len - quote.len_utf8()];
+        let trailing_slashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_slashes % 2 == 0 {
+            out.insert(len - quote.len_utf8(), '\\');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringNewlineMode {
+    Preserve,
+    Escape,
+}
+
+fn escape_single_delimited(text: &str, quote: char, newline_mode: StringNewlineMode) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' if newline_mode == StringNewlineMode::Escape => out.push_str("\\n"),
+            '\r' if newline_mode == StringNewlineMode::Escape => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn strip_literal_prefix(s: &str) -> &str {
     let prefix_len = s
         .bytes()
@@ -216,6 +350,35 @@ mod tests {
             strip_string_quotes("f\"\"\"doc text\"\"\""),
             "doc text",
             "python f-string triple quotes"
+        );
+    }
+
+    #[test]
+    fn formats_string_replacements_preserving_delimiters_and_escaping() {
+        assert_eq!(
+            format_string_replacement(r#""Say \"hi\"""#, "Say \"yo\"\nnow"),
+            r#""Say \"yo\"\nnow""#,
+            "double-quoted string escapes quotes and newlines"
+        );
+        assert_eq!(
+            format_string_replacement(r"'it\'s ok'", "it's fine"),
+            r"'it\'s fine'",
+            "single-quoted string escapes apostrophe"
+        );
+        assert_eq!(
+            format_string_replacement("r#\"raw \"text\"\"#", "new \"# text"),
+            "r##\"new \"# text\"##",
+            "rust raw string bumps hash fence on collision"
+        );
+        assert_eq!(
+            format_string_replacement("\"\"\"hello\"\"\"", "world\"\"\""),
+            "\"\"\"world\\\"\\\"\\\"\"\"\"",
+            "triple-quoted string escapes colliding triple quote"
+        );
+        assert_eq!(
+            format_string_replacement("\"\"\"a\"\"\"", "end\\\""),
+            "\"\"\"end\\\\\\\"\"\"\"",
+            "triple-quoted string escapes trailing quote after escaped backslash"
         );
     }
 }

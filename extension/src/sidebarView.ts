@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { sanitizeNonceBytes } from './helpers';
 import type { Logger } from './logger';
-import type { RpcClient } from './rpcClient';
+import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
+  RpcErrorCodes,
   RpcMethods,
   type HistoryListRequest,
   type HistoryListResponse,
@@ -26,6 +27,8 @@ interface SidebarMessage {
 export class SidebarViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewId = 'rstrans.sidebarView';
   private view: vscode.WebviewView | null = null;
+  private activeTranslateCancel: (() => void) | null = null;
+  private translateSeq = 0;
 
   constructor(
     private readonly rpc: RpcClient,
@@ -45,6 +48,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       void this.handleMessage(msg);
     });
     webviewView.onDidDispose(() => {
+      if (this.activeTranslateCancel) {
+        this.activeTranslateCancel();
+        this.activeTranslateCancel = null;
+      }
       if (this.view === webviewView) {
         this.view = null;
       }
@@ -131,28 +138,48 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         });
         return;
       }
+      if (this.activeTranslateCancel) {
+        this.activeTranslateCancel();
+        this.activeTranslateCancel = null;
+      }
+      const seq = ++this.translateSeq;
       const params: TextTranslateRequest = {
         text,
         sourceLang: msg.sourceLang || 'auto',
         targetLang: msg.targetLang || 'zh-CN',
         recordHistory: true,
       };
+      const handle = this.rpc.requestWithHandle<TextTranslateResponse>(
+        RpcMethods.TRANSLATE_TEXT,
+        params,
+        25_000,
+      );
+      this.activeTranslateCancel = handle.cancel;
       try {
-        const res = await this.rpc.request<TextTranslateResponse>(
-          RpcMethods.TRANSLATE_TEXT,
-          params,
-          25_000,
-        );
+        const res = await handle.promise;
+        if (seq !== this.translateSeq) {
+          return;
+        }
         void this.view?.webview.postMessage({
           type: 'translateResult',
           result: res,
         });
         await this.refreshHistory();
       } catch (err) {
+        if (
+          seq !== this.translateSeq ||
+          (err instanceof JsonRpcError && err.code === RpcErrorCodes.REQUEST_CANCELLED)
+        ) {
+          return;
+        }
         void this.view?.webview.postMessage({
           type: 'translateError',
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        if (this.activeTranslateCancel === handle.cancel) {
+          this.activeTranslateCancel = null;
+        }
       }
     }
   }
@@ -392,9 +419,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       });
 
       btnSwap.addEventListener('click', () => {
-        const s = srcLang.value === 'auto' ? 'en' : srcLang.value;
-        srcLang.value = dstLang.value;
-        dstLang.value = s;
+        const prevDst = dstLang.value;
+        const nextDst =
+          srcLang.value === 'auto'
+            ? prevDst === 'en'
+              ? 'zh-CN'
+              : 'en'
+            : srcLang.value;
+        srcLang.value = prevDst;
+        dstLang.value = nextDst;
         if (lastTranslated) {
           inputText.value = lastTranslated;
         }

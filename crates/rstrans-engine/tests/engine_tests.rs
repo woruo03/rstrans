@@ -459,6 +459,7 @@ async fn test_cache_hit_succeeds_when_all_providers_open() {
         ..GlossaryConfig::default()
     });
     let key = StoreKey {
+        provider_id: "google2".to_owned(),
         text: "cached sentence".to_owned(),
         source_lang: "en".to_owned(),
         target_lang: "zh-CN".to_owned(),
@@ -676,6 +677,10 @@ async fn test_bing_401_refreshes_jwt_once_then_trips_on_second_401() {
     );
 
     // Persistent 401 after refresh MUST trip breaker Open.
+    assert_persistent_bing_401_trips_breaker(clock).await;
+}
+
+async fn assert_persistent_bing_401_trips_breaker(clock: Arc<MockClock>) {
     let bad_srv = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/translate/auth"))
@@ -694,7 +699,7 @@ async fn test_bing_401_refreshes_jwt_once_then_trips_on_second_401() {
         Arc::new(NoopStore),
         clock,
     )
-    .unwrap();
+    .expect("build engine2");
     let err = engine2
         .translate_single(
             "still unauthorized",
@@ -704,15 +709,29 @@ async fn test_bing_401_refreshes_jwt_once_then_trips_on_second_401() {
             CancellationToken::new(),
         )
         .await
-        .unwrap_err();
+        .expect_err("persistent 401 should fail");
     assert!(
-        matches!(err, EngineError::AllProvidersRateLimited { .. }),
-        "persistent 401 after refresh must trip breaker, got {err:?}"
+        matches!(err, EngineError::Unauthorized401),
+        "persistent 401 after refresh must surface Unauthorized401, got {err:?}"
     );
     assert_eq!(
         engine2.provider_statuses()[0].state,
         CircuitBreakerStateKind::Open,
         "breaker must trip Open on 401 after refresh"
+    );
+    let follow_up = engine2
+        .translate_single(
+            "follow up after open",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("follow-up request while Open should fail fast");
+    assert!(
+        matches!(follow_up, EngineError::AllProvidersRateLimited { .. }),
+        "follow-up request while Open should fail fast as AllProvidersRateLimited, got {follow_up:?}"
     );
 }
 
@@ -1106,4 +1125,456 @@ async fn assert_selective_breaker_reset(
         CircuitBreakerStateKind::Closed,
         "google1 breaker must be Closed after base_url change"
     );
+}
+
+// Regression (P0-1): Google2 wire payload is 3D, Content-Type stays application/json+protobuf,
+// and optional api_key attaches X-Goog-Api-Key.
+#[tokio::test]
+async fn test_google2_wire_payload_content_type_and_api_key() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .and(header("content-type", "application/json+protobuf"))
+        .and(header("x-goog-api-key", "test-key"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = req.body_json().expect("valid json payload");
+            assert_eq!(
+                body,
+                json!([[["hello", "world"], "en", "zh-CN"], "wt_lib"]),
+                "google2 payload must be 3D [[items, src, target], 'wt_lib']"
+            );
+            ResponseTemplate::new(200).set_body_json(json!([["你好", "世界"]]))
+        })
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let mut cfg = google2_cfg("google2", &srv.uri());
+    cfg.api_key = Some("test-key".to_owned());
+    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore)).unwrap();
+
+    let res = engine
+        .translate_batch(
+            BatchTranslateRequest {
+                items: vec!["hello".to_owned(), "world".to_owned()],
+                source_lang: Some("en".to_owned()),
+                target_lang: Some("zh-CN".to_owned()),
+                skip_target_lang: SkipTargetLang::Disabled,
+                mode: rstrans_engine::TranslateMode::Standard,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("google2 batch request should succeed");
+    assert_eq!(res.items[0].text, "你好", "first item mismatch");
+    assert_eq!(res.items[1].text, "世界", "second item mismatch");
+}
+
+// Regression (P0-2): HtmlSpan escapes plain segments and newlines as <br>, decodes entities
+// even with zero placeholders, and never double-decodes inside notranslate spans.
+#[test]
+fn test_html_span_escapes_angle_brackets_newlines_and_no_double_decode() {
+    let glossary = Glossary::from_config(&GlossaryConfig {
+        enabled: false,
+        ..GlossaryConfig::default()
+    });
+
+    let src = "if a < b && c > d\nnext <br> line with `&amp;`";
+    let protected = protect(src, ProtectionStyle::HtmlSpan, &glossary);
+    assert!(
+        protected.masked.contains("&lt; b &amp;&amp; c &gt; d<br>"),
+        "plain HTML specials and newlines must be escaped properly: {}",
+        protected.masked
+    );
+    assert!(
+        protected.masked.contains("&lt;br&gt;"),
+        "literal <br> must be escaped so round-trip stays lossless: {}",
+        protected.masked
+    );
+    let restored = restore(&protected, &protected.masked);
+    assert_eq!(
+        restored.text, src,
+        "HtmlSpan round-trip must decode strictly once without double-decoding `&amp;`"
+    );
+
+    // Zero-placeholder plain text must still decode HTML entities and <br>.
+    let plain_protected = protect(
+        "quote \"hi\" 'ok'\nline2",
+        ProtectionStyle::HtmlSpan,
+        &glossary,
+    );
+    assert!(
+        plain_protected.placeholders.is_empty(),
+        "expected zero placeholders for plain text"
+    );
+    let restored_plain = restore(
+        &plain_protected,
+        "quote &quot;hi&quot; &#39;ok&#39;<br>line2",
+    );
+    assert_eq!(
+        restored_plain.text, "quote \"hi\" 'ok'\nline2",
+        "plain HtmlSpan output without placeholders must still decode entities"
+    );
+}
+
+// Regression (P0-3a): CircuitBreaker::status reports HalfOpen with no retry_after after cooldown expires.
+#[test]
+fn test_circuit_status_reports_half_open_after_cooldown_expires() {
+    let clock = Arc::new(MockClock::new());
+    let cfg = base_config(vec![google2_cfg("google2", "http://127.0.0.1:9")]);
+    let engine =
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock))
+            .unwrap();
+
+    let cb = CircuitBreaker::with_clock(deterministic_cb(), Arc::<MockClock>::clone(&clock));
+    cb.record_failure(TripReason::RateLimited429, None);
+    let open_status = cb.status("google2", ProviderType::Google2, ProviderEnabled::Enabled);
+    assert_eq!(
+        open_status.state,
+        CircuitBreakerStateKind::Open,
+        "must report Open before cooldown expires"
+    );
+    assert_eq!(
+        open_status.retry_after_secs,
+        Some(30),
+        "must report 30s remaining"
+    );
+
+    clock.advance(Duration::from_secs(31));
+    let expired_status = cb.status("google2", ProviderType::Google2, ProviderEnabled::Enabled);
+    assert_eq!(
+        expired_status.state,
+        CircuitBreakerStateKind::HalfOpen,
+        "must report HalfOpen once cooldown elapses"
+    );
+    assert_eq!(
+        expired_status.retry_after_secs, None,
+        "must report None retry_after_secs once cooldown elapses"
+    );
+    assert!(
+        !engine.status_snapshot().all_cooling,
+        "healthy engine snapshot must not report all_cooling"
+    );
+}
+
+// Regression (P0-4): 401 and Config errors are never masked as AllProvidersRateLimited.
+#[tokio::test]
+async fn test_401_and_config_errors_not_masked_as_rate_limited() {
+    let g2_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&g2_srv)
+        .await;
+
+    let engine = TranslationEngine::new(
+        base_config(vec![
+            google2_cfg("google2", &g2_srv.uri()),
+            openai_cfg("deepseek", "https://api.deepseek.com/v1", None),
+        ]),
+        Arc::new(NoopStore),
+    )
+    .unwrap();
+    let err = engine
+        .translate_single(
+            "hello world",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Config(_)),
+        "Config error on fallback provider must not be masked by 429, got {err:?}"
+    );
+
+    let oai_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&oai_srv)
+        .await;
+    let engine_401 = TranslationEngine::new(
+        base_config(vec![openai_cfg("openai", &oai_srv.uri(), Some("bad-key"))]),
+        Arc::new(NoopStore),
+    )
+    .unwrap();
+    let err_401 = engine_401
+        .translate_single(
+            "hello",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_401, EngineError::Unauthorized401),
+        "401 must surface Unauthorized401, got {err_401:?}"
+    );
+}
+
+// Regression (P1-10): Earlier completed chunks are persisted to cache even if a later chunk hits 429.
+#[tokio::test]
+async fn test_partial_chunk_cached_before_later_chunk_429() {
+    let srv = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(json!([["第一块"]]))
+            } else {
+                ResponseTemplate::new(429)
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let store = Arc::new(InMemoryTestStore::default());
+    let mut cfg = google2_cfg("google2", &srv.uri());
+    cfg.batch = Some(rstrans_protocol::config::BatchConfig {
+        max_items: 1,
+        max_chars: 1000,
+    });
+    let engine = TranslationEngine::new(
+        base_config(vec![cfg]),
+        Arc::<InMemoryTestStore>::clone(&store),
+    )
+    .unwrap();
+
+    let err = engine
+        .translate_batch(
+            BatchTranslateRequest {
+                items: vec!["first chunk".to_owned(), "second chunk".to_owned()],
+                source_lang: Some("en".to_owned()),
+                target_lang: Some("zh-CN".to_owned()),
+                skip_target_lang: SkipTargetLang::Disabled,
+                mode: rstrans_engine::TranslateMode::Standard,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::AllProvidersRateLimited { .. }),
+        "second chunk 429 should fail batch, got {err:?}"
+    );
+    assert_eq!(
+        store.len(),
+        1,
+        "first completed chunk must already be cached"
+    );
+
+    let hit = engine
+        .translate_single(
+            "first chunk",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("cached first chunk must succeed even while breaker is Open");
+    assert!(hit.from_cache, "expected cache hit for first chunk");
+    assert_eq!(
+        hit.text, "第一块",
+        "cached first chunk translation mismatch"
+    );
+}
+
+// Regression (P2-17a): Cache entries are isolated per provider_id when switching providers.
+#[tokio::test]
+async fn test_provider_cache_isolation_on_switch() {
+    let g2_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["来自G2"]])))
+        .expect(1)
+        .mount(&g2_srv)
+        .await;
+
+    let oai_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": r#"{"translations":["来自LLM"]}"# } }]
+        })))
+        .expect(1)
+        .mount(&oai_srv)
+        .await;
+
+    let store = Arc::new(InMemoryTestStore::default());
+    let engine = TranslationEngine::new(
+        base_config(vec![google2_cfg("google2", &g2_srv.uri())]),
+        store,
+    )
+    .unwrap();
+
+    let first = engine
+        .translate_single(
+            "hello cache",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.text, "来自G2", "initial google2 translation mismatch");
+
+    engine
+        .update_config(base_config(vec![openai_cfg(
+            "deepseek",
+            &oai_srv.uri(),
+            Some("sk-test"),
+        )]))
+        .unwrap();
+    let second = engine
+        .translate_single(
+            "hello cache",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second.text, "来自LLM",
+        "switching to deepseek must not serve stale google2 cache"
+    );
+    assert!(!second.from_cache, "expected fresh call to deepseek");
+}
+
+// Regression (P2-16): OpenAI accepts plain text for 1-item response and Bing normalizes zh tags.
+#[tokio::test]
+async fn test_openai_single_item_plain_text_and_bing_zh_lang_normalization() {
+    let oai_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "纯文本译文" } }]
+        })))
+        .mount(&oai_srv)
+        .await;
+
+    let oai_engine = TranslationEngine::new(
+        base_config(vec![openai_cfg("openai", &oai_srv.uri(), Some("sk-test"))]),
+        Arc::new(NoopStore),
+    )
+    .unwrap();
+    let plain = oai_engine
+        .translate_single(
+            "plain text",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("single-item OpenAI plain text should succeed");
+    assert_eq!(plain.text, "纯文本译文", "plain text fallback mismatch");
+
+    let bing_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/translate/auth"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("jwt"))
+        .mount(&bing_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(query_param("to", "zh-Hans"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "translations": [{ "text": "简体" }] }])),
+        )
+        .expect(1)
+        .mount(&bing_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(query_param("to", "zh-Hant"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "translations": [{ "text": "繁體" }] }])),
+        )
+        .expect(1)
+        .mount(&bing_srv)
+        .await;
+
+    let bing_engine = TranslationEngine::new(
+        base_config(vec![bing_cfg("bing", &bing_srv.uri())]),
+        Arc::new(NoopStore),
+    )
+    .unwrap();
+    let simplified = bing_engine
+        .translate_single(
+            "hello",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(simplified.text, "简体", "zh-CN should normalize to zh-Hans");
+    let traditional = bing_engine
+        .translate_single(
+            "hello",
+            Some("en"),
+            Some("zh-TW"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        traditional.text, "繁體",
+        "zh-TW should normalize to zh-Hant"
+    );
+}
+
+// Regression (P0-5): SingleFlight WaiterGuard::drop does not cancel a newly joined waiter.
+#[tokio::test]
+async fn test_single_flight_cancel_join_race_safety() {
+    let flight = rstrans_engine::SingleFlight::<String>::new();
+    for i in 0..50 {
+        let key = format!("race-{i}");
+        let f1 = flight.clone();
+        let f2 = flight.clone();
+        let k1 = key.clone();
+        let k2 = key;
+        let c1 = CancellationToken::new();
+        let c2 = CancellationToken::new();
+        let c1_cancel = c1.clone();
+
+        let t1 = tokio::spawn(async move {
+            f1.execute(k1, &c1, |upstream| async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if upstream.is_cancelled() {
+                    Err(EngineError::Cancelled)
+                } else {
+                    Ok("ok".to_owned())
+                }
+            })
+            .await
+        });
+        let t2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            f2.execute(k2, &c2, |_| async move { Ok("ok".to_owned()) })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        c1_cancel.cancel();
+
+        let _ = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        assert_eq!(r2.expect("joining waiter must not be cancelled"), "ok");
+    }
 }

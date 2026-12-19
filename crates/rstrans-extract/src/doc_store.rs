@@ -9,7 +9,7 @@ use rstrans_protocol::types::{DocSyncParams, Position, Range};
 use crate::error::ExtractError;
 use crate::lexer_fallback::extract_with_fallback;
 use crate::line_index::LineIndex;
-use crate::merge::{CommentBlock, StringSpan, merge_comments};
+use crate::merge::{CommentBlock, MergeLineComments, StringSpan, merge_comments_with_options};
 use crate::ts_parser::{TsLanguage, extract_with_tree_sitter};
 
 /// Result of attempting to synchronize a document into [`DocStore`].
@@ -26,6 +26,7 @@ struct DocumentEntry {
     uri: String,
     version: i32,
     language_id: String,
+    merge_adjacent: MergeLineComments,
     text: String,
     line_index: LineIndex,
     comments: Vec<CommentBlock>,
@@ -160,6 +161,16 @@ impl DocStore {
     /// If the exact `(uri, version, language_id)` is already cached, the existing
     /// extraction is reused without re-parsing.
     pub fn sync(&self, params: DocSyncParams, max_file_size_bytes: usize) -> SyncOutcome {
+        self.sync_with_options(params, max_file_size_bytes, MergeLineComments::Enabled)
+    }
+
+    /// Synchronize a document snapshot with explicit adjacent-line-comment merge control.
+    pub fn sync_with_options(
+        &self,
+        params: DocSyncParams,
+        max_file_size_bytes: usize,
+        merge_adjacent: MergeLineComments,
+    ) -> SyncOutcome {
         if params.text.len() > max_file_size_bytes {
             self.docs.remove(&params.uri);
             return SyncOutcome::SkippedTooLarge;
@@ -168,32 +179,24 @@ impl DocStore {
         if let Some(existing) = self.docs.get(&params.uri)
             && existing.version == params.version
             && existing.language_id == params.language_id
+            && existing.merge_adjacent == merge_adjacent
         {
             return SyncOutcome::Synced;
         }
 
         let line_index = LineIndex::new(&params.text);
-        let extracted = match TsLanguage::from_language_id(&params.language_id) {
-            Some(lang) => match extract_with_tree_sitter(lang, &params.text, &line_index) {
-                Ok(spans) => spans,
-                Err(err) => {
-                    tracing::warn!(
-                        uri = %params.uri,
-                        language = %params.language_id,
-                        error = %err,
-                        "tree-sitter extraction failed; falling back to lexer"
-                    );
-                    extract_with_fallback(&params.language_id, &params.text, &line_index)
-                }
-            },
-            None => extract_with_fallback(&params.language_id, &params.text, &line_index),
-        };
-
-        let comments = merge_comments(extracted.comments, &params.text, &line_index);
+        let extracted = extract_spans(&params.uri, &params.language_id, &params.text, &line_index);
+        let comments = merge_comments_with_options(
+            extracted.comments,
+            &params.text,
+            &line_index,
+            merge_adjacent,
+        );
         let entry = Arc::new(DocumentEntry {
             uri: params.uri.clone(),
             version: params.version,
             language_id: params.language_id,
+            merge_adjacent,
             text: params.text,
             line_index,
             comments,
@@ -201,6 +204,46 @@ impl DocStore {
         });
         self.docs.insert(params.uri, entry);
         SyncOutcome::Synced
+    }
+
+    /// Re-extract comments for every synced document whose `merge_adjacent` mode differs.
+    pub fn reextract_all(&self, merge_adjacent: MergeLineComments) {
+        let uris_to_update: Vec<Arc<DocumentEntry>> = self
+            .docs
+            .iter()
+            .filter_map(|entry| {
+                let doc = entry.value();
+                (doc.merge_adjacent != merge_adjacent).then(|| Arc::clone(doc))
+            })
+            .collect();
+
+        for doc in uris_to_update {
+            let extracted = extract_spans(&doc.uri, &doc.language_id, &doc.text, &doc.line_index);
+            let comments = merge_comments_with_options(
+                extracted.comments,
+                &doc.text,
+                &doc.line_index,
+                merge_adjacent,
+            );
+            let updated = Arc::new(DocumentEntry {
+                uri: doc.uri.clone(),
+                version: doc.version,
+                language_id: doc.language_id.clone(),
+                merge_adjacent,
+                text: doc.text.clone(),
+                line_index: doc.line_index.clone(),
+                comments,
+                strings: extracted.strings,
+            });
+            // Only replace if no newer document version raced ahead during re-extraction.
+            self.docs.alter(&doc.uri, |_, current| {
+                if current.version == doc.version && current.language_id == doc.language_id {
+                    updated
+                } else {
+                    current
+                }
+            });
+        }
     }
 
     /// Remove a document from the store.
@@ -263,6 +306,29 @@ impl DocStore {
     /// Slice text from `uri` for the given UTF-16 `range`.
     pub fn slice_range(&self, uri: &str, range: Range) -> Result<String, ExtractError> {
         self.get_snapshot(uri)?.slice_range(range)
+    }
+}
+
+fn extract_spans(
+    uri: &str,
+    language_id: &str,
+    text: &str,
+    line_index: &LineIndex,
+) -> crate::ts_parser::ExtractedSpans {
+    match TsLanguage::from_language_id(language_id) {
+        Some(lang) => match extract_with_tree_sitter(lang, text, line_index) {
+            Ok(spans) => spans,
+            Err(err) => {
+                tracing::warn!(
+                    uri = %uri,
+                    language = %language_id,
+                    error = %err,
+                    "tree-sitter extraction failed; falling back to lexer"
+                );
+                extract_with_fallback(language_id, text, line_index)
+            }
+        },
+        None => extract_with_fallback(language_id, text, line_index),
     }
 }
 
@@ -423,5 +489,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sliced, "你好😀", "UTF-16 slice handles CJK and emoji");
+    }
+
+    #[test]
+    fn reextract_all_respects_merge_adjacent_option() {
+        let src = "// first\n// second\nfn main() {}\n";
+        let store = DocStore::new();
+        store.sync_with_options(
+            sync_params("file:///m.rs", 1, "rust", src),
+            1024 * 1024,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            store.get_snapshot("file:///m.rs").unwrap().comments().len(),
+            1,
+            "merged mode combines adjacent comments"
+        );
+        store.reextract_all(MergeLineComments::Disabled);
+        assert_eq!(
+            store.get_snapshot("file:///m.rs").unwrap().comments().len(),
+            2,
+            "reextract_all splits adjacent comments when disabled"
+        );
     }
 }

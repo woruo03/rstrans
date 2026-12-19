@@ -503,3 +503,28 @@ fn exact_zero_based_line_mapping_with_trailing_newline_and_crlf() {
         "single-line no-trailing-newline mapping"
     );
 }
+
+#[test]
+fn currency_and_tilde_code_fences_are_not_masked_as_math() {
+    let doc = "Price is $5-$10 today.\n\n~~~bash\necho $HOME and $USER\n~~~\n";
+    let blocks = parse_markdown(doc);
+    assert_eq!(blocks.len(), 2, "expected paragraph + tilde code block");
+    let para_html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        !para_html.contains("math-inline"),
+        "currency $5-$10 must not be parsed as inline math: {para_html}"
+    );
+    assert!(
+        para_html.contains("$5-$10"),
+        "currency text preserved verbatim: {para_html}"
+    );
+    let code_html = render_block_html(&blocks[1], &[], MarkdownViewMode::Replace);
+    assert!(
+        !code_html.contains("math-inline"),
+        "tilde code fence must not mask $VARS as math: {code_html}"
+    );
+    assert!(
+        code_html.contains("$HOME") && code_html.contains("$USER"),
+        "shell variables preserved in tilde fence: {code_html}"
+    );
+}

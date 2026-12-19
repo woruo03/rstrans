@@ -239,6 +239,16 @@ impl TranslationProvider for OpenAiProvider {
 
             match parse_translations_json(&content, items.len()) {
                 Ok(parsed) => Ok(parsed),
+                Err(_) if items.len() == 1 => {
+                    let plain = strip_code_fence(&content).trim().to_owned();
+                    if plain.is_empty() {
+                        Err(EngineError::InvalidResponse(
+                            "openai returned empty single-item response".to_owned(),
+                        ))
+                    } else {
+                        Ok(vec![plain])
+                    }
+                }
                 Err(parse_err) if items.len() > 1 => {
                     tracing::warn!(
                         provider = %self.id,

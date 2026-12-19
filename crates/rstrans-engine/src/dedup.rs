@@ -44,12 +44,16 @@ impl<V> Drop for WaiterGuard<V> {
         if self.completed {
             return;
         }
-        let remaining = self.flight.waiters.fetch_sub(1, Ordering::AcqRel);
-        if remaining == 1 && self.flight.tx.borrow().is_none() {
-            // Last waiter left before a response arrived: cancel upstream task and evict.
-            self.flight.upstream_cancel.cancel();
-            self.map
-                .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
+        if self.flight.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Atomically verify no new waiter joined before cancelling upstream and evicting.
+            let removed = self.map.remove_if(&self.key, |_, current| {
+                Arc::ptr_eq(current, &self.flight)
+                    && self.flight.waiters.load(Ordering::Acquire) == 0
+                    && self.flight.tx.borrow().is_none()
+            });
+            if removed.is_some() {
+                self.flight.upstream_cancel.cancel();
+            }
         }
     }
 }

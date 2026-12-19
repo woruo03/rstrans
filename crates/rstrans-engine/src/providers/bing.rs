@@ -161,14 +161,15 @@ impl BingProvider {
             })
             .collect();
 
+        let normalized_target = normalize_bing_lang(target_lang);
         let mut query = vec![
             ("api-version", "3.0"),
-            ("to", target_lang),
+            ("to", normalized_target),
             ("textType", "html"),
         ];
         let trimmed_src = source_lang.trim();
         if !trimmed_src.is_empty() && !trimmed_src.eq_ignore_ascii_case("auto") {
-            query.push(("from", trimmed_src));
+            query.push(("from", normalize_bing_lang(trimmed_src)));
         }
 
         let response = tokio::select! {
@@ -262,6 +263,28 @@ impl TranslationProvider for BingProvider {
                 Err(other) => Err(other),
             }
         })
+    }
+}
+
+fn normalize_bing_lang(lang: &str) -> &str {
+    let trimmed = lang.trim();
+    if trimmed.eq_ignore_ascii_case("zh-cn")
+        || trimmed.eq_ignore_ascii_case("zh_cn")
+        || trimmed.eq_ignore_ascii_case("zh-sg")
+        || trimmed.eq_ignore_ascii_case("zh_sg")
+        || trimmed.eq_ignore_ascii_case("zh")
+    {
+        "zh-Hans"
+    } else if trimmed.eq_ignore_ascii_case("zh-tw")
+        || trimmed.eq_ignore_ascii_case("zh_tw")
+        || trimmed.eq_ignore_ascii_case("zh-hk")
+        || trimmed.eq_ignore_ascii_case("zh_hk")
+        || trimmed.eq_ignore_ascii_case("zh-mo")
+        || trimmed.eq_ignore_ascii_case("zh_mo")
+    {
+        "zh-Hant"
+    } else {
+        trimmed
     }
 }
 

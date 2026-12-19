@@ -74,7 +74,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
     let log_level: LogLevel = args.log_level.into();
 
     let log_sink = LogSink::new();
-    init_tracing(log_level, Arc::clone(&log_sink));
+    let log_controller = init_tracing(log_level, Arc::clone(&log_sink));
 
     let backend = match args.cache_dir {
         Some(dir) => {
@@ -90,7 +90,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
 
     let mut initial_config = RuntimeConfig::default();
     initial_config.logging.level = log_level;
-    let state = DaemonState::new(backend, initial_config, tx_out)?;
+    let state = DaemonState::new(backend, initial_config, tx_out, log_controller)?;
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

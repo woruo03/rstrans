@@ -1,5 +1,7 @@
 //! Google Translate v2 (`translateHtml`) provider adapter.
 
+use std::fmt;
+
 use reqwest::Client;
 use rstrans_protocol::config::{BatchConfig, ProviderType, RateLimitConfig};
 use serde_json::json;
@@ -17,11 +19,22 @@ use crate::providers::{
 pub const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
 
 /// Google Translate mobile/web `v1/translateHtml` backend.
-#[derive(Debug)]
 pub struct Google2Provider {
     id: String,
     endpoint: String,
+    api_key: Option<String>,
     client: Client,
+}
+
+impl fmt::Debug for Google2Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = self.api_key.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("Google2Provider")
+            .field("id", &self.id)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &redacted)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Google2Provider {
@@ -29,6 +42,7 @@ impl Google2Provider {
     pub fn new(
         id: String,
         base_url: &str,
+        api_key: Option<String>,
         proxy: Option<&str>,
         timeout_ms: u64,
     ) -> Result<Self, EngineError> {
@@ -37,6 +51,7 @@ impl Google2Provider {
         Ok(Self {
             id,
             endpoint,
+            api_key,
             client,
         })
     }
@@ -53,16 +68,24 @@ impl Google2Provider {
         } else {
             source_lang.trim()
         };
-        let payload = json!([[[items], src, target_lang], "wt_lib"]);
+        let payload = json!([[items, src, target_lang], "wt_lib"]);
+        let serialized = serde_json::to_string(&payload).map_err(|err| {
+            EngineError::InvalidResponse(format!("failed to serialize google2 payload: {err}"))
+        })?;
+
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
+            .body(serialized);
+        if let Some(key) = self.api_key.as_deref() {
+            req = req.header("X-Goog-Api-Key", key);
+        }
 
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            res = self.client
-                .post(&self.endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
-                .json(&payload)
-                .send() => res.map_err(|err| map_reqwest_error(&err))?,
+            res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
         };
 
         let status = response.status();

@@ -12,8 +12,9 @@ use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
 use rstrans_engine::store::StoreKey;
 use rstrans_extract::{
-    CommentBlock, DocumentSnapshot, ExtractError, clean_lsp_markdown, format_comment_replacement,
-    is_meaningful_string, reflow_translation,
+    CommentBlock, DocumentSnapshot, ExtractError, MergeLineComments, clean_lsp_markdown,
+    format_comment_replacement, format_string_replacement, is_meaningful_string,
+    reflow_translation,
 };
 use rstrans_markdown::{build_render_response, collect_translatable_items, parse_markdown};
 use rstrans_protocol::config::{HoverDisplayMode, RuntimeConfig};
@@ -43,8 +44,17 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
     match notif.method.as_str() {
         methods::DOC_SYNC => match parse_params::<DocSyncParams>(notif.params) {
             Ok(params) => {
-                let max_bytes = state.config_snapshot().extract.max_file_size_bytes;
-                let outcome = state.docs.sync(params, max_bytes);
+                let extract_cfg = state.config_snapshot().extract;
+                let merge_mode = if extract_cfg.merge_adjacent_line_comments {
+                    MergeLineComments::Enabled
+                } else {
+                    MergeLineComments::Disabled
+                };
+                let outcome = state.docs.sync_with_options(
+                    params,
+                    extract_cfg.max_file_size_bytes,
+                    merge_mode,
+                );
                 tracing::debug!(?outcome, "processed doc/sync");
             }
             Err(err) => {
@@ -153,7 +163,19 @@ async fn handle_config_update(state: &DaemonState, params: Value) -> Result<Valu
         .update_config(effective_cfg.clone())
         .map_err(map_engine_error)?;
 
+    let prev_merge = state.config_snapshot().extract.merge_adjacent_line_comments;
+    let next_merge = effective_cfg.extract.merge_adjacent_line_comments;
+    state.log_controller.set_level(effective_cfg.logging.level);
+
     state.set_config(effective_cfg, parsed.workspace_roots);
+    if prev_merge != next_merge {
+        let mode = if next_merge {
+            MergeLineComments::Enabled
+        } else {
+            MergeLineComments::Disabled
+        };
+        state.docs.reextract_all(mode);
+    }
 
     to_value(ConfigUpdateResponse {
         active_providers,
@@ -168,64 +190,56 @@ async fn handle_hover(
 ) -> Result<Value, RpcError> {
     let req: HoverRequest = parse_params(params)?;
     let cfg = state.config_snapshot();
-    let doc = state
-        .docs
-        .get_snapshot(&req.uri)
-        .map_err(map_extract_error)?;
+    let doc = state.docs.get_snapshot(&req.uri).ok();
 
-    // Priority 1: Non-empty explicit selection within the synced document.
-    if let Some(sel) = req.selection
-        && sel.start != sel.end
-        && let Ok(selected) = doc.slice_range(sel)
-        && !selected.trim().is_empty()
-    {
-        return hover_for_selection(state, &cfg, sel, selected, cancel).await;
-    }
+    if let Some(doc) = doc.as_ref() {
+        // Priority 1: Non-empty explicit selection within the synced document.
+        if let Some(sel) = req.selection
+            && sel.start != sel.end
+            && let Ok(selected) = doc.slice_range(sel)
+            && !selected.trim().is_empty()
+        {
+            return hover_for_selection(state, &cfg, sel, selected, cancel).await;
+        }
 
-    // Priority 2: Comment block at cursor.
-    if cfg.hover.translate_comments
-        && let Some(block) = doc.comment_at(req.position)
-    {
-        return hover_for_comment(state, &cfg, block, cancel).await;
-    }
+        // Priority 2: Comment block at cursor.
+        if cfg.hover.translate_comments
+            && let Some(block) = doc.comment_at(req.position)
+        {
+            return hover_for_comment(state, &cfg, block, cancel).await;
+        }
 
-    // Priority 3: Meaningful string literal at cursor.
-    if cfg.hover.translate_strings
-        && let Some(span) = doc.string_at(req.position)
-    {
-        let trivial = cfg.extract.filter_trivial_strings && !is_meaningful_string(&span.raw_text);
-        if !trivial && !is_noise_text(&span.content) {
-            return hover_for_string(
-                state,
-                &cfg,
-                span.range,
-                &span.raw_text,
-                &span.content,
-                cancel,
-            )
-            .await;
+        // Priority 3: Meaningful string literal at cursor.
+        if cfg.hover.translate_strings
+            && let Some(span) = doc.string_at(req.position)
+        {
+            let trivial =
+                cfg.extract.filter_trivial_strings && !is_meaningful_string(&span.raw_text);
+            if !trivial && !is_noise_text(&span.content) {
+                return hover_for_string(
+                    state,
+                    &cfg,
+                    span.range,
+                    &span.raw_text,
+                    &span.content,
+                    cancel,
+                )
+                .await;
+            }
         }
     }
 
-    // Priority 4: LSP hover prose and/or diagnostics (always AppendBelow).
-    if cfg.hover.translate_lsp
-        && let Some(markdown) = req.lsp_markdown.as_deref()
-    {
-        let prose = clean_lsp_markdown(markdown);
-        if !prose.trim().is_empty() && !is_noise_text(&prose) {
-            return hover_for_prose(
-                state,
-                &cfg,
-                HoverTargetKind::Lsp,
-                prose,
-                HoverDisplayMode::AppendBelow,
-                cancel,
-            )
-            .await;
-        }
-    }
+    // Priority 4: LSP hover prose and/or diagnostics (works even for unsynced >2MB files).
+    let lsp_prose = if cfg.hover.translate_lsp {
+        req.lsp_markdown
+            .as_deref()
+            .map(clean_lsp_markdown)
+            .filter(|p| !p.trim().is_empty() && !is_noise_text(p))
+    } else {
+        None
+    };
 
-    if cfg.hover.translate_diagnostics && !req.diagnostics.is_empty() {
+    let diag_prose = if cfg.hover.translate_diagnostics && !req.diagnostics.is_empty() {
         let joined = req
             .diagnostics
             .iter()
@@ -233,17 +247,38 @@ async fn handle_hover(
             .filter(|d| !d.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        if !joined.is_empty() && !is_noise_text(&joined) {
+        (!joined.is_empty() && !is_noise_text(&joined)).then_some(joined)
+    } else {
+        None
+    };
+
+    match (lsp_prose, diag_prose) {
+        (Some(lsp), Some(diag)) => {
+            return hover_for_lsp_and_diagnostics(state, &cfg, lsp, diag, cancel).await;
+        }
+        (Some(lsp), None) => {
             return hover_for_prose(
                 state,
                 &cfg,
-                HoverTargetKind::Diagnostic,
-                joined,
+                HoverTargetKind::Lsp,
+                lsp,
                 HoverDisplayMode::AppendBelow,
                 cancel,
             )
             .await;
         }
+        (None, Some(diag)) => {
+            return hover_for_prose(
+                state,
+                &cfg,
+                HoverTargetKind::Diagnostic,
+                diag,
+                HoverDisplayMode::AppendBelow,
+                cancel,
+            )
+            .await;
+        }
+        (None, None) => {}
     }
 
     to_value(HoverResponse {
@@ -397,8 +432,7 @@ async fn hover_for_string(
         .await
         .map_err(map_engine_error)?;
 
-    let replacement_text =
-        (!item.skipped).then(|| wrap_string_replacement(raw_text, content, &item.text));
+    let replacement_text = (!item.skipped).then(|| format_string_replacement(raw_text, &item.text));
     to_value(HoverResponse {
         target_kind: HoverTargetKind::StringLiteral,
         range: Some(range),
@@ -409,6 +443,66 @@ async fn hover_for_string(
         from_cache: item.from_cache,
         replacement_text,
         skipped: item.skipped,
+    })
+}
+
+async fn hover_for_lsp_and_diagnostics(
+    state: &DaemonState,
+    cfg: &RuntimeConfig,
+    lsp_prose: String,
+    diag_prose: String,
+    cancel: CancellationToken,
+) -> Result<Value, RpcError> {
+    let batch_res = state
+        .engine
+        .translate_batch(
+            BatchTranslateRequest {
+                items: vec![lsp_prose.clone(), diag_prose.clone()],
+                source_lang: Some(cfg.languages.source.clone()),
+                target_lang: Some(cfg.languages.target.clone()),
+                skip_target_lang: SkipTargetLang::from(cfg.languages.skip_if_target_lang),
+                mode: TranslateMode::Standard,
+            },
+            cancel,
+        )
+        .await
+        .map_err(map_engine_error)?;
+
+    let mut iter = batch_res.items.into_iter();
+    let lsp_item = iter.next();
+    let diag_item = iter.next();
+
+    let lsp_skipped = lsp_item.as_ref().is_none_or(|i| i.skipped);
+    let diag_skipped = diag_item.as_ref().is_none_or(|i| i.skipped);
+    let skipped = lsp_skipped && diag_skipped;
+
+    let translated_text = match (lsp_item.as_ref(), diag_item.as_ref()) {
+        (Some(l), Some(d)) if !l.skipped && !d.skipped => {
+            format!("{}\n\n---\n**诊断 / Diagnostics:**\n{}", l.text, d.text)
+        }
+        (Some(l), _) if !l.skipped => l.text.clone(),
+        (_, Some(d)) if !d.skipped => format!("**诊断 / Diagnostics:**\n{}", d.text),
+        _ => lsp_prose.clone(),
+    };
+
+    let provider_id = lsp_item
+        .as_ref()
+        .filter(|i| !i.skipped)
+        .or_else(|| diag_item.as_ref().filter(|i| !i.skipped))
+        .map_or_else(|| "skip".to_owned(), |i| i.provider_id.clone());
+    let from_cache = lsp_item.as_ref().is_some_and(|i| i.from_cache)
+        || diag_item.as_ref().is_some_and(|i| i.from_cache);
+
+    to_value(HoverResponse {
+        target_kind: HoverTargetKind::Lsp,
+        range: None,
+        original_text: format!("{lsp_prose}\n\n{diag_prose}"),
+        translated_text,
+        display_mode: HoverDisplayMode::AppendBelow,
+        provider_id,
+        from_cache,
+        replacement_text: None,
+        skipped,
     })
 }
 
@@ -549,34 +643,63 @@ async fn load_cached_viewport_comments(
     max_line_width: usize,
 ) -> (Vec<RenderedComment>, usize) {
     let glossary = Glossary::from_config(&cfg.glossary);
-    let cache_keys: Vec<rstrans_cache::CacheKey> = blocks
+    let enabled_ids: Vec<&str> = cfg
+        .providers
         .iter()
-        .map(|block| {
-            let key = StoreKey {
-                text: block.clean_text.clone(),
-                source_lang: cfg.languages.source.clone(),
-                target_lang: cfg.languages.target.clone(),
-                glossary_hash: glossary.hash().to_owned(),
-            };
-            to_cache_key(&key)
-        })
+        .filter(|p| p.enabled)
+        .map(|p| p.id.as_str())
         .collect();
-
-    let Ok(cached) = state.cache.get_batch(&cache_keys).await else {
+    if enabled_ids.is_empty() || blocks.is_empty() {
         return (Vec::new(), 0);
-    };
+    }
+
+    let mut resolved: Vec<Option<(String, String)>> = vec![None; blocks.len()];
+    let mut unresolved: Vec<usize> = (0..blocks.len()).collect();
+
+    for provider_id in enabled_ids {
+        if unresolved.is_empty() {
+            break;
+        }
+        let cache_keys: Vec<rstrans_cache::CacheKey> = unresolved
+            .iter()
+            .map(|&idx| {
+                let key = StoreKey {
+                    provider_id: provider_id.to_owned(),
+                    text: blocks[idx].clean_text.clone(),
+                    source_lang: cfg.languages.source.clone(),
+                    target_lang: cfg.languages.target.clone(),
+                    glossary_hash: glossary.hash().to_owned(),
+                };
+                to_cache_key(&key)
+            })
+            .collect();
+
+        let Ok(cached) = state.cache.get_batch(&cache_keys).await else {
+            break;
+        };
+
+        let mut still_missing = Vec::new();
+        for (idx, hit) in unresolved.into_iter().zip(cached) {
+            if let Some(translated) = hit {
+                resolved[idx] = Some((translated, provider_id.to_owned()));
+            } else {
+                still_missing.push(idx);
+            }
+        }
+        unresolved = still_missing;
+    }
 
     let mut comments = Vec::new();
     let mut cache_hits: usize = 0;
-    for (block, hit) in blocks.into_iter().zip(cached) {
-        if let Some(translated) = hit {
+    for (block, entry) in blocks.into_iter().zip(resolved) {
+        if let Some((translated, provider_id)) = entry {
             cache_hits = cache_hits.saturating_add(1);
             let lines = reflow_translation(&block, &translated, max_line_width);
             comments.push(RenderedComment {
                 block_range: block.range,
                 lines,
                 full_translation: translated,
-                provider_id: "cache".to_owned(),
+                provider_id,
                 from_cache: true,
             });
         }
@@ -629,7 +752,7 @@ async fn handle_replace(
             }
         }
         ReplaceTargetKind::StringLiteral { raw_text } => {
-            wrap_string_replacement(&raw_text, &target.source_text, &item.text)
+            format_string_replacement(&raw_text, &item.text)
         }
     };
 
@@ -876,19 +999,6 @@ async fn handle_history_clear(state: &DaemonState) -> Result<Value, RpcError> {
         .await
         .map_err(|err| RpcError::new(INTERNAL_ERROR, format!("history clear failed: {err}")))?;
     Ok(json!({}))
-}
-
-fn wrap_string_replacement(raw_text: &str, original_content: &str, translated: &str) -> String {
-    if let Some(pos) = raw_text.find(original_content) {
-        let end = pos + original_content.len();
-        let mut out = String::with_capacity(raw_text.len() + translated.len());
-        out.push_str(&raw_text[..pos]);
-        out.push_str(translated);
-        out.push_str(&raw_text[end..]);
-        out
-    } else {
-        translated.to_owned()
-    }
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {

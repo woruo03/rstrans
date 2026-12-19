@@ -3,7 +3,7 @@
 use rstrans_protocol::types::RenderedCommentLine;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::merge::CommentBlock;
+use crate::merge::{CommentBlock, CommentLineRole};
 
 const ELLIPSIS: char = '…';
 
@@ -34,7 +34,23 @@ pub fn reflow_translation(
         wrapped.extend(wrap_paragraph(paragraph, width));
     }
 
-    let fitted = fit_into_line_count(wrapped, target_count, width);
+    let content_indices: Vec<usize> = block
+        .original_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, meta)| (meta.role == CommentLineRole::Content).then_some(idx))
+        .collect();
+
+    let fitted = if !content_indices.is_empty() && content_indices.len() < target_count {
+        let content_fitted = fit_into_line_count(wrapped, content_indices.len(), width);
+        let mut aligned = vec![String::new(); target_count];
+        for (line_idx, text) in content_indices.into_iter().zip(content_fitted) {
+            aligned[line_idx] = text;
+        }
+        aligned
+    } else {
+        fit_into_line_count(wrapped, target_count, width)
+    };
 
     block
         .original_lines
@@ -273,6 +289,7 @@ mod tests {
                         character: 20,
                     },
                 },
+                role: CommentLineRole::Content,
             })
             .collect();
         CommentBlock {
@@ -341,5 +358,27 @@ mod tests {
         assert_eq!(rendered[0].text, "第一段", "first paragraph");
         assert_eq!(rendered[1].text, "", "blank paragraph separator");
         assert_eq!(rendered[2].text, "第二段", "second paragraph");
+    }
+
+    #[test]
+    fn skips_delimiter_only_lines_in_multiline_block_comment() {
+        let src = "/**\n * Hello world\n */";
+        let idx = crate::line_index::LineIndex::new(src);
+        let raw = vec![crate::merge::RawComment {
+            byte_range: 0..src.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: src.to_owned(),
+        }];
+        let blocks = crate::merge::merge_comments(raw, src, &idx);
+        let rendered = reflow_translation(&blocks[0], "你好世界", 20);
+        assert_eq!(rendered.len(), 3, "preserves 3 original lines");
+        assert_eq!(rendered[0].text, "", "opening delimiter line stays empty");
+        assert_eq!(rendered[1].text, "你好世界", "content placed on line 1");
+        assert_eq!(rendered[2].text, "", "closing delimiter line stays empty");
     }
 }

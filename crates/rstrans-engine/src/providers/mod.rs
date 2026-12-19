@@ -147,7 +147,9 @@ pub fn build_provider(
     match cfg.r#type {
         ProviderType::Google2 => {
             let base = resolve_endpoint(cfg, google2::DEFAULT_BASE_URL);
-            let provider = google2::Google2Provider::new(cfg.id.clone(), &base, proxy, timeout_ms)?;
+            let api_key = resolve_optional_api_key(cfg);
+            let provider =
+                google2::Google2Provider::new(cfg.id.clone(), &base, api_key, proxy, timeout_ms)?;
             Ok(Arc::new(provider))
         }
         ProviderType::Google1 => {
@@ -204,6 +206,31 @@ pub fn provider_config_fingerprint(cfg: &ProviderConfig, network: &NetworkConfig
     hasher.update(b"\0");
     hasher.update(network.proxy.as_deref().unwrap_or_default().as_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+/// Resolve optional API key from `cfg.api_key` or the environment variable in `cfg.api_key_env`.
+pub(crate) fn resolve_optional_api_key(cfg: &ProviderConfig) -> Option<String> {
+    if let Some(key) = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(key.to_owned());
+    }
+    if let Some(env_name) = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) = std::env::var(env_name)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 /// Resolve base URL preference: `base_url` -> `mirror` -> `default`.

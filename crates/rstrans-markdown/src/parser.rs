@@ -305,6 +305,9 @@ fn find_closing_single_dollar(bytes: &[u8], start: usize) -> Option<usize> {
     }
     let mut idx = start;
     while idx < bytes.len() {
+        if bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+            return None;
+        }
         if bytes[idx] == b'\\' {
             idx = idx.saturating_add(2);
             continue;
@@ -313,7 +316,9 @@ fn find_closing_single_dollar(bytes: &[u8], start: usize) -> Option<usize> {
             let prev_ws = idx > start && bytes[idx.saturating_sub(1)].is_ascii_whitespace();
             let next_dollar =
                 idx.saturating_add(1) < bytes.len() && bytes[idx.saturating_add(1)] == b'$';
-            if idx > start && !prev_ws && !next_dollar {
+            let next_digit = idx.saturating_add(1) < bytes.len()
+                && bytes[idx.saturating_add(1)].is_ascii_digit();
+            if idx > start && !prev_ws && !next_dollar && !next_digit {
                 return Some(idx.saturating_add(1));
             }
             return None;
@@ -321,6 +326,48 @@ fn find_closing_single_dollar(bytes: &[u8], start: usize) -> Option<usize> {
         idx = idx.saturating_add(1);
     }
     None
+}
+
+fn find_closing_tilde_fence(raw: &str, start: usize, fence_len: usize) -> usize {
+    let bytes = raw.as_bytes();
+    let mut pos = start;
+    // Skip opening fence info line.
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos = pos.saturating_add(1);
+    }
+    if pos < bytes.len() {
+        pos = pos.saturating_add(1);
+    }
+    while pos < bytes.len() {
+        let mut line_start = pos;
+        let mut spaces = 0usize;
+        while line_start < bytes.len() && bytes[line_start] == b' ' && spaces < 3 {
+            line_start = line_start.saturating_add(1);
+            spaces += 1;
+        }
+        let tilde_count = count_run(bytes, line_start, b'~');
+        let mut line_end = pos;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end = line_end.saturating_add(1);
+        }
+        if tilde_count >= fence_len
+            && bytes[line_start.saturating_add(tilde_count)..line_end]
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        {
+            return if line_end < bytes.len() {
+                line_end.saturating_add(1)
+            } else {
+                line_end
+            };
+        }
+        pos = if line_end < bytes.len() {
+            line_end.saturating_add(1)
+        } else {
+            break;
+        };
+    }
+    bytes.len()
 }
 
 /// Mask `$$...$$` and `$...$` spans outside backtick code spans using collision-free sentinels.
@@ -332,6 +379,24 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
     let mut idx = 0;
 
     while idx < bytes.len() {
+        // Skip fenced `~~~` code blocks verbatim (start of line with up to 3 leading spaces).
+        let is_line_start = idx == 0 || bytes[idx.saturating_sub(1)] == b'\n';
+        if is_line_start {
+            let mut probe = idx;
+            let mut spaces = 0usize;
+            while probe < bytes.len() && bytes[probe] == b' ' && spaces < 3 {
+                probe = probe.saturating_add(1);
+                spaces += 1;
+            }
+            let tilde_len = count_run(bytes, probe, b'~');
+            if tilde_len >= 3 {
+                let close_end = find_closing_tilde_fence(raw, probe, tilde_len);
+                out.push_str(&raw[idx..close_end]);
+                idx = close_end;
+                continue;
+            }
+        }
+
         if bytes[idx] == b'\\' && idx.saturating_add(1) < bytes.len() {
             let ch_end = next_char_boundary(raw, idx.saturating_add(1));
             out.push_str(&raw[idx..ch_end]);

@@ -95,6 +95,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   docSync = new DocSyncManager(rpc, logger);
   browseMode = new BrowseModeController(rpc, docSync, statusBar, logger);
+  statusBar.setOnCooldownExpired(() => {
+    browseMode.resumePausedAfterCooldown();
+  });
   markdownPreview = new MarkdownPreviewManager(rpc, docSync, logger);
   sidebarView = new SidebarViewProvider(rpc, logger);
 
@@ -140,6 +143,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('rstrans.toggleBrowse', async () => {
       await browseMode.toggle();
+    }),
+    vscode.commands.registerCommand('rstrans.enableBrowse', async () => {
+      await browseMode.enable();
+    }),
+    vscode.commands.registerCommand('rstrans.disableBrowse', async () => {
+      await browseMode.disable();
     }),
     vscode.commands.registerCommand('rstrans.toggleBrowseViewMode', async () => {
       await browseMode.toggleViewMode();
@@ -226,6 +235,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   if (rpc.isConnected()) {
     await syncConfig();
     docSync.resyncAllOpenDocuments();
+    browseMode.rescanActiveEditors();
   }
 }
 

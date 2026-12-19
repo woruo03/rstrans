@@ -13,6 +13,7 @@ use rstrans_protocol::types::StatusNotification;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::logging::LogController;
 use crate::store_adapter::CacheStoreAdapter;
 
 /// Central state shared across all concurrent RPC request tasks.
@@ -26,6 +27,7 @@ pub(crate) struct DaemonState {
     pub(crate) docs: DocStore,
     pub(crate) in_flight: DashMap<RequestId, CancellationToken>,
     pub(crate) tx_out: mpsc::UnboundedSender<String>,
+    pub(crate) log_controller: LogController,
     pub(crate) shutdown: Notify,
 }
 
@@ -34,6 +36,7 @@ impl DaemonState {
         backend: CacheBackend,
         initial_config: RuntimeConfig,
         tx_out: mpsc::UnboundedSender<String>,
+        log_controller: LogController,
     ) -> anyhow::Result<Arc<Self>> {
         let cache = TranslationCache::open(backend, initial_config.cache.clone())?;
         let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
@@ -48,6 +51,7 @@ impl DaemonState {
             docs: DocStore::new(),
             in_flight: DashMap::new(),
             tx_out,
+            log_controller,
             shutdown: Notify::new(),
         });
 

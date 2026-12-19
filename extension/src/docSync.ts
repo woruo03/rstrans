@@ -37,7 +37,7 @@ export class DocSyncManager implements vscode.Disposable {
   }
 
   ensureSynced(doc: vscode.TextDocument): boolean {
-    if (!this.shouldSync(doc)) {
+    if (!isSupportedDocumentScheme(doc.uri.scheme)) {
       return false;
     }
     const key = doc.uri.toString();
@@ -45,22 +45,6 @@ export class DocSyncManager implements vscode.Disposable {
       return true;
     }
     return this.syncDocument(doc, true);
-  }
-
-  private shouldSync(doc: vscode.TextDocument): boolean {
-    if (!isSupportedDocumentScheme(doc.uri.scheme)) {
-      return false;
-    }
-    const text = doc.getText();
-    const maxBytes = getMaxFileSizeBytes();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      this.logger.debug(
-        'docSync',
-        `Skipping ${doc.uri.toString()} (exceeds maxFileSizeBytes=${maxBytes})`,
-      );
-      return false;
-    }
-    return true;
   }
 
   private scheduleSync(doc: vscode.TextDocument): void {
@@ -86,6 +70,10 @@ export class DocSyncManager implements vscode.Disposable {
     const text = doc.getText();
     const maxBytes = getMaxFileSizeBytes();
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      this.logger.debug(
+        'docSync',
+        `Skipping ${doc.uri.toString()} (exceeds maxFileSizeBytes=${maxBytes})`,
+      );
       return false;
     }
     const key = doc.uri.toString();

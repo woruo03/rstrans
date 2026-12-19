@@ -504,18 +504,23 @@ impl CircuitBreaker {
         enabled: ProviderEnabled,
     ) -> ProviderStatus {
         let inner = lock_unpoisoned(&self.inner);
-        let state = inner.state.kind();
-        let retry_after_secs = match &inner.state {
-            CircuitState::Open { .. } => inner.remaining_open_secs(),
+        let (state, retry_after_secs) = match &inner.state {
+            CircuitState::Open { .. } => {
+                if let Some(secs) = inner.remaining_open_secs() {
+                    (CircuitBreakerStateKind::Open, Some(secs))
+                } else {
+                    (CircuitBreakerStateKind::HalfOpen, None)
+                }
+            }
             CircuitState::HalfOpen {
                 probe_in_flight: true,
                 ..
-            } => Some(1),
+            } => (CircuitBreakerStateKind::HalfOpen, Some(1)),
             CircuitState::Closed { .. }
             | CircuitState::HalfOpen {
                 probe_in_flight: false,
                 ..
-            } => None,
+            } => (inner.state.kind(), None),
         };
         let (consecutive_failures, consecutive_trips) = match &inner.state {
             CircuitState::Closed {

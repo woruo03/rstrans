@@ -28,6 +28,8 @@ static RE_NOTRANSLATE_SPAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<span\b[^>]*\bclass\s*=\s*["']notranslate["'][^>]*>(.*?)</span>"#)
         .expect("valid notranslate span regex")
 });
+static RE_BR_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").expect("valid br tag regex"));
 
 /// Wire format used to shield protected spans during translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,12 +127,15 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
     let mut masked = String::with_capacity(text.len() + placeholders.len() * 24);
     for seg in segments {
         match seg {
-            Segment::Plain(s) => masked.push_str(&s),
+            Segment::Plain(s) => match style {
+                ProtectionStyle::HtmlSpan => masked.push_str(&encode_html_fragment(&s)),
+                ProtectionStyle::OpaqueToken => masked.push_str(&s),
+            },
             Segment::Protected(idx) => {
                 let ph = &placeholders[idx];
                 match style {
                     ProtectionStyle::HtmlSpan => {
-                        let escaped = html_escape::encode_text(&ph.replacement);
+                        let escaped = encode_html_fragment(&ph.replacement);
                         masked.push_str(r#"<span class="notranslate" translate="no">"#);
                         masked.push_str(&escaped);
                         masked.push_str("</span>");
@@ -150,7 +155,7 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
 
 /// Restore masked placeholders and verify whether every protected span survived translation.
 pub fn restore(protected: &ProtectedText, translated: &str) -> RestoreResult {
-    if protected.placeholders.is_empty() {
+    if protected.style == ProtectionStyle::OpaqueToken && protected.placeholders.is_empty() {
         return RestoreResult {
             text: translated.to_owned(),
             missing_tokens: Vec::new(),
@@ -163,12 +168,40 @@ pub fn restore(protected: &ProtectedText, translated: &str) -> RestoreResult {
     }
 }
 
+/// Escape raw text as HTML and map newlines to `<br>` tags (escape first so literal
+/// `<br>` in source code becomes `&lt;br&gt;` and round-trips losslessly).
+fn encode_html_fragment(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let escaped = html_escape::encode_text(&normalized);
+    escaped.replace('\n', "<br>")
+}
+
+/// Restore `<br>` tags to `\n` and decode HTML entities strictly once.
+fn decode_html_fragment(raw: &str) -> String {
+    let with_newlines = RE_BR_TAG.replace_all(raw, "\n");
+    html_escape::decode_html_entities(&with_newlines).into_owned()
+}
+
 fn restore_html_spans(protected: &ProtectedText, translated: &str) -> RestoreResult {
-    let unwrapped = RE_NOTRANSLATE_SPAN.replace_all(translated, |caps: &regex::Captures<'_>| {
+    let mut text = String::with_capacity(translated.len());
+    let mut last_end = 0usize;
+
+    for caps in RE_NOTRANSLATE_SPAN.captures_iter(translated) {
+        let Some(full_match) = caps.get(0) else {
+            continue;
+        };
+        if full_match.start() > last_end {
+            text.push_str(&decode_html_fragment(
+                &translated[last_end..full_match.start()],
+            ));
+        }
         let inner = caps.get(1).map_or("", |m| m.as_str());
-        html_escape::decode_html_entities(inner).into_owned()
-    });
-    let text = unwrapped.into_owned();
+        text.push_str(&decode_html_fragment(inner));
+        last_end = full_match.end();
+    }
+    if last_end < translated.len() {
+        text.push_str(&decode_html_fragment(&translated[last_end..]));
+    }
 
     let mut missing_tokens = Vec::new();
     for ph in &protected.placeholders {

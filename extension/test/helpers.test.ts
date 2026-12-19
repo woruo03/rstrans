@@ -285,6 +285,34 @@ describe('Status bar formatting', () => {
     assert.equal(display.isCooling, false);
     assert.equal(display.command, 'rstrans.manageProviders');
   });
+
+  it('clears cooling state once remainingCooldownSecs reaches null after expiry', () => {
+    const display = formatStatusBar({
+      hoverEnabled: false,
+      browseActive: true,
+      status: {
+        providers: [
+          {
+            id: 'google2',
+            type: 'google2',
+            enabled: true,
+            state: 'halfOpen',
+            consecutiveFailures: 0,
+            consecutiveTrips: 1,
+          },
+        ],
+        allCooling: false,
+        activeProviderId: 'google2',
+      },
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: null,
+      daemonConnected: true,
+    });
+    assert.equal(display.isCooling, false);
+    assert.match(display.text, /google2/);
+    assert.match(display.text, /\[B\]/);
+    assert.equal(display.command, 'rstrans.manageProviders');
+  });
 });
 
 describe('Misc pure helpers', () => {

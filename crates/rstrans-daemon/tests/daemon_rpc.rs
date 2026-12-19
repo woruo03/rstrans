@@ -253,7 +253,7 @@ fn daemon_docs_hover_skip_markdown_cache_history_and_errors() {
         "all known blocks marked unchanged"
     );
 
-    // Closed document returns DOCUMENT_NOT_SYNCED.
+    // Closed/unsynced document with no LSP/diagnostics returns skipped: true cleanly.
     client.send_notification("doc/close", &json!({ "uri": rs_uri }));
     let closed = client.request(
         "translate/hover",
@@ -262,7 +262,14 @@ fn daemon_docs_hover_skip_markdown_cache_history_and_errors() {
             "position": { "line": 0, "character": 0 }
         }),
     );
-    assert_eq!(closed["error"]["code"], -32001, "DOCUMENT_NOT_SYNCED");
+    assert!(
+        closed.get("error").is_none(),
+        "unsynced hover should not error: {closed}"
+    );
+    assert_eq!(
+        closed["result"]["skipped"], true,
+        "unsynced hover skips cleanly"
+    );
 
     // Cache, history, breakers, cancelRequest, unknown method.
     verify_admin_and_error_rpcs(&mut client);
@@ -270,6 +277,135 @@ fn daemon_docs_hover_skip_markdown_cache_history_and_errors() {
     let shutdown = client.request("system/shutdown", &json!({}));
     assert!(shutdown.get("error").is_none(), "shutdown ok");
     assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+}
+
+fn spawn_mock_openai_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let body = if req_text.contains("mismatched types") {
+                r#"{"choices":[{"message":{"content":"{\"translations\":[\"函数说明\",\"类型错误诊断\"]}"}}]}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"{\"translations\":[\"注释译文\"]}"}}]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn daemon_unsynced_hover_combines_lsp_and_diagnostics_and_reextracts_merge_setting() {
+    let (addr, server) = spawn_mock_openai_server();
+
+    let mut client = DaemonClient::spawn("lsp-diag-merge");
+    let base_url = format!("http://{addr}/v1");
+    let cfg = configure_offline_provider(&mut client, &base_url);
+    assert!(cfg.get("error").is_none(), "config/update ok: {cfg}");
+
+    // Unsynced URI with both LSP markdown and diagnostics translates both in one batch.
+    let hover = client.request(
+        "translate/hover",
+        &json!({
+            "uri": "file:///tmp/too_large_unsynced.rs",
+            "position": { "line": 10, "character": 4 },
+            "lspMarkdown": "Returns the parsed value.",
+            "diagnostics": ["mismatched types"]
+        }),
+    );
+    assert!(hover.get("error").is_none(), "combined hover ok: {hover}");
+    let translated = hover["result"]["translatedText"]
+        .as_str()
+        .expect("translatedText string");
+    assert!(
+        translated.contains("函数说明") && translated.contains("类型错误诊断"),
+        "expected both LSP and diagnostics translations, got: {translated}"
+    );
+    assert_eq!(
+        hover["result"]["displayMode"], "appendBelow",
+        "combined LSP+diagnostics always uses appendBelow"
+    );
+
+    // Changing extract.mergeAdjacentLineComments dynamically re-extracts open docs.
+    let merge_uri = "file:///tmp/merge_toggle.rs";
+    client.send_notification(
+        "doc/sync",
+        &json!({
+            "uri": merge_uri,
+            "version": 1,
+            "languageId": "rust",
+            "text": "// first line comment\n// second line comment\nfn main() {}\n"
+        }),
+    );
+    let hover_merged = client.request(
+        "translate/hover",
+        &json!({
+            "uri": merge_uri,
+            "version": 1,
+            "position": { "line": 0, "character": 5 }
+        }),
+    );
+    assert_eq!(
+        hover_merged["result"]["originalText"], "first line comment second line comment",
+        "adjacent comments merged by default"
+    );
+
+    let ws_root = client.temp_dir.to_string_lossy().to_string();
+    let cfg2 = client.request(
+        "config/update",
+        &json!({
+            "workspaceRoots": [ws_root],
+            "config": {
+                "providers": [{
+                    "id": "offline-test",
+                    "type": "openaiCompatible",
+                    "enabled": true,
+                    "baseUrl": base_url,
+                    "model": "test-model",
+                    "apiKey": "sk-secret-do-not-leak"
+                }],
+                "extract": { "mergeAdjacentLineComments": false },
+                "logging": { "level": "debug" }
+            }
+        }),
+    );
+    assert!(
+        cfg2.get("error").is_none(),
+        "config/update merge=false ok: {cfg2}"
+    );
+
+    let hover_split = client.request(
+        "translate/hover",
+        &json!({
+            "uri": merge_uri,
+            "version": 1,
+            "position": { "line": 0, "character": 5 }
+        }),
+    );
+    assert_eq!(
+        hover_split["result"]["originalText"], "first line comment",
+        "reextract_all must split adjacent comments after config/update"
+    );
+
+    let shutdown = client.request("system/shutdown", &json!({}));
+    assert!(shutdown.get("error").is_none(), "shutdown ok");
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+    drop(server);
 }
 
 fn verify_admin_and_error_rpcs(client: &mut DaemonClient) {

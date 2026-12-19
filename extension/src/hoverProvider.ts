@@ -100,10 +100,8 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       return undefined;
     }
 
-    // 3. Ensure document is synced before asking daemon to inspect AST.
-    if (!this.docSync.ensureSynced(document)) {
-      return undefined;
-    }
+    // 3. Attempt document sync; unsynced (>2MB) docs can still translate LSP/diagnostics.
+    const isSynced = this.docSync.ensureSynced(document);
 
     const cfg = vscode.workspace.getConfiguration('rstrans');
     const translateLsp = cfg.get<boolean>('hover.translateLsp', true);
@@ -133,9 +131,9 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       }
     }
 
-    // 6. Gather LSP hover documentation using re-entrancy lock Set.
+    // 6. Gather LSP hover documentation (skip when hovering an explicit selection).
     let lspMarkdown: string | undefined;
-    if (translateLsp) {
+    if (translateLsp && !selection) {
       this.reentrancyLocks.add(lockKey);
       try {
         const rawHovers = await vscode.commands.executeCommand<vscode.Hover[]>(
@@ -154,6 +152,10 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       } finally {
         this.reentrancyLocks.delete(lockKey);
       }
+    }
+
+    if (!isSynced && !lspMarkdown && diagnostics.length === 0) {
+      return undefined;
     }
 
     if (token.isCancellationRequested) {

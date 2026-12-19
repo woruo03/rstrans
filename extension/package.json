@@ -29,6 +29,16 @@
         "icon": "$(book)"
       },
       {
+        "command": "rstrans.enableBrowse",
+        "title": "RsTrans: 开启注释浏览模式",
+        "icon": "$(book)"
+      },
+      {
+        "command": "rstrans.disableBrowse",
+        "title": "RsTrans: 关闭注释浏览模式",
+        "icon": "$(eye-closed)"
+      },
+      {
         "command": "rstrans.toggleBrowseViewMode",
         "title": "RsTrans: 切换注释浏览视图（并排 / 替换）",
         "icon": "$(layout-sidebar-right)"
@@ -125,12 +135,12 @@
     "menus": {
       "editor/title": [
         {
-          "command": "rstrans.toggleBrowse",
+          "command": "rstrans.enableBrowse",
           "when": "!rstrans.browseModeActive && editorTextFocus",
           "group": "navigation@90"
         },
         {
-          "command": "rstrans.toggleBrowse",
+          "command": "rstrans.disableBrowse",
           "when": "rstrans.browseModeActive",
           "group": "navigation@90"
         },
