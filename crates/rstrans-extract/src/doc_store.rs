@@ -1,0 +1,427 @@
+//! Thread-safe document store caching parsed comments and string spans per `(uri, version)`.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use rstrans_protocol::types::{DocSyncParams, Position, Range};
+
+use crate::error::ExtractError;
+use crate::lexer_fallback::extract_with_fallback;
+use crate::line_index::LineIndex;
+use crate::merge::{CommentBlock, StringSpan, merge_comments};
+use crate::ts_parser::{TsLanguage, extract_with_tree_sitter};
+
+/// Result of attempting to synchronize a document into [`DocStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Document was indexed and cached (or already up-to-date for this version).
+    Synced,
+    /// Document exceeded `max_file_size_bytes` and was not parsed.
+    SkippedTooLarge,
+}
+
+#[derive(Debug)]
+struct DocumentEntry {
+    uri: String,
+    version: i32,
+    language_id: String,
+    text: String,
+    line_index: LineIndex,
+    comments: Vec<CommentBlock>,
+    strings: Vec<StringSpan>,
+}
+
+/// Cheap `Arc`-backed immutable snapshot of a synchronized document.
+#[derive(Debug, Clone)]
+pub struct DocumentSnapshot {
+    inner: Arc<DocumentEntry>,
+}
+
+impl DocumentSnapshot {
+    /// Document URI string.
+    pub fn uri(&self) -> &str {
+        &self.inner.uri
+    }
+
+    /// Synchronized document version number.
+    pub fn version(&self) -> i32 {
+        self.inner.version
+    }
+
+    /// Editor language identifier.
+    pub fn language_id(&self) -> &str {
+        &self.inner.language_id
+    }
+
+    /// Full UTF-8 document text.
+    pub fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// Precomputed UTF-16 line index for this document.
+    pub fn line_index(&self) -> &LineIndex {
+        &self.inner.line_index
+    }
+
+    /// Extracted and merged comment blocks in document order.
+    pub fn comments(&self) -> &[CommentBlock] {
+        &self.inner.comments
+    }
+
+    /// Extracted string literals in document order.
+    pub fn strings(&self) -> &[StringSpan] {
+        &self.inner.strings
+    }
+
+    /// Find the comment block containing `pos` in O(log N) time.
+    pub fn comment_at(&self, pos: Position) -> Option<CommentBlock> {
+        let idx = self
+            .inner
+            .comments
+            .partition_point(|block| compare_pos(block.range.end, pos).is_lt());
+        let block = self.inner.comments.get(idx)?;
+        if range_contains_inclusive(block.range, pos) {
+            Some(block.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Find the string literal containing `pos` in O(log N) time.
+    pub fn string_at(&self, pos: Position) -> Option<StringSpan> {
+        let idx = self
+            .inner
+            .strings
+            .partition_point(|span| compare_pos(span.range.end, pos).is_lt());
+        let span = self.inner.strings.get(idx)?;
+        if range_contains_inclusive(span.range, pos) {
+            Some(span.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Return all comment blocks overlapping any of `ranges`, expanded by `buffer_lines`.
+    ///
+    /// Overlapping input ranges are deduplicated and results preserve document order.
+    pub fn comments_in_ranges(&self, ranges: &[Range], buffer_lines: u32) -> Vec<CommentBlock> {
+        if ranges.is_empty() || self.inner.comments.is_empty() {
+            return Vec::new();
+        }
+        let expanded: Vec<(u32, u32)> = ranges
+            .iter()
+            .map(|r| {
+                let start = r.start.line.saturating_sub(buffer_lines);
+                let end = r.end.line.saturating_add(buffer_lines);
+                (start, end)
+            })
+            .collect();
+
+        self.inner
+            .comments
+            .iter()
+            .filter(|block| {
+                expanded
+                    .iter()
+                    .any(|&(start, end)| block.end_line >= start && block.start_line <= end)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Slice document text using a UTF-16 `Range`.
+    pub fn slice_range(&self, range: Range) -> Result<String, ExtractError> {
+        self.inner
+            .line_index
+            .slice_range(&self.inner.text, range)
+            .map(str::to_owned)
+    }
+}
+
+/// Concurrent in-memory store holding pre-extracted spans for open documents.
+///
+/// Pre-extracting `Vec<CommentBlock>` and `Vec<StringSpan>` avoids sharing or
+/// locking a `tree-sitter::Tree` across threads while keeping hover and viewport
+/// lookups lock-free and O(log N).
+#[derive(Debug, Default)]
+pub struct DocStore {
+    docs: DashMap<String, Arc<DocumentEntry>>,
+}
+
+impl DocStore {
+    /// Create an empty document store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Synchronize a document snapshot, skipping parsing if it exceeds `max_file_size_bytes`.
+    ///
+    /// If the exact `(uri, version, language_id)` is already cached, the existing
+    /// extraction is reused without re-parsing.
+    pub fn sync(&self, params: DocSyncParams, max_file_size_bytes: usize) -> SyncOutcome {
+        if params.text.len() > max_file_size_bytes {
+            self.docs.remove(&params.uri);
+            return SyncOutcome::SkippedTooLarge;
+        }
+
+        if let Some(existing) = self.docs.get(&params.uri)
+            && existing.version == params.version
+            && existing.language_id == params.language_id
+        {
+            return SyncOutcome::Synced;
+        }
+
+        let line_index = LineIndex::new(&params.text);
+        let extracted = match TsLanguage::from_language_id(&params.language_id) {
+            Some(lang) => match extract_with_tree_sitter(lang, &params.text, &line_index) {
+                Ok(spans) => spans,
+                Err(err) => {
+                    tracing::warn!(
+                        uri = %params.uri,
+                        language = %params.language_id,
+                        error = %err,
+                        "tree-sitter extraction failed; falling back to lexer"
+                    );
+                    extract_with_fallback(&params.language_id, &params.text, &line_index)
+                }
+            },
+            None => extract_with_fallback(&params.language_id, &params.text, &line_index),
+        };
+
+        let comments = merge_comments(extracted.comments, &params.text, &line_index);
+        let entry = Arc::new(DocumentEntry {
+            uri: params.uri.clone(),
+            version: params.version,
+            language_id: params.language_id,
+            text: params.text,
+            line_index,
+            comments,
+            strings: extracted.strings,
+        });
+        self.docs.insert(params.uri, entry);
+        SyncOutcome::Synced
+    }
+
+    /// Remove a document from the store.
+    pub fn close(&self, uri: &str) {
+        self.docs.remove(uri);
+    }
+
+    /// Return `true` if `uri` is currently stored.
+    pub fn contains(&self, uri: &str) -> bool {
+        self.docs.contains_key(uri)
+    }
+
+    /// Return the number of currently synced documents.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Return `true` if no documents are currently synced.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// Obtain a cheap `Arc`-cloned snapshot for `uri`.
+    pub fn get_snapshot(&self, uri: &str) -> Result<DocumentSnapshot, ExtractError> {
+        let entry = self
+            .docs
+            .get(uri)
+            .ok_or_else(|| ExtractError::DocumentNotSynced(uri.to_owned()))?;
+        Ok(DocumentSnapshot {
+            inner: Arc::clone(entry.value()),
+        })
+    }
+
+    /// Return the comment block containing `pos` inside `uri`.
+    pub fn comment_at(
+        &self,
+        uri: &str,
+        pos: Position,
+    ) -> Result<Option<CommentBlock>, ExtractError> {
+        Ok(self.get_snapshot(uri)?.comment_at(pos))
+    }
+
+    /// Return the string literal containing `pos` inside `uri`.
+    pub fn string_at(&self, uri: &str, pos: Position) -> Result<Option<StringSpan>, ExtractError> {
+        Ok(self.get_snapshot(uri)?.string_at(pos))
+    }
+
+    /// Return comment blocks overlapping `ranges` expanded by `buffer_lines`.
+    pub fn comments_in_ranges(
+        &self,
+        uri: &str,
+        ranges: &[Range],
+        buffer_lines: u32,
+    ) -> Result<Vec<CommentBlock>, ExtractError> {
+        Ok(self
+            .get_snapshot(uri)?
+            .comments_in_ranges(ranges, buffer_lines))
+    }
+
+    /// Slice text from `uri` for the given UTF-16 `range`.
+    pub fn slice_range(&self, uri: &str, range: Range) -> Result<String, ExtractError> {
+        self.get_snapshot(uri)?.slice_range(range)
+    }
+}
+
+fn compare_pos(a: Position, b: Position) -> Ordering {
+    (a.line, a.character).cmp(&(b.line, b.character))
+}
+
+fn range_contains_inclusive(range: Range, pos: Position) -> bool {
+    compare_pos(range.start, pos).is_le() && compare_pos(pos, range.end).is_le()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync_params(uri: &str, version: i32, lang: &str, text: &str) -> DocSyncParams {
+        DocSyncParams {
+            uri: uri.to_owned(),
+            version,
+            language_id: lang.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn sync_skips_oversized_documents_and_supports_close() {
+        let store = DocStore::new();
+        let big = "a".repeat(2_097_153);
+        let outcome = store.sync(sync_params("file:///big.rs", 1, "rust", &big), 2_097_152);
+        assert_eq!(outcome, SyncOutcome::SkippedTooLarge, "files >2MB skipped");
+        assert!(!store.contains("file:///big.rs"), "skipped doc not stored");
+
+        let ok = store.sync(
+            sync_params("file:///ok.rs", 1, "rust", "// hello world\nfn main() {}\n"),
+            2_097_152,
+        );
+        assert_eq!(ok, SyncOutcome::Synced, "normal doc synced");
+        assert_eq!(store.len(), 1, "1 doc stored");
+
+        store.close("file:///ok.rs");
+        assert!(store.is_empty(), "store empty after close");
+        assert!(
+            matches!(
+                store.get_snapshot("file:///ok.rs"),
+                Err(ExtractError::DocumentNotSynced(_))
+            ),
+            "closed doc returns DocumentNotSynced"
+        );
+    }
+
+    #[test]
+    fn comment_and_string_lookups_work() {
+        let src = "// first comment\nlet msg = \"hello world\";\n";
+        let store = DocStore::new();
+        store.sync(sync_params("file:///a.rs", 1, "rust", src), 1024 * 1024);
+
+        let comment = store
+            .comment_at(
+                "file:///a.rs",
+                Position {
+                    line: 0,
+                    character: 5,
+                },
+            )
+            .unwrap()
+            .expect("expected comment at line 0");
+        assert_eq!(comment.clean_text, "first comment", "matched comment text");
+
+        let string = store
+            .string_at(
+                "file:///a.rs",
+                Position {
+                    line: 1,
+                    character: 12,
+                },
+            )
+            .unwrap()
+            .expect("expected string at line 1");
+        assert_eq!(string.content, "hello world", "matched string content");
+
+        assert!(
+            store
+                .comment_at(
+                    "file:///a.rs",
+                    Position {
+                        line: 1,
+                        character: 2,
+                    }
+                )
+                .unwrap()
+                .is_none(),
+            "no comment on code token"
+        );
+    }
+
+    #[test]
+    fn comments_in_ranges_applies_buffer_and_deduplicates() {
+        let mut lines = Vec::new();
+        for i in 0..40_u32 {
+            lines.push(format!("// comment {i}"));
+            lines.push(format!("let v{i} = {i};"));
+        }
+        let src = lines.join("\n");
+        let store = DocStore::new();
+        store.sync(sync_params("file:///many.rs", 1, "rust", &src), 1024 * 1024);
+
+        let visible = [
+            Range {
+                start: Position {
+                    line: 20,
+                    character: 0,
+                },
+                end: Position {
+                    line: 24,
+                    character: 0,
+                },
+            },
+            Range {
+                start: Position {
+                    line: 22,
+                    character: 0,
+                },
+                end: Position {
+                    line: 26,
+                    character: 0,
+                },
+            },
+        ];
+
+        let found = store
+            .comments_in_ranges("file:///many.rs", &visible, 4)
+            .unwrap();
+        // Expanded range covers lines 16..=30 -> comments on even lines 16, 18, 20, 22, 24, 26, 28, 30
+        assert_eq!(found.len(), 8, "deduplicated buffered comments");
+        assert_eq!(found[0].start_line, 16, "starts at lower buffer edge");
+        assert_eq!(found[7].start_line, 30, "ends at upper buffer edge");
+    }
+
+    #[test]
+    fn slice_range_returns_exact_utf16_text() {
+        let src = "let x = \"你好😀world\";\n";
+        let store = DocStore::new();
+        store.sync(sync_params("file:///u.rs", 1, "rust", src), 1024 * 1024);
+
+        let sliced = store
+            .slice_range(
+                "file:///u.rs",
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 9,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 13,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(sliced, "你好😀", "UTF-16 slice handles CJK and emoji");
+    }
+}
