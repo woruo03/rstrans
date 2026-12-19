@@ -36,6 +36,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private webviewReady = false;
   private inFlightCancel: (() => void) | null = null;
+  private renderSeq = 0;
 
   constructor(
     private readonly rpc: RpcClient,
@@ -72,6 +73,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           editor.document.languageId === 'markdown' &&
           editor.document.uri.toString() !== this.activeUri
         ) {
+          this.cancelPending();
           this.activeUri = editor.document.uri.toString();
           this.knownBlockHashes = [];
           this.panel.title = `RsTrans 预览: ${getBaseName(editor.document.fileName)}`;
@@ -153,6 +155,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     }
 
     if (msg.type === 'refresh') {
+      this.cancelPending();
       this.knownBlockHashes = [];
       this.scheduleRender(true);
       return;
@@ -165,6 +168,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           : this.viewMode === 'bilingual'
             ? 'replace'
             : 'bilingual';
+      this.cancelPending();
       this.viewMode = next;
       this.knownBlockHashes = [];
       await updateMarkdownDefaultViewMode(next);
@@ -232,10 +236,13 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       this.inFlightCancel = null;
     }
 
+    const seq = ++this.renderSeq;
+    const requestedUri = this.activeUri;
+    const requestedViewMode = this.viewMode;
     const params: MarkdownRenderRequest = {
-      uri: this.activeUri,
+      uri: requestedUri,
       version: doc.version,
-      viewMode: this.viewMode,
+      viewMode: requestedViewMode,
       knownBlockHashes: this.knownBlockHashes,
     };
 
@@ -249,13 +256,23 @@ export class MarkdownPreviewManager implements vscode.Disposable {
 
     try {
       const res = await handle.promise;
+      if (
+        seq !== this.renderSeq ||
+        this.activeUri !== requestedUri ||
+        this.viewMode !== requestedViewMode
+      ) {
+        return;
+      }
       this.knownBlockHashes = res.blockOrder;
       void this.panel?.webview.postMessage({
         type: 'patch',
         payload: res,
       });
     } catch (err) {
-      if (err instanceof JsonRpcError && err.code === RpcErrorCodes.REQUEST_CANCELLED) {
+      if (
+        seq !== this.renderSeq ||
+        (err instanceof JsonRpcError && err.code === RpcErrorCodes.REQUEST_CANCELLED)
+      ) {
         return;
       }
       this.logger.warn('markdown', `Markdown render failed: ${String(err)}`);

@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 /// Errors returned by [`crate::TranslationCache`] operations.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum CacheError {
     /// Underlying SQLite operation failed.
@@ -23,4 +24,7 @@ pub enum CacheError {
     /// Database returned a value outside the expected numeric range.
     #[error("invalid cache data: {0}")]
     InvalidData(String),
+    /// Database schema version is newer than this binary supports.
+    #[error("unsupported cache schema version: {0}")]
+    UnsupportedSchemaVersion(i64),
 }

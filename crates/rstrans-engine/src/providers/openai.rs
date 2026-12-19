@@ -12,8 +12,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, detect_captcha_html, is_localhost_url, map_reqwest_error,
-    normalize_base_url, resolve_endpoint,
+    classify_http_error, is_captcha_response, is_localhost_url, map_reqwest_error,
+    normalize_base_url, resolve_endpoint, resolve_optional_api_key,
 };
 
 /// Default base URL for OpenAI-compatible API calls (`DeepSeek`).
@@ -66,21 +66,7 @@ impl OpenAiProvider {
             .unwrap_or(DEFAULT_MODEL)
             .to_owned();
 
-        let api_key = cfg
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                cfg.api_key_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|env_name| std::env::var(env_name).ok())
-                    .map(|val| val.trim().to_owned())
-                    .filter(|val| !val.is_empty())
-            });
+        let api_key = resolve_optional_api_key(cfg);
 
         if api_key.is_none() && !is_localhost_url(&base_url) {
             return Err(EngineError::Config(format!(
@@ -148,39 +134,11 @@ impl OpenAiProvider {
             return Err(classify_http_error(status, &headers, &resp_body));
         }
 
-        if detect_captcha_html(&resp_body) {
+        if is_captcha_response(&headers, &resp_body) {
             return Err(EngineError::CaptchaDetected);
         }
 
         extract_assistant_content(&resp_body)
-    }
-
-    async fn translate_single_fallback(
-        &self,
-        item: &str,
-        source_lang: &str,
-        target_lang: &str,
-        glossary_prompt: Option<&str>,
-        mode: TranslateMode,
-        cancel: &CancellationToken,
-    ) -> Result<String, EngineError> {
-        let single = [item.to_owned()];
-        let content = self
-            .call_chat(
-                &single,
-                source_lang,
-                target_lang,
-                glossary_prompt,
-                mode,
-                cancel,
-            )
-            .await?;
-        if let Ok(vec) = parse_translations_json(&content, 1)
-            && let Some(first) = vec.into_iter().next()
-        {
-            return Ok(first);
-        }
-        Ok(strip_code_fence(&content).trim().to_owned())
     }
 }
 
@@ -239,43 +197,30 @@ impl TranslationProvider for OpenAiProvider {
 
             match parse_translations_json(&content, items.len()) {
                 Ok(parsed) => Ok(parsed),
-                Err(_) if items.len() == 1 => {
+                Err(parse_err) if items.len() == 1 => {
                     let plain = strip_code_fence(&content).trim().to_owned();
                     if plain.is_empty() {
                         Err(EngineError::InvalidResponse(
                             "openai returned empty single-item response".to_owned(),
                         ))
+                    } else if plain.starts_with('{') || plain.starts_with('[') {
+                        // Never accept malformed JSON envelopes (e.g. {"error":"..."} or
+                        // wrong-length arrays) as literal translated text.
+                        Err(parse_err)
                     } else {
                         Ok(vec![plain])
                     }
-                }
-                Err(parse_err) if items.len() > 1 => {
-                    tracing::warn!(
-                        provider = %self.id,
-                        error = %parse_err,
-                        batch_len = items.len(),
-                        "openai batch JSON mismatch; falling back to single-item calls"
-                    );
-                    let mut fallback = Vec::with_capacity(items.len());
-                    for item in items {
-                        let single = self
-                            .translate_single_fallback(
-                                item,
-                                source_lang,
-                                target_lang,
-                                glossary_prompt,
-                                mode,
-                                &cancel,
-                            )
-                            .await?;
-                        fallback.push(single);
-                    }
-                    Ok(fallback)
                 }
                 Err(parse_err) => Err(parse_err),
             }
         })
     }
+}
+
+fn sanitize_lang_tag(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .collect()
 }
 
 fn build_system_prompt(
@@ -285,16 +230,23 @@ fn build_system_prompt(
     glossary_prompt: Option<&str>,
     mode: TranslateMode,
 ) -> String {
-    let src_desc = if source_lang.trim().is_empty() || source_lang.eq_ignore_ascii_case("auto") {
+    let clean_src = sanitize_lang_tag(source_lang);
+    let src_desc = if clean_src.is_empty() || clean_src.eq_ignore_ascii_case("auto") {
         "the detected source language"
     } else {
-        source_lang.trim()
+        clean_src.as_str()
+    };
+    let clean_tgt = sanitize_lang_tag(target_lang);
+    let tgt_desc = if clean_tgt.is_empty() {
+        "the target language"
+    } else {
+        clean_tgt.as_str()
     };
 
     let mut prompt = match mode {
         TranslateMode::Standard => format!(
             "You are a precise software-engineering translator translating source code comments, \
-             docstrings, UI strings, and technical prose from {src_desc} to {target_lang}. \
+             docstrings, UI strings, and technical prose from {src_desc} to {tgt_desc}. \
              Preserve all placeholder tokens like __RST0__, __RST1__, code syntax, URLs, and \
              line breaks verbatim."
         ),

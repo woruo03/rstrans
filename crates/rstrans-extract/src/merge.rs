@@ -1,11 +1,32 @@
 //! Adjacent line-comment merging and lossless write-back formatting.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range as ByteRange;
 
 use rstrans_protocol::types::{Position, Range};
 
 use crate::line_index::LineIndex;
+
+/// Line terminator convention detected from a comment block's source text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineEnding {
+    /// Unix LF (`\n`).
+    #[default]
+    Lf,
+    /// Windows CRLF (`\r\n`).
+    Crlf,
+}
+
+impl LineEnding {
+    /// Return the wire/source terminator string (`"\n"` or `"\r\n"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+}
 
 /// Syntactic style of a raw extracted comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,9 +70,10 @@ pub enum CommentLineRole {
 }
 
 /// Controls whether adjacent full-line comments are merged into one logical block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MergeLineComments {
     /// Group adjacent full-line comments sharing indentation and marker prefix.
+    #[default]
     Enabled,
     /// Keep every single-line comment as its own independent block.
     Disabled,
@@ -91,6 +113,8 @@ pub struct CommentBlock {
     ///
     /// Paragraph breaks from blank comment lines are preserved as `"\n\n"`.
     pub clean_text: String,
+    /// Source line terminator style (`\n` vs `\r\n`) preserved during write-back.
+    pub line_ending: LineEnding,
     /// Original line-by-line metadata aligned with source lines.
     pub original_lines: Vec<CommentLineMeta>,
 }
@@ -110,7 +134,9 @@ pub struct StringSpan {
 
 #[derive(Debug, Clone)]
 struct PendingLine {
-    raw: RawComment,
+    start_line: u32,
+    end_line: u32,
+    byte_end: usize,
     indent: String,
     prefix: String,
     body: String,
@@ -118,6 +144,7 @@ struct PendingLine {
     block_byte_start: usize,
     block_start_pos: Position,
     placement: LinePlacement,
+    line_ending: LineEnding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,15 +178,23 @@ pub fn merge_comments_with_options(
     let mut group: Vec<PendingLine> = Vec::new();
 
     for raw in raw_comments {
-        match &raw.kind {
-            CommentKind::Line { prefix } if raw.start_line == raw.end_line => {
-                let prefix_owned = prefix.clone();
-                let pending = build_pending_line(raw, &prefix_owned, text, line_index);
+        let RawComment {
+            byte_range,
+            start_line,
+            end_line,
+            kind,
+            text: raw_text,
+        } = raw;
+        match kind {
+            CommentKind::Line { prefix } if start_line == end_line => {
+                let pending = build_pending_line(
+                    byte_range, start_line, end_line, prefix, &raw_text, text, line_index,
+                );
                 let can_merge = match (merge_adjacent, group.last()) {
                     (MergeLineComments::Enabled, Some(prev)) => {
                         prev.placement == LinePlacement::FullLine
                             && pending.placement == LinePlacement::FullLine
-                            && pending.raw.start_line == prev.raw.end_line + 1
+                            && prev.end_line.checked_add(1) == Some(pending.start_line)
                             && pending.indent == prev.indent
                             && pending.prefix == prev.prefix
                     }
@@ -180,18 +215,32 @@ pub fn merge_comments_with_options(
                     }
                     group.clear();
                 }
-                if let Some(block) = build_block_from_raw(&raw, prefix, text, line_index) {
+                let reconstructed = RawComment {
+                    byte_range,
+                    start_line,
+                    end_line,
+                    kind: CommentKind::Line { prefix },
+                    text: raw_text,
+                };
+                if let Some(block) = build_block_from_raw(&reconstructed, text, line_index) {
                     blocks.push(block);
                 }
             }
-            CommentKind::Block { .. } => {
+            CommentKind::Block { open, close } => {
                 if !group.is_empty() {
                     if let Some(block) = finalize_line_group(&group) {
                         blocks.push(block);
                     }
                     group.clear();
                 }
-                if let Some(block) = build_block_comment(&raw, text, line_index) {
+                let reconstructed = RawComment {
+                    byte_range,
+                    start_line,
+                    end_line,
+                    kind: CommentKind::Block { open, close },
+                    text: raw_text,
+                };
+                if let Some(block) = build_block_comment(&reconstructed, text, line_index) {
                     blocks.push(block);
                 }
             }
@@ -207,17 +256,39 @@ pub fn merge_comments_with_options(
     blocks
 }
 
+fn detect_line_ending(
+    text: &str,
+    line_index: &LineIndex,
+    start_line: u32,
+    end_line: u32,
+) -> LineEnding {
+    for line_no in start_line..=end_line {
+        if let (Some(content), Some(full)) = (
+            line_index.line_byte_range(line_no),
+            line_index.line_full_byte_range(line_no),
+        ) && full.end >= content.end + 2
+            && text.as_bytes().get(content.end..content.end + 2) == Some(b"\r\n")
+        {
+            return LineEnding::Crlf;
+        }
+    }
+    LineEnding::Lf
+}
+
 fn build_pending_line(
-    raw: RawComment,
-    prefix: &str,
+    byte_range: ByteRange<usize>,
+    start_line: u32,
+    end_line: u32,
+    prefix: String,
+    raw_text: &str,
     text: &str,
     line_index: &LineIndex,
 ) -> PendingLine {
     let line_byte_range = line_index
-        .line_byte_range(raw.start_line)
-        .unwrap_or(raw.byte_range.start..raw.byte_range.end);
+        .line_byte_range(start_line)
+        .unwrap_or(byte_range.start..byte_range.end);
     let before = text
-        .get(line_byte_range.start..raw.byte_range.start)
+        .get(line_byte_range.start..byte_range.start)
         .unwrap_or("");
     let placement = if before.chars().all(char::is_whitespace) {
         LinePlacement::FullLine
@@ -230,32 +301,34 @@ fn build_pending_line(
             before.to_owned(),
             line_byte_range.start,
             Position {
-                line: raw.start_line,
+                line: start_line,
                 character: 0,
             },
         ),
         LinePlacement::TrailingInline => (
             String::new(),
-            raw.byte_range.start,
-            line_index.offset_to_position(raw.byte_range.start),
+            byte_range.start,
+            line_index.offset_to_position(byte_range.start),
         ),
     };
     // Preserve leading indentation in Browse replace decorations by starting `line_range`
     // at the comment delimiter itself, while `block_start_pos` remains column 0 for
     // full-line `translate/replace` write-back.
-    let line_start_pos = line_index.offset_to_position(raw.byte_range.start);
-    let end_pos = line_index.offset_to_position(raw.byte_range.end);
-    let body = raw
-        .text
-        .strip_prefix(prefix)
-        .unwrap_or(&raw.text)
+    let line_start_pos = line_index.offset_to_position(byte_range.start);
+    let end_pos = line_index.offset_to_position(byte_range.end);
+    let body = raw_text
+        .strip_prefix(prefix.as_str())
+        .unwrap_or(raw_text)
         .trim()
         .to_owned();
+    let line_ending = detect_line_ending(text, line_index, start_line, end_line);
 
     PendingLine {
-        raw,
+        start_line,
+        end_line,
+        byte_end: byte_range.end,
         indent,
-        prefix: prefix.to_owned(),
+        prefix,
         body,
         line_range: Range {
             start: line_start_pos,
@@ -264,6 +337,7 @@ fn build_pending_line(
         block_byte_start,
         block_start_pos,
         placement,
+        line_ending,
     }
 }
 
@@ -278,7 +352,7 @@ fn finalize_line_group(group: &[PendingLine]) -> Option<CommentBlock> {
     let original_lines = group
         .iter()
         .map(|line| CommentLineMeta {
-            line: line.raw.start_line,
+            line: line.start_line,
             indent: line.indent.clone(),
             prefix: line.prefix.clone(),
             range: line.line_range,
@@ -286,33 +360,47 @@ fn finalize_line_group(group: &[PendingLine]) -> Option<CommentBlock> {
         })
         .collect();
 
+    let line_ending = if group.iter().any(|l| l.line_ending == LineEnding::Crlf) {
+        LineEnding::Crlf
+    } else {
+        LineEnding::Lf
+    };
+
     Some(CommentBlock {
-        byte_range: first.block_byte_start..last.raw.byte_range.end,
+        byte_range: first.block_byte_start..last.byte_end,
         range: Range {
             start: first.block_start_pos,
             end: last.line_range.end,
         },
-        start_line: first.raw.start_line,
-        end_line: last.raw.end_line,
+        start_line: first.start_line,
+        end_line: last.end_line,
         kind: CommentKind::Line {
             prefix: first.prefix.clone(),
         },
         indent: first.indent.clone(),
         clean_text,
+        line_ending,
         original_lines,
     })
 }
 
 fn build_block_from_raw(
     raw: &RawComment,
-    prefix: &str,
     text: &str,
     line_index: &LineIndex,
 ) -> Option<CommentBlock> {
+    let CommentKind::Line { prefix } = &raw.kind else {
+        return None;
+    };
     let body = raw
         .text
         .lines()
-        .map(|line| line.trim().strip_prefix(prefix).unwrap_or(line).trim())
+        .map(|line| {
+            line.trim()
+                .strip_prefix(prefix.as_str())
+                .unwrap_or(line)
+                .trim()
+        })
         .collect::<Vec<_>>();
     let clean_text = join_paragraphs(body);
     if clean_text.trim().is_empty() {
@@ -339,7 +427,7 @@ fn build_block_from_raw(
         .filter_map(|line_no| {
             let lb = line_index.line_byte_range(line_no)?;
             let start_off = if line_no == raw.start_line {
-                start_byte
+                raw.byte_range.start
             } else {
                 lb.start
             };
@@ -351,12 +439,13 @@ fn build_block_from_raw(
             Some(CommentLineMeta {
                 line: line_no,
                 indent: indent.clone(),
-                prefix: prefix.to_owned(),
+                prefix: prefix.clone(),
                 range: line_index.byte_range_to_range(start_off..end_off),
                 role: CommentLineRole::Content,
             })
         })
         .collect();
+    let line_ending = detect_line_ending(text, line_index, raw.start_line, raw.end_line);
 
     Some(CommentBlock {
         byte_range: start_byte..raw.byte_range.end,
@@ -364,10 +453,11 @@ fn build_block_from_raw(
         start_line: raw.start_line,
         end_line: raw.end_line,
         kind: CommentKind::Line {
-            prefix: prefix.to_owned(),
+            prefix: prefix.clone(),
         },
         indent,
         clean_text,
+        line_ending,
         original_lines,
     })
 }
@@ -413,6 +503,7 @@ fn build_block_comment(
 
     let original_lines =
         build_block_line_metas(raw, text, line_index, &indent, &line_prefixes, &line_roles);
+    let line_ending = detect_line_ending(text, line_index, raw.start_line, raw.end_line);
 
     Some(CommentBlock {
         byte_range: block_byte_start..raw.byte_range.end,
@@ -425,8 +516,13 @@ fn build_block_comment(
         },
         indent,
         clean_text,
+        line_ending,
         original_lines,
     })
+}
+
+fn supports_star_margin(open: &str) -> bool {
+    matches!(open, "/*" | "/**" | "/*!")
 }
 
 fn split_block_comment_lines(
@@ -437,6 +533,7 @@ fn split_block_comment_lines(
     let mut bodies = Vec::new();
     let mut line_prefixes = Vec::new();
     let mut line_roles = Vec::new();
+    let allow_stars = supports_star_margin(open);
     let split_lines: Vec<&str> = inner.split('\n').collect();
     let total = split_lines.len();
 
@@ -457,7 +554,7 @@ fn split_block_comment_lines(
         } else if idx + 1 == total && trimmed.is_empty() {
             line_prefixes.push(close.to_owned());
             line_roles.push(CommentLineRole::DelimiterOnly);
-        } else if let Some(after_star) = trimmed.strip_prefix('*') {
+        } else if allow_stars && let Some(after_star) = trimmed.strip_prefix('*') {
             line_prefixes.push("*".to_owned());
             bodies.push(after_star.trim().to_owned());
             line_roles.push(CommentLineRole::Content);
@@ -542,15 +639,17 @@ fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     paragraphs.join("\n\n")
 }
 
-/// Reconstruct a translated comment while preserving original indentation and comment markers.
+/// Reconstruct a translated comment while preserving original indentation, line endings,
+/// and comment markers, and neutralizing embedded block closing delimiters.
 pub fn format_comment_replacement(block: &CommentBlock, translated: &str) -> String {
+    let eol = block.line_ending.as_str();
     match &block.kind {
         CommentKind::Line { prefix } => {
             let mut out = String::new();
             let lines: Vec<&str> = translated.split('\n').collect();
             for (idx, raw_line) in lines.iter().enumerate() {
                 if idx > 0 {
-                    out.push('\n');
+                    out.push_str(eol);
                 }
                 let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                 if line.trim().is_empty() {
@@ -562,33 +661,34 @@ pub fn format_comment_replacement(block: &CommentBlock, translated: &str) -> Str
             out
         }
         CommentKind::Block { open, close } => {
-            let lines: Vec<&str> = translated
+            let lines: Vec<Cow<'_, str>> = translated
                 .split('\n')
-                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .map(|l| sanitize_block_close(l.strip_suffix('\r').unwrap_or(l), close))
                 .collect();
             if lines.len() <= 1 && block.start_line == block.end_line {
-                let single = lines.first().copied().unwrap_or("").trim();
+                let single = lines.first().map_or("", |s| s.trim());
                 return format!("{}{open} {single} {close}", block.indent);
             }
 
-            let uses_star_margin = block
-                .original_lines
-                .iter()
-                .skip(1)
-                .any(|meta| meta.prefix == "*");
+            let uses_star_margin = supports_star_margin(open)
+                && block
+                    .original_lines
+                    .iter()
+                    .skip(1)
+                    .any(|meta| meta.prefix == "*");
             let mut out = String::new();
-            let _ = writeln!(out, "{}{open}", block.indent);
+            let _ = write!(out, "{}{open}{eol}", block.indent);
             for line in lines {
                 if line.trim().is_empty() {
                     if uses_star_margin {
-                        let _ = writeln!(out, "{} *", block.indent);
+                        let _ = write!(out, "{} *{eol}", block.indent);
                     } else {
-                        out.push('\n');
+                        out.push_str(eol);
                     }
                 } else if uses_star_margin {
-                    let _ = writeln!(out, "{} * {line}", block.indent);
+                    let _ = write!(out, "{} * {line}{eol}", block.indent);
                 } else {
-                    let _ = writeln!(out, "{} {line}", block.indent);
+                    let _ = write!(out, "{} {line}{eol}", block.indent);
                 }
             }
             if uses_star_margin {
@@ -601,8 +701,27 @@ pub fn format_comment_replacement(block: &CommentBlock, translated: &str) -> Str
     }
 }
 
+fn sanitize_block_close<'a>(line: &'a str, close: &str) -> Cow<'a, str> {
+    if close.len() < 2 || !line.contains(close) {
+        return Cow::Borrowed(line);
+    }
+    let split_at = line_safe_split_len(close);
+    let safe = format!("{} {}", &close[..split_at], &close[split_at..]);
+    Cow::Owned(line.replace(close, &safe))
+}
+
+fn line_safe_split_len(close: &str) -> usize {
+    close.chars().next().map_or(0, char::len_utf8)
+}
+
 /// Classify a raw line-comment prefix (longest matching marker wins).
+///
+/// Runs of 4+ slashes (`////`) are classified as plain `"//"` banner comments
+/// rather than `"///"` doc comments.
 pub fn line_comment_prefix(raw: &str) -> String {
+    if raw.starts_with("////") {
+        return "//".to_owned();
+    }
     for candidate in ["///", "//!", "//", "##", "#", "--", ";;", ";", "%%", "%"] {
         if raw.starts_with(candidate) {
             return candidate.to_owned();
@@ -833,6 +952,97 @@ mod tests {
             unmerged.len(),
             2,
             "disabled merge keeps adjacent lines separate"
+        );
+    }
+
+    #[test]
+    fn preserves_crlf_sanitizes_close_delimiter_and_non_c_block_stars() {
+        // HTML comment bullets must not get Javadoc star margins.
+        let html = "<!--\n* bullet\n-->";
+        let html_idx = LineIndex::new(html);
+        let html_raw = vec![RawComment {
+            byte_range: 0..html.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "<!--".to_owned(),
+                close: "-->".to_owned(),
+            },
+            text: html.to_owned(),
+        }];
+        let html_blocks = merge_comments(html_raw, html, &html_idx);
+        assert_eq!(
+            html_blocks[0].clean_text, "* bullet",
+            "HTML bullet asterisk kept"
+        );
+        assert_eq!(
+            format_comment_replacement(&html_blocks[0], "* 项目"),
+            "<!--\n * 项目\n-->",
+            "no bogus Javadoc star margin injected into HTML comment"
+        );
+
+        // Embedded closing delimiter in translated text is neutralized.
+        let c_src = "/* hello */";
+        let c_idx = LineIndex::new(c_src);
+        let c_raw = vec![RawComment {
+            byte_range: 0..c_src.len(),
+            start_line: 0,
+            end_line: 0,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: c_src.to_owned(),
+        }];
+        let c_blocks = merge_comments(c_raw, c_src, &c_idx);
+        assert_eq!(
+            format_comment_replacement(&c_blocks[0], "use a */ b"),
+            "/* use a * / b */",
+            "embedded */ neutralized to prevent breakout"
+        );
+
+        // CRLF line endings preserved on write-back.
+        let crlf_src = "// line 1\r\n// line 2\r\n";
+        let crlf_idx = LineIndex::new(crlf_src);
+        let crlf_raw = vec![
+            raw_line(crlf_src, &crlf_idx, 0, 0),
+            raw_line(crlf_src, &crlf_idx, 1, 0),
+        ];
+        let crlf_blocks = merge_comments(crlf_raw, crlf_src, &crlf_idx);
+        assert_eq!(
+            crlf_blocks[0].line_ending,
+            LineEnding::Crlf,
+            "CRLF detected"
+        );
+        assert_eq!(
+            format_comment_replacement(&crlf_blocks[0], "行1\n行2"),
+            "// 行1\r\n// 行2",
+            "CRLF preserved in formatted output"
+        );
+
+        // Indented multiline raw line comment preserves indent exclusion on line 0.
+        let ml_src = "    // first\n    // second";
+        let ml_idx = LineIndex::new(ml_src);
+        let ml_raw = vec![RawComment {
+            byte_range: 4..ml_src.len(),
+            start_line: 0,
+            end_line: 1,
+            kind: CommentKind::Line {
+                prefix: "//".to_owned(),
+            },
+            text: ml_src[4..].to_owned(),
+        }];
+        let ml_blocks = merge_comments(ml_raw, ml_src, &ml_idx);
+        assert_eq!(
+            ml_blocks[0].original_lines[0].range.start.character, 4,
+            "multiline raw line comment line 0 meta excludes indent"
+        );
+
+        // Banner //// classified as plain //.
+        assert_eq!(
+            line_comment_prefix("//// heading"),
+            "//",
+            "4+ slashes treated as plain line comment"
         );
     }
 }

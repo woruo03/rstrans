@@ -177,7 +177,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       ...(diagnostics.length > 0 ? { diagnostics } : {}),
     };
 
-    const handle = this.rpc.requestWithHandle<HoverResponse | null>(
+    const handle = this.rpc.requestWithHandle<HoverResponse>(
       RpcMethods.TRANSLATE_HOVER,
       params,
       15_000,
@@ -191,7 +191,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       }
     });
 
-    let response: HoverResponse | null;
+    let response: HoverResponse;
     try {
       response = await handle.promise;
     } catch (err) {
@@ -210,7 +210,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       }
     }
 
-    if (!response || response.skipped || response.translatedText.trim().length === 0) {
+    if (response.skipped || response.translatedText.trim().length === 0) {
       return undefined;
     }
 

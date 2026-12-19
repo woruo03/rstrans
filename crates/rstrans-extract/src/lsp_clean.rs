@@ -4,11 +4,17 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-static SIGNATURE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+static LSP_ROLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\((?:method|property|parameter|local var|function|alias|enum member|getter|setter|type parameter)\)\s+",
+    )
+    .expect("valid")
+});
+
+static KEYWORD_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+\S+\s+)?",
         r"(?:fn|struct|enum|trait|impl|type|mod|let|static|function|class|interface|namespace|var|func|def|package)\s+",
-        r"|\((?:method|property|parameter|local var|function|alias|enum member|getter|setter|type parameter)\)\s+",
     ))
     .expect("valid")
 });
@@ -53,7 +59,8 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
             continue;
         }
 
-        if is_indented_code_line(line) && (prev_blank || in_indented_code) {
+        if is_indented_code_line(line) && !is_list_item(trimmed) && (prev_blank || in_indented_code)
+        {
             flush_segment(&mut current, &mut segments);
             in_indented_code = true;
             prev_blank = false;
@@ -94,7 +101,15 @@ fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
         return None;
     }
     let count = trimmed.chars().take_while(|&c| c == first).count();
-    (count >= 3).then_some((first, count))
+    if count < 3 {
+        return None;
+    }
+    // CommonMark §4.5: backtick fence info strings cannot contain backticks;
+    // otherwise lines like ```foo``` are inline code spans.
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
 }
 
 fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
@@ -124,11 +139,35 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
+fn is_list_item(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        return rest.starts_with(". ") || rest.starts_with(") ");
+    }
+    false
+}
+
 fn is_standalone_signature(trimmed: &str) -> bool {
     if trimmed.starts_with('#') {
         return false;
     }
-    SIGNATURE_PREFIX_RE.is_match(trimmed) && !looks_like_sentence(trimmed)
+    if LSP_ROLE_PREFIX_RE.is_match(trimmed) {
+        return true;
+    }
+    KEYWORD_SIGNATURE_RE.is_match(trimmed)
+        && has_code_syntax(trimmed)
+        && !looks_like_sentence(trimmed)
+}
+
+fn has_code_syntax(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch, '(' | '{' | ':' | '=' | '<' | '>' | ';'))
+        || text.contains("->")
+        || text.contains("=>")
 }
 
 fn looks_like_sentence(text: &str) -> bool {
@@ -207,6 +246,50 @@ Returns the new length of the array.";
         assert_eq!(
             cleaned, "Logs an informational message.",
             "standalone signature header stripped"
+        );
+    }
+
+    #[test]
+    fn preserves_inline_backtick_lines_prose_keywords_and_nested_lists() {
+        let md = "\
+```foo``` is an inline syntax example.
+
+type checking failed.
+
+class of errors
+
+static methods cannot access this
+
+- First item
+
+    - Nested item explaining behavior
+
+    1. Numbered nested item";
+
+        let cleaned = clean_lsp_markdown(md);
+        assert!(
+            cleaned.contains("```foo``` is an inline syntax example."),
+            "inline triple-backtick span must not open a fence: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("type checking failed."),
+            "short prose starting with 'type ' preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("class of errors"),
+            "prose starting with 'class ' preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("static methods cannot access this"),
+            "prose starting with 'static ' preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("- Nested item explaining behavior"),
+            "indented nested bullet preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("1. Numbered nested item"),
+            "indented nested ordered item preserved: {cleaned}"
         );
     }
 }

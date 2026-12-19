@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use dashmap::mapref::entry::Entry;
+use rstrans_cache::HistoryRecord;
 use rstrans_engine::error::EngineError;
 use rstrans_engine::glossary::Glossary;
 use rstrans_engine::lang::{
@@ -10,10 +12,9 @@ use rstrans_engine::lang::{
 };
 use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
-use rstrans_engine::store::StoreKey;
 use rstrans_extract::{
     CommentBlock, DocumentSnapshot, ExtractError, MergeLineComments, clean_lsp_markdown,
-    format_comment_replacement, format_string_replacement, is_meaningful_string,
+    format_comment_replacement, format_string_replacement_for_language, is_meaningful_string,
     reflow_translation,
 };
 use rstrans_markdown::{build_render_response, collect_translatable_items, parse_markdown};
@@ -36,10 +37,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::glossary_loader::merge_workspace_glossaries;
-use crate::state::DaemonState;
+use crate::state::{DaemonState, DocCommand, TrackedRequest};
 use crate::store_adapter::to_cache_key;
 
-/// Handle a fire-and-forget JSON-RPC notification synchronously on the reader loop.
+/// Handle a fire-and-forget JSON-RPC notification synchronously on the reader loop
+/// without blocking on tree-sitter parsing or disk I/O.
 pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotification) {
     match notif.method.as_str() {
         methods::DOC_SYNC => match parse_params::<DocSyncParams>(notif.params) {
@@ -50,12 +52,13 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
                 } else {
                     MergeLineComments::Disabled
                 };
-                let outcome = state.docs.sync_with_options(
+                if let Err(err) = state.doc_tx.try_send(DocCommand::Sync {
                     params,
-                    extract_cfg.max_file_size_bytes,
+                    max_file_size_bytes: extract_cfg.max_file_size_bytes,
                     merge_mode,
-                );
-                tracing::debug!(?outcome, "processed doc/sync");
+                }) {
+                    tracing::warn!(error = %err, "failed to enqueue doc/sync");
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err.message, "invalid doc/sync params");
@@ -63,8 +66,9 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
         },
         methods::DOC_CLOSE => match parse_params::<DocCloseParams>(notif.params) {
             Ok(params) => {
-                state.docs.close(&params.uri);
-                tracing::debug!(uri = %params.uri, "processed doc/close");
+                if let Err(err) = state.doc_tx.try_send(DocCommand::Close { uri: params.uri }) {
+                    tracing::warn!(error = %err, "failed to enqueue doc/close");
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err.message, "invalid doc/close params");
@@ -72,8 +76,8 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
         },
         methods::CANCEL_REQUEST => match parse_params::<CancelParams>(notif.params) {
             Ok(params) => {
-                if let Some((_, token)) = state.in_flight.remove(&params.id) {
-                    token.cancel();
+                if let Some((_, tracked)) = state.in_flight.remove(&params.id) {
+                    tracked.token.cancel();
                     tracing::debug!(id = %params.id, "cancelled in-flight request");
                 }
             }
@@ -123,7 +127,12 @@ pub(crate) async fn handle_request(
             state.emit_status(&snapshot);
             to_value(snapshot)
         }
-        methods::PROVIDER_TEST => to_value(state.engine.test_providers(cancel).await),
+        methods::PROVIDER_TEST => state
+            .engine
+            .test_providers(cancel)
+            .await
+            .map_err(map_engine_error)
+            .and_then(to_value),
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("method not found: {other}"),
@@ -138,10 +147,21 @@ pub(crate) async fn handle_request(
 }
 
 async fn handle_config_update(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let _config_guard = state.config_lock.lock().await;
     let parsed: ConfigUpdateParams = parse_params(params)?;
     let mut effective_cfg = parsed.config;
-    effective_cfg.glossary =
-        merge_workspace_glossaries(&effective_cfg.glossary, &parsed.workspace_roots);
+    effective_cfg
+        .validate()
+        .map_err(|err| RpcError::new(INVALID_CONFIG, err.to_string()))?;
+
+    let base_glossary = effective_cfg.glossary.clone();
+    let workspace_roots = parsed.workspace_roots;
+    let merged_glossary = tokio::task::spawn_blocking(move || {
+        merge_workspace_glossaries(&base_glossary, &workspace_roots)
+    })
+    .await
+    .map_err(|err| RpcError::new(INTERNAL_ERROR, format!("glossary loader failed: {err}")))?;
+    effective_cfg.glossary = merged_glossary;
 
     let active_providers: Vec<String> = effective_cfg
         .providers
@@ -150,31 +170,35 @@ async fn handle_config_update(state: &DaemonState, params: Value) -> Result<Valu
         .map(|p| p.id.clone())
         .collect();
 
-    state
-        .cache
-        .update_config(effective_cfg.cache.clone())
-        .await
-        .map_err(|err| {
-            RpcError::new(INTERNAL_ERROR, format!("cache config update failed: {err}"))
-        })?;
-
+    let prev_cfg = state.config_snapshot();
     let reset_breakers = state
         .engine
         .update_config(effective_cfg.clone())
         .map_err(map_engine_error)?;
 
-    let prev_merge = state.config_snapshot().extract.merge_adjacent_line_comments;
+    if let Err(err) = state.cache.update_config(effective_cfg.cache.clone()).await {
+        // Roll back engine config so cache and engine remain consistent.
+        if let Err(rollback_err) = state.engine.update_config(prev_cfg) {
+            tracing::error!(error = %rollback_err, "failed to roll back engine config");
+        }
+        return Err(RpcError::new(
+            INTERNAL_ERROR,
+            format!("cache config update failed: {err}"),
+        ));
+    }
+
+    let prev_merge = prev_cfg.extract.merge_adjacent_line_comments;
     let next_merge = effective_cfg.extract.merge_adjacent_line_comments;
     state.log_controller.set_level(effective_cfg.logging.level);
+    state.set_config(effective_cfg);
 
-    state.set_config(effective_cfg, parsed.workspace_roots);
     if prev_merge != next_merge {
         let mode = if next_merge {
             MergeLineComments::Enabled
         } else {
             MergeLineComments::Disabled
         };
-        state.docs.reextract_all(mode);
+        state.reextract_all_ordered(mode).await;
     }
 
     to_value(ConfigUpdateResponse {
@@ -190,9 +214,12 @@ async fn handle_hover(
 ) -> Result<Value, RpcError> {
     let req: HoverRequest = parse_params(params)?;
     let cfg = state.config_snapshot();
+    state.flush_doc_queue().await;
     let doc = state.docs.get_snapshot(&req.uri).ok();
 
     if let Some(doc) = doc.as_ref() {
+        check_doc_version(doc, req.version)?;
+
         // Priority 1: Non-empty explicit selection within the synced document.
         if let Some(sel) = req.selection
             && sel.start != sel.end
@@ -222,6 +249,7 @@ async fn handle_hover(
                     span.range,
                     &span.raw_text,
                     &span.content,
+                    doc.language_id(),
                     cancel,
                 )
                 .await;
@@ -404,6 +432,7 @@ async fn hover_for_string(
     range: Range,
     raw_text: &str,
     content: &str,
+    language_id: &str,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
     if cfg.languages.skip_if_target_lang && is_target_language(content, &cfg.languages.target) {
@@ -432,7 +461,8 @@ async fn hover_for_string(
         .await
         .map_err(map_engine_error)?;
 
-    let replacement_text = (!item.skipped).then(|| format_string_replacement(raw_text, &item.text));
+    let replacement_text = (!item.skipped)
+        .then(|| format_string_replacement_for_language(raw_text, &item.text, language_id));
     to_value(HoverResponse {
         target_kind: HoverTargetKind::StringLiteral,
         range: Some(range),
@@ -444,6 +474,17 @@ async fn hover_for_string(
         replacement_text,
         skipped: item.skipped,
     })
+}
+
+fn diagnostics_header(target_lang: &str) -> &'static str {
+    if target_lang
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zh"))
+    {
+        "**诊断:**"
+    } else {
+        "**Diagnostics:**"
+    }
 }
 
 async fn hover_for_lsp_and_diagnostics(
@@ -475,13 +516,19 @@ async fn hover_for_lsp_and_diagnostics(
     let lsp_skipped = lsp_item.as_ref().is_none_or(|i| i.skipped);
     let diag_skipped = diag_item.as_ref().is_none_or(|i| i.skipped);
     let skipped = lsp_skipped && diag_skipped;
+    let target_kind = if lsp_skipped && !diag_skipped {
+        HoverTargetKind::Diagnostic
+    } else {
+        HoverTargetKind::Lsp
+    };
+    let header = diagnostics_header(&cfg.languages.target);
 
     let translated_text = match (lsp_item.as_ref(), diag_item.as_ref()) {
         (Some(l), Some(d)) if !l.skipped && !d.skipped => {
-            format!("{}\n\n---\n**诊断 / Diagnostics:**\n{}", l.text, d.text)
+            format!("{}\n\n---\n{header}\n{}", l.text, d.text)
         }
         (Some(l), _) if !l.skipped => l.text.clone(),
-        (_, Some(d)) if !d.skipped => format!("**诊断 / Diagnostics:**\n{}", d.text),
+        (_, Some(d)) if !d.skipped => format!("{header}\n{}", d.text),
         _ => lsp_prose.clone(),
     };
 
@@ -494,7 +541,7 @@ async fn hover_for_lsp_and_diagnostics(
         || diag_item.as_ref().is_some_and(|i| i.from_cache);
 
     to_value(HoverResponse {
-        target_kind: HoverTargetKind::Lsp,
+        target_kind,
         range: None,
         original_text: format!("{lsp_prose}\n\n{diag_prose}"),
         translated_text,
@@ -549,10 +596,13 @@ async fn handle_viewport(
     let buffer_lines = req.buffer_lines.unwrap_or(cfg.browse.viewport_buffer_lines);
     let max_line_width = req.max_line_width.unwrap_or(cfg.browse.max_line_width);
 
-    let blocks = state
+    state.flush_doc_queue().await;
+    let doc = state
         .docs
-        .comments_in_ranges(&req.uri, &req.visible_ranges, buffer_lines)
+        .get_snapshot(&req.uri)
         .map_err(map_extract_error)?;
+    check_doc_version(&doc, req.version)?;
+    let blocks = doc.comments_in_ranges(&req.visible_ranges, buffer_lines);
 
     let mut skipped_target_lang: usize = 0;
     let mut candidate_blocks: Vec<CommentBlock> = Vec::with_capacity(blocks.len());
@@ -663,13 +713,14 @@ async fn load_cached_viewport_comments(
         let cache_keys: Vec<rstrans_cache::CacheKey> = unresolved
             .iter()
             .map(|&idx| {
-                let key = StoreKey {
-                    provider_id: provider_id.to_owned(),
-                    text: blocks[idx].clean_text.clone(),
-                    source_lang: cfg.languages.source.clone(),
-                    target_lang: cfg.languages.target.clone(),
-                    glossary_hash: glossary.hash().to_owned(),
-                };
+                let key = state.engine.build_store_key(
+                    provider_id,
+                    &blocks[idx].clean_text,
+                    &cfg.languages.source,
+                    &cfg.languages.target,
+                    glossary.hash(),
+                    TranslateMode::Standard,
+                );
                 to_cache_key(&key)
             })
             .collect();
@@ -714,10 +765,12 @@ async fn handle_replace(
 ) -> Result<Value, RpcError> {
     let req: ReplaceRequest = parse_params(params)?;
     let cfg = state.config_snapshot();
+    state.flush_doc_queue().await;
     let doc = state
         .docs
         .get_snapshot(&req.uri)
         .map_err(map_extract_error)?;
+    check_doc_version(&doc, req.version)?;
 
     let target = resolve_replace_target(&doc, &req)?;
     let target_lang = if cfg.edit_assist.bidirectional_replace {
@@ -752,7 +805,7 @@ async fn handle_replace(
             }
         }
         ReplaceTargetKind::StringLiteral { raw_text } => {
-            format_string_replacement(&raw_text, &item.text)
+            format_string_replacement_for_language(&raw_text, &item.text, doc.language_id())
         }
     };
 
@@ -881,14 +934,14 @@ async fn handle_text(
     if should_record
         && let Err(err) = state
             .cache
-            .record_history(
-                &req.text,
-                &item.text,
-                &detected_source_lang,
-                &target_lang,
-                &item.provider_id,
-                cfg.sidebar.max_history_entries,
-            )
+            .record_history(HistoryRecord {
+                source_text: req.text,
+                translated_text: item.text.clone(),
+                source_lang: detected_source_lang.clone(),
+                target_lang: target_lang.clone(),
+                provider_id: item.provider_id.clone(),
+                max_entries: cfg.sidebar.max_history_entries,
+            })
             .await
     {
         tracing::warn!(error = %err, "failed to record translation history");
@@ -910,17 +963,19 @@ async fn handle_markdown_render(
 ) -> Result<Value, RpcError> {
     let req: MarkdownRenderRequest = parse_params(params)?;
     let cfg = state.config_snapshot();
+    state.flush_doc_queue().await;
     let doc = state
         .docs
         .get_snapshot(&req.uri)
         .map_err(map_extract_error)?;
+    check_doc_version(&doc, req.version)?;
 
     let view_mode = req.view_mode.unwrap_or(cfg.markdown.default_view_mode);
     let blocks = parse_markdown(doc.text());
     let items = collect_translatable_items(&blocks, &req.known_block_hashes);
 
     if items.is_empty() {
-        let (response, _, _) =
+        let response =
             build_render_response(&blocks, &req.known_block_hashes, &HashMap::new(), view_mode);
         return to_value(response);
     }
@@ -950,7 +1005,7 @@ async fn handle_markdown_render(
         entry[item.segment_index] = translated.text;
     }
 
-    let (mut response, _, _) =
+    let mut response =
         build_render_response(&blocks, &req.known_block_hashes, &translated_map, view_mode);
     response.cache_hits = batch_res.cache_hits;
     response.network_translated = batch_res.network_translated;
@@ -1020,6 +1075,21 @@ fn map_extract_error(err: ExtractError) -> RpcError {
     }
 }
 
+fn check_doc_version(doc: &DocumentSnapshot, expected: Option<i32>) -> Result<(), RpcError> {
+    if let Some(version) = expected
+        && doc.version() != version
+    {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            format!(
+                "document version mismatch: expected {version}, synced {}",
+                doc.version()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn map_engine_error(err: EngineError) -> RpcError {
     match err {
         EngineError::Cancelled => RpcError::new(REQUEST_CANCELLED, "request cancelled"),
@@ -1033,26 +1103,53 @@ fn map_engine_error(err: EngineError) -> RpcError {
         EngineError::Config(_) | EngineError::NoProvidersConfigured => {
             RpcError::new(INVALID_CONFIG, err.to_string())
         }
+        EngineError::Store(_) => RpcError::new(INTERNAL_ERROR, err.to_string()),
         other => RpcError::new(PROVIDER_ERROR, other.to_string()),
     }
 }
 
-/// Register a cancellation token for `id` and remove it automatically on drop.
+/// Register a cancellation token for `id` and remove it on drop only if the
+/// stored entry still matches this request's unique identity.
 pub(crate) struct InFlightGuard {
     state: Arc<DaemonState>,
     id: RequestId,
+    identity: Arc<()>,
 }
 
 impl InFlightGuard {
-    pub(crate) fn register(state: Arc<DaemonState>, id: RequestId) -> (Self, CancellationToken) {
-        let token = CancellationToken::new();
-        state.in_flight.insert(id.clone(), token.clone());
-        (Self { state, id }, token)
+    pub(crate) fn register(
+        state: Arc<DaemonState>,
+        id: RequestId,
+        parent: &CancellationToken,
+    ) -> Option<(Self, CancellationToken)> {
+        let token = parent.child_token();
+        let identity = Arc::new(());
+        let inserted = match state.in_flight.entry(id.clone()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                slot.insert(TrackedRequest {
+                    token: token.clone(),
+                    identity: Arc::clone(&identity),
+                });
+                true
+            }
+        };
+        inserted.then_some((
+            Self {
+                state,
+                id,
+                identity,
+            },
+            token,
+        ))
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.state.in_flight.remove(&self.id);
+        let identity = Arc::clone(&self.identity);
+        self.state.in_flight.remove_if(&self.id, |_, current| {
+            Arc::ptr_eq(&current.identity, &identity)
+        });
     }
 }

@@ -9,6 +9,13 @@ use crate::ts_parser::ExtractedSpans;
 enum SingleQuoteMode {
     Backslash,
     Doubled,
+    Literal,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NestedBlockMode {
+    Enabled,
     Disabled,
 }
 
@@ -34,6 +41,7 @@ enum NewlineBehavior {
 struct LexerProfile {
     line_markers: &'static [&'static str],
     block_markers: &'static [(&'static str, &'static str)],
+    nested_block: NestedBlockMode,
     double_quote: DoubleQuoteMode,
     single_quote: SingleQuoteMode,
     backtick_strings: BacktickMode,
@@ -54,9 +62,14 @@ enum TripleQuoteMode {
 }
 
 impl LexerProfile {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal static table constructor for lexer profiles"
+    )]
     fn preset(
         line_markers: &'static [&'static str],
         block_markers: &'static [(&'static str, &'static str)],
+        nested_block: NestedBlockMode,
         double_quote: DoubleQuoteMode,
         single_quote: SingleQuoteMode,
         backtick_strings: BacktickMode,
@@ -66,6 +79,7 @@ impl LexerProfile {
         Self {
             line_markers,
             block_markers,
+            nested_block,
             double_quote,
             single_quote,
             backtick_strings,
@@ -87,6 +101,7 @@ impl LexerProfile {
             "html" | "xml" | "svg" | "vue" | "svelte" | "markdown" | "md" => Self::preset(
                 &[],
                 &[("<!--", "-->")],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Disabled,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
@@ -96,17 +111,29 @@ impl LexerProfile {
             "css" => Self::preset(
                 &[],
                 &[("/*", "*/")],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
                 TripleQuoteMode::Disabled,
                 HashBoundary::Any,
             ),
-            "yaml" | "yml" | "toml" => Self::preset(
+            "yaml" | "yml" => Self::preset(
                 &["#"],
                 &[],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Doubled,
+                BacktickMode::Disabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::LineStartOrSpace,
+            ),
+            "toml" => Self::preset(
+                &["#"],
+                &[],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Literal,
                 BacktickMode::Disabled,
                 TripleQuoteMode::Enabled,
                 HashBoundary::LineStartOrSpace,
@@ -114,6 +141,7 @@ impl LexerProfile {
             "ini" | "properties" => Self::preset(
                 &[";", "#"],
                 &[],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
@@ -126,57 +154,49 @@ impl LexerProfile {
     }
 
     fn code_profile(id: &str) -> Self {
-        match id {
-            "sql" => Self::preset(
-                &["--"],
-                &[("/*", "*/")],
-                DoubleQuoteMode::Backslash,
-                SingleQuoteMode::Doubled,
-                BacktickMode::Enabled,
-                TripleQuoteMode::Disabled,
-                HashBoundary::Any,
-            ),
-            "lua" => Self::preset(
-                &["--"],
-                &[("--[[", "]]")],
-                DoubleQuoteMode::Backslash,
-                SingleQuoteMode::Backslash,
-                BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
-                HashBoundary::Any,
-            ),
-            "haskell" | "hs" | "elm" => Self::preset(
-                &["--"],
-                &[("{-", "-}")],
-                DoubleQuoteMode::Backslash,
-                SingleQuoteMode::Backslash,
-                BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
-                HashBoundary::Any,
-            ),
-            "ruby" | "rb" | "perl" | "pl" | "r" | "makefile" | "dockerfile" | "cmake" | "nix"
-            | "terraform" | "hcl" | "graphql" | "elixir" | "ex" | "julia" | "powershell"
-            | "ps1" => Self::preset(
+        if let Some(profile) = Self::hash_or_paren_profile(id) {
+            return profile;
+        }
+        Self::slash_or_dash_profile(id)
+    }
+
+    fn hash_or_paren_profile(id: &str) -> Option<Self> {
+        let profile = match id {
+            "elixir" | "ex" | "julia" => Self::preset(
                 &["#"],
                 &[],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
                 TripleQuoteMode::Enabled,
                 HashBoundary::Any,
             ),
-            "php" => Self::preset(
-                &["//", "#"],
-                &[("/**", "*/"), ("/*", "*/")],
+            "ruby" | "rb" | "perl" | "pl" | "r" | "makefile" | "dockerfile" | "cmake" | "nix"
+            | "terraform" | "hcl" | "graphql" | "powershell" | "ps1" => Self::preset(
+                &["#"],
+                &[],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
                 TripleQuoteMode::Disabled,
                 HashBoundary::Any,
             ),
-            "lisp" | "clojure" | "clj" | "scheme" | "elisp" | "asm" | "nasm" => Self::preset(
+            "lisp" | "scheme" | "elisp" => Self::preset(
                 &[";;", ";"],
                 &[("#|", "|#")],
+                NestedBlockMode::Enabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Disabled,
+                BacktickMode::Disabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::Any,
+            ),
+            "clojure" | "clj" | "asm" | "nasm" => Self::preset(
+                &[";;", ";"],
+                &[("#|", "|#")],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
@@ -186,20 +206,81 @@ impl LexerProfile {
             "latex" | "tex" | "matlab" | "erlang" | "prolog" => Self::preset(
                 &["%%", "%"],
                 &[],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
                 TripleQuoteMode::Disabled,
                 HashBoundary::Any,
             ),
-            // C-style default (csharp, kotlin, swift, scss, less, jsonc, dart, scala, etc.)
-            _ => Self::preset(
-                &["///", "//!", "//"],
-                &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+            _ => return None,
+        };
+        Some(profile)
+    }
+
+    fn slash_or_dash_profile(id: &str) -> Self {
+        match id {
+            "sql" => Self::preset(
+                &["--"],
+                &[("/*", "*/")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Doubled,
+                BacktickMode::Enabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::Any,
+            ),
+            "lua" => Self::preset(
+                &["--"],
+                &[("--[[", "]]")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Disabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::Any,
+            ),
+            "haskell" | "hs" | "elm" => Self::preset(
+                &["--"],
+                &[("{-", "-}")],
+                NestedBlockMode::Enabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Disabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::Any,
+            ),
+            "php" => Self::preset(
+                &["//", "#"],
+                &[("/**", "*/"), ("/*", "*/")],
+                NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Enabled,
+                TripleQuoteMode::Disabled,
+                HashBoundary::Any,
+            ),
+            "csharp" | "cs" | "kotlin" | "kt" | "swift" | "dart" | "scala" | "groovy" => {
+                Self::preset(
+                    &["///", "//!", "//"],
+                    &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+                    NestedBlockMode::Disabled,
+                    DoubleQuoteMode::Backslash,
+                    SingleQuoteMode::Backslash,
+                    BacktickMode::Disabled,
+                    TripleQuoteMode::Enabled,
+                    HashBoundary::Any,
+                )
+            }
+            // C-style default (scss, less, jsonc, etc.)
+            _ => Self::preset(
+                &["///", "//!", "//"],
+                &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Enabled,
+                TripleQuoteMode::Disabled,
                 HashBoundary::Any,
             ),
         }
@@ -223,11 +304,21 @@ pub fn extract_with_fallback(
     while pos < len {
         // 1. Triple-quoted strings before single/double quotes.
         if profile.triple_quotes == TripleQuoteMode::Enabled
-            && let Some(end) = scan_triple_quote(text, pos, "\"\"\"").or_else(|| {
-                (profile.single_quote != SingleQuoteMode::Disabled)
-                    .then(|| scan_triple_quote(text, pos, "'''"))
-                    .flatten()
-            })
+            && let Some(end) = scan_triple_quote(text, pos, "\"\"\"", EscapeStyle::Backslash)
+                .or_else(|| {
+                    (profile.single_quote != SingleQuoteMode::Disabled)
+                        .then(|| {
+                            let escape = match profile.single_quote {
+                                SingleQuoteMode::Literal => EscapeStyle::None,
+                                SingleQuoteMode::Doubled => EscapeStyle::Doubled,
+                                SingleQuoteMode::Backslash | SingleQuoteMode::Disabled => {
+                                    EscapeStyle::Backslash
+                                }
+                            };
+                            scan_triple_quote(text, pos, "'''", escape)
+                        })
+                        .flatten()
+                })
         {
             push_string(&mut strings, pos..end, text, line_index);
             pos = end;
@@ -235,7 +326,7 @@ pub fn extract_with_fallback(
         }
 
         // 2. Quoted strings (must win over comment markers so "https://..." stays a string).
-        if let Some(end) = try_scan_string(text, bytes, pos, &profile) {
+        if let Some(end) = try_scan_string(bytes, pos, &profile) {
             push_string(&mut strings, pos..end, text, line_index);
             pos = end;
             continue;
@@ -243,21 +334,21 @@ pub fn extract_with_fallback(
 
         // 3. Block comments (checked before line comments so Lua `--[[` beats `--`).
         if let Some((open, close)) = match_block_open(text, pos, profile.block_markers) {
-            let search_start = pos + open.len();
-            let end = text[search_start..]
-                .find(close)
-                .map_or(len, |rel| search_start + rel + close.len());
-            let raw = &text[pos..end];
-            comments.push(RawComment {
-                byte_range: pos..end,
-                start_line: line_index.offset_to_position(pos).line,
-                end_line: line_index.offset_to_position(end).line,
-                kind: CommentKind::Block {
-                    open: open.to_owned(),
-                    close: close.to_owned(),
-                },
-                text: raw.to_owned(),
-            });
+            let end = scan_block_comment_end(text, pos, open, close, profile.nested_block);
+            let raw = text[pos..end].trim_end_matches(['\r', '\n']);
+            if !raw.is_empty() {
+                let trimmed_end = pos + raw.len();
+                comments.push(RawComment {
+                    byte_range: pos..trimmed_end,
+                    start_line: line_index.offset_to_position(pos).line,
+                    end_line: line_index.offset_to_position(trimmed_end).line,
+                    kind: CommentKind::Block {
+                        open: open.to_owned(),
+                        close: close.to_owned(),
+                    },
+                    text: raw.to_owned(),
+                });
+            }
             pos = end;
             continue;
         }
@@ -298,9 +389,47 @@ pub fn extract_with_fallback(
 enum EscapeStyle {
     Backslash,
     Doubled,
+    None,
 }
 
-fn scan_triple_quote(text: &str, start: usize, delim: &str) -> Option<usize> {
+fn scan_block_comment_end(
+    text: &str,
+    start: usize,
+    open: &str,
+    close: &str,
+    nested: NestedBlockMode,
+) -> usize {
+    let search_start = start + open.len();
+    if nested == NestedBlockMode::Disabled || open == close {
+        return text[search_start..]
+            .find(close)
+            .map_or(text.len(), |rel| search_start + rel + close.len());
+    }
+
+    let mut depth = 1_usize;
+    let mut pos = search_start;
+    let len = text.len();
+    while pos < len {
+        let rest = &text[pos..];
+        if rest.starts_with(open) {
+            depth += 1;
+            pos += open.len();
+            continue;
+        }
+        if rest.starts_with(close) {
+            depth -= 1;
+            pos += close.len();
+            if depth == 0 {
+                return pos;
+            }
+            continue;
+        }
+        pos = next_char_boundary(text, pos);
+    }
+    len
+}
+
+fn scan_triple_quote(text: &str, start: usize, delim: &str, escape: EscapeStyle) -> Option<usize> {
     if !text[start..].starts_with(delim) {
         return None;
     }
@@ -308,8 +437,12 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut pos = body_start;
     while pos < bytes.len() {
-        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-            pos = next_char_boundary(text, pos + 1);
+        if escape == EscapeStyle::Backslash && bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+            pos = if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
+                pos + 3
+            } else {
+                next_char_boundary(text, pos + 1)
+            };
             continue;
         }
         if text[pos..].starts_with(delim) {
@@ -317,10 +450,10 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str) -> Option<usize> {
         }
         pos = next_char_boundary(text, pos);
     }
-    Some(bytes.len())
+    None
 }
 
-fn try_scan_string(text: &str, bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<usize> {
+fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<usize> {
     let ch = bytes[pos];
     if ch == b'"' && profile.double_quote != DoubleQuoteMode::Disabled {
         return scan_delimited_string(
@@ -334,6 +467,7 @@ fn try_scan_string(text: &str, bytes: &[u8], pos: usize, profile: &LexerProfile)
     if ch == b'\'' && profile.single_quote != SingleQuoteMode::Disabled {
         let escape = match profile.single_quote {
             SingleQuoteMode::Doubled => EscapeStyle::Doubled,
+            SingleQuoteMode::Literal => EscapeStyle::None,
             SingleQuoteMode::Backslash | SingleQuoteMode::Disabled => EscapeStyle::Backslash,
         };
         return scan_delimited_string(
@@ -353,7 +487,6 @@ fn try_scan_string(text: &str, bytes: &[u8], pos: usize, profile: &LexerProfile)
             NewlineBehavior::AllowMultiline,
         );
     }
-    let _ = text;
     None
 }
 
@@ -372,7 +505,11 @@ fn scan_delimited_string(
         }
         match escape {
             EscapeStyle::Backslash if b == b'\\' => {
-                pos = (pos + 2).min(bytes.len());
+                if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
+                    pos += 3;
+                } else {
+                    pos = (pos + 2).min(bytes.len());
+                }
                 continue;
             }
             EscapeStyle::Doubled
@@ -399,6 +536,10 @@ fn match_block_open<'a>(
     let rest = &text[pos..];
     for &(open, close) in markers {
         if rest.starts_with(open) {
+            // Avoid matching empty `/**/` as `open = "/**"`, which would miss `*/` and eat to EOF.
+            if open == "/**" && rest.starts_with("/**/") {
+                continue;
+            }
             return Some((open, close));
         }
     }
@@ -409,6 +550,9 @@ fn match_line_marker(text: &str, pos: usize, profile: &LexerProfile) -> Option<&
     let rest = &text[pos..];
     for &marker in profile.line_markers {
         if rest.starts_with(marker) {
+            if marker == "///" && rest.starts_with("////") {
+                continue;
+            }
             if marker == "#" && profile.hash_boundary == HashBoundary::LineStartOrSpace {
                 let valid =
                     pos == 0 || matches!(text.as_bytes()[pos - 1], b' ' | b'\t' | b'\n' | b'\r');
@@ -537,6 +681,107 @@ mod tests {
         assert_eq!(
             apos_extracted.comments[0].text, "# apostrophe yaml comment",
             "yaml comment after apostrophe preserved"
+        );
+    }
+
+    #[test]
+    fn empty_jsdoc_does_not_swallow_rest_of_file() {
+        for lang in ["csharp", "php"] {
+            let src = "/**/\n// real comment\n";
+            let idx = LineIndex::new(src);
+            let extracted = extract_with_fallback(lang, src, &idx);
+            assert_eq!(
+                extracted.comments.len(),
+                2,
+                "{lang}: empty /**/ and trailing // comment both kept: {:?}",
+                extracted.comments
+            );
+            assert_eq!(
+                extracted.comments[0].text, "/**/",
+                "{lang}: empty /**/ closed immediately"
+            );
+            assert_eq!(
+                extracted.comments[1].text, "// real comment",
+                "{lang}: trailing comment preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_triple_quotes_nested_blocks_and_crlf_continuations() {
+        for (lang, src) in [
+            ("yaml", "x = '''\n# important comment\n"),
+            ("dockerfile", "RUN echo \"\"\"\n# docker comment\n"),
+            ("csharp", "var s = \"\"\"\n// csharp comment\n"),
+        ] {
+            let idx = LineIndex::new(src);
+            let extracted = extract_with_fallback(lang, src, &idx);
+            assert_eq!(
+                extracted.comments.len(),
+                1,
+                "{lang}: unterminated triple quote must not swallow comment: {:?}",
+                extracted.comments
+            );
+        }
+
+        // TOML literal single quotes do not escape with doubled quotes or backslashes.
+        let toml = "win = 'C:\\dir\\' # toml comment\n";
+        let toml_idx = LineIndex::new(toml);
+        let toml_ext = extract_with_fallback("toml", toml, &toml_idx);
+        assert_eq!(
+            toml_ext.comments.len(),
+            1,
+            "toml comment after literal path"
+        );
+
+        // Unterminated block comment trims trailing newline so end_line stays accurate.
+        let css = "/* unterminated\n";
+        let css_idx = LineIndex::new(css);
+        let css_ext = extract_with_fallback("css", css, &css_idx);
+        assert_eq!(
+            css_ext.comments[0].end_line, 0,
+            "trailing newline excluded from unterminated block end_line"
+        );
+
+        // Nested block comments in Haskell and Lisp.
+        let hs = "{- outer {- inner -} still -}\n-- line\n";
+        let hs_idx = LineIndex::new(hs);
+        let hs_ext = extract_with_fallback("haskell", hs, &hs_idx);
+        assert_eq!(hs_ext.comments.len(), 2, "haskell nested block + line");
+        assert_eq!(
+            hs_ext.comments[0].text, "{- outer {- inner -} still -}",
+            "haskell nested block closes at outer delimiter"
+        );
+
+        let lisp = "#| outer #| inner |# still |#\n; line\n";
+        let l_idx = LineIndex::new(lisp);
+        let l_ext = extract_with_fallback("lisp", lisp, &l_idx);
+        assert_eq!(l_ext.comments.len(), 2, "lisp nested block + line");
+        assert_eq!(
+            l_ext.comments[0].text, "#| outer #| inner |# still |#",
+            "lisp nested block closes at outer delimiter"
+        );
+
+        // CRLF line continuation keeps string intact across lines.
+        let crlf_src = "var s = \"a \\\r\nb // fake\"; // real\n";
+        let crlf_idx = LineIndex::new(crlf_src);
+        let crlf_ext = extract_with_fallback("csharp", crlf_src, &crlf_idx);
+        assert_eq!(crlf_ext.comments.len(), 1, "CRLF continuation respected");
+        assert_eq!(
+            crlf_ext.comments[0].text, "// real",
+            "real trailing comment"
+        );
+
+        // Banner //// treated as plain // rather than doc comment ///.
+        let banner = "//// Section title\n";
+        let b_idx = LineIndex::new(banner);
+        let b_ext = extract_with_fallback("csharp", banner, &b_idx);
+        assert_eq!(
+            b_ext.comments[0].kind,
+            CommentKind::Line {
+                prefix: "//".to_owned()
+            },
+            "banner //// classified as plain //"
         );
     }
 }

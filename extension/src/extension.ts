@@ -123,6 +123,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (event.affectsConfiguration('rstrans.markdown.defaultViewMode')) {
         markdownPreview.syncViewModeFromConfig();
       }
+      if (event.affectsConfiguration('rstrans.extract.maxFileSizeBytes')) {
+        docSync.resyncAllOpenDocuments();
+      }
       void syncConfig();
     }),
     context.secrets.onDidChange(() => {

@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    BrowseViewMode, HoverDisplayMode, LogLevel, MarkdownViewMode, NamingStyle, ProviderType,
-    RuntimeConfig,
+    HoverDisplayMode, LogLevel, MarkdownViewMode, NamingStyle, ProviderType, RuntimeConfig,
 };
 
 /// Zero-based UTF-16 document position matching LSP conventions.
@@ -103,15 +102,15 @@ pub struct HoverRequest {
     /// Document URI containing the hover position.
     pub uri: String,
     /// Optional expected document version.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     /// Cursor position that triggered hover.
     pub position: Position,
     /// Optional active selection range.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Range>,
     /// Optional raw LSP hover Markdown content.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lsp_markdown: Option<String>,
     /// Diagnostic messages overlapping the hover position.
     #[serde(default)]
@@ -125,7 +124,7 @@ pub struct HoverResponse {
     /// Kind of item that was translated.
     pub target_kind: HoverTargetKind,
     /// Document range corresponding to the translated item, if applicable.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
     /// Original source text.
     pub original_text: String,
@@ -138,7 +137,7 @@ pub struct HoverResponse {
     /// Whether the result came from cache.
     pub from_cache: bool,
     /// Optional ready-to-apply inline replacement text.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_text: Option<String>,
     /// Whether translation was skipped (e.g. already in target language).
     pub skipped: bool,
@@ -151,19 +150,16 @@ pub struct ViewportRequest {
     /// Document URI to translate.
     pub uri: String,
     /// Optional expected document version.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     /// Currently visible editor line ranges.
     #[serde(default)]
     pub visible_ranges: Vec<Range>,
     /// Optional prefetch buffer line count override.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_lines: Option<u32>,
-    /// Optional browse view mode override.
-    #[serde(default)]
-    pub view_mode: Option<BrowseViewMode>,
     /// Optional line wrapping width override.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_line_width: Option<usize>,
 }
 
@@ -210,7 +206,7 @@ pub struct ViewportResponse {
     /// Whether all providers are currently cooling down.
     pub all_providers_cooling: bool,
     /// Earliest retry delay in seconds when all providers are cooling down.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_retry_after_secs: Option<u64>,
 }
 
@@ -221,10 +217,10 @@ pub struct ReplaceRequest {
     /// Document URI containing the target text.
     pub uri: String,
     /// Optional expected document version.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     /// Optional explicit selection range.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Range>,
     /// Caret position used when no selection is provided.
     pub position: Position,
@@ -289,13 +285,13 @@ pub struct TextTranslateRequest {
     /// Text to translate.
     pub text: String,
     /// Optional source language code override.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_lang: Option<String>,
     /// Optional target language code override.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_lang: Option<String>,
     /// Optional override controlling whether history is recorded.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_history: Option<bool>,
 }
 
@@ -322,10 +318,10 @@ pub struct MarkdownRenderRequest {
     /// Document URI of the Markdown file.
     pub uri: String,
     /// Optional expected document version.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     /// Optional view mode override.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_mode: Option<MarkdownViewMode>,
     /// Content hashes already rendered on the client side.
     #[serde(default)]
@@ -387,10 +383,10 @@ pub struct CacheStatsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListRequest {
     /// Optional substring search query.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Optional maximum number of entries to return.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
 
@@ -447,14 +443,14 @@ pub struct ProviderStatus {
     /// Current circuit breaker state.
     pub state: CircuitBreakerStateKind,
     /// Seconds remaining until retry if open.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
     /// Consecutive failures since last success.
     pub consecutive_failures: u32,
     /// Consecutive times the breaker tripped open.
     pub consecutive_trips: u32,
     /// Most recent error message observed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
@@ -467,13 +463,13 @@ pub struct StatusNotification {
     /// Whether every enabled provider is currently cooling down.
     pub all_cooling: bool,
     /// Earliest cooldown expiry in seconds when `all_cooling` is `true`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_retry_after_secs: Option<u64>,
     /// Provider ID currently preferred for routing, if any.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<String>,
     /// Optional short human-readable status summary.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
 
@@ -488,10 +484,10 @@ pub struct ProviderTestResult {
     /// Round-trip latency in milliseconds.
     pub latency_ms: u64,
     /// Sample translated string when `ok` is `true`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_translation: Option<String>,
     /// Failure description when `ok` is `false`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

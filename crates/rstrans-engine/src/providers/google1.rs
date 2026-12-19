@@ -8,7 +8,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, detect_captcha_html, map_reqwest_error, normalize_base_url,
+    classify_http_error, is_captcha_response, map_reqwest_error, normalize_base_url,
 };
 
 /// Default base URL for Google Translate v1.
@@ -79,7 +79,7 @@ impl Google1Provider {
             return Err(classify_http_error(status, &headers, &body));
         }
 
-        if detect_captcha_html(&body) {
+        if is_captcha_response(&headers, &body) {
             return Err(EngineError::CaptchaDetected);
         }
 
@@ -105,6 +105,10 @@ impl TranslationProvider for Google1Provider {
             max_items: 1,
             max_chars: 1800,
         }
+    }
+
+    fn batch_item_cost(&self, item: &str) -> usize {
+        percent_encoded_len(item)
     }
 
     fn default_rate_limit(&self) -> RateLimitConfig {
@@ -155,5 +159,23 @@ fn parse_google1_response(body: &str) -> Result<String, EngineError> {
             out.push_str(piece);
         }
     }
+    if !segments.is_empty() && out.is_empty() {
+        return Err(EngineError::InvalidResponse(
+            "google1 response contained no translatable string segments".to_owned(),
+        ));
+    }
     Ok(out)
+}
+
+/// Compute the percent-encoded byte length of `text` as sent in an HTTP GET query string.
+pub(crate) fn percent_encoded_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum()
 }

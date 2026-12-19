@@ -1,9 +1,11 @@
 //! Runtime configuration schema mirroring VS Code `settings.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::ProtocolError;
 
 /// Supported translation provider backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,7 +68,7 @@ fn default_true() -> bool {
 
 /// Configuration for a single translation provider instance.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
     /// Unique identifier for this provider instance.
     pub id: String,
@@ -76,22 +78,31 @@ pub struct ProviderConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional mirror hostname override for web providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<String>,
     /// Optional base URL override for custom or OpenAI-compatible endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Optional model identifier for LLM providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Optional VS Code `SecretStorage` key name for API key resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_secret: Option<String>,
     /// Optional environment variable name for API key resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// Resolved API key value (redacted in `Debug` output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     /// Optional rate limiter override for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
     /// Optional batching override for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchConfig>,
     /// Optional HTTP request timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -123,6 +134,7 @@ impl Default for ProviderConfig {
 
 impl ProviderConfig {
     /// Return the default built-in `google2` provider configuration.
+    #[must_use]
     pub fn default_google2() -> Self {
         Self {
             id: "google2".to_owned(),
@@ -191,7 +203,8 @@ impl Default for NetworkConfig {
 pub struct CircuitBreakerConfig {
     /// Base cooldown duration in seconds after non-CAPTCHA trips.
     pub base_cooldown_secs: u64,
-    /// Base cooldown duration in seconds after CAPTCHA or 429 trips.
+    /// Base cooldown duration in seconds after CAPTCHA or HTML challenge trips
+    /// (distinct from HTTP 429, which uses `base_cooldown_secs` and `Retry-After`).
     pub captcha_base_cooldown_secs: u64,
     /// Maximum cooldown cap in seconds.
     pub max_cooldown_secs: u64,
@@ -378,15 +391,19 @@ pub enum NamingStyle {
 }
 
 impl NamingStyle {
+    /// All supported naming styles in default display order.
+    pub const ALL: [Self; 5] = [
+        Self::CamelCase,
+        Self::PascalCase,
+        Self::SnakeCase,
+        Self::ScreamingSnakeCase,
+        Self::KebabCase,
+    ];
+
     /// Return all supported naming styles in default display order.
+    #[must_use]
     pub fn default_styles() -> Vec<Self> {
-        vec![
-            Self::CamelCase,
-            Self::PascalCase,
-            Self::SnakeCase,
-            Self::ScreamingSnakeCase,
-            Self::KebabCase,
-        ]
+        Self::ALL.to_vec()
     }
 }
 
@@ -569,4 +586,137 @@ impl Default for RuntimeConfig {
             logging: LoggingConfig::default(),
         }
     }
+}
+
+impl RuntimeConfig {
+    /// Validate runtime configuration invariants before applying hot reloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidConfig`] if any provider ID or numeric
+    /// configuration parameter violates its required bounds.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let mut seen_ids = HashSet::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            validate_provider(provider, &mut seen_ids)?;
+        }
+
+        if self.network.timeout_ms == 0 {
+            return Err(ProtocolError::InvalidConfig(
+                "network.timeoutMs must be > 0".to_owned(),
+            ));
+        }
+
+        validate_circuit_breaker(&self.circuit_breaker)?;
+
+        if self.cache.ttl_days < 1 {
+            return Err(ProtocolError::InvalidConfig(
+                "cache.ttlDays must be >= 1".to_owned(),
+            ));
+        }
+        if self.extract.max_file_size_bytes < 1024 {
+            return Err(ProtocolError::InvalidConfig(
+                "extract.maxFileSizeBytes must be >= 1024".to_owned(),
+            ));
+        }
+        if self.browse.max_line_width < 20 {
+            return Err(ProtocolError::InvalidConfig(
+                "browse.maxLineWidth must be >= 20".to_owned(),
+            ));
+        }
+        if self.sidebar.max_history_entries < 1 {
+            return Err(ProtocolError::InvalidConfig(
+                "sidebar.maxHistoryEntries must be >= 1".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_provider<'a>(
+    provider: &'a ProviderConfig,
+    seen_ids: &mut HashSet<&'a str>,
+) -> Result<(), ProtocolError> {
+    if provider.id.trim().is_empty() {
+        return Err(ProtocolError::InvalidConfig(
+            "provider id must not be empty".to_owned(),
+        ));
+    }
+    if !seen_ids.insert(provider.id.as_str()) {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "duplicate provider id: {}",
+            provider.id
+        )));
+    }
+    if provider.timeout_ms == Some(0) {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "provider '{}' timeoutMs must be > 0",
+            provider.id
+        )));
+    }
+    if let Some(rl) = &provider.rate_limit {
+        if rl.max_concurrency < 1 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "provider '{}' rateLimit.maxConcurrency must be >= 1",
+                provider.id
+            )));
+        }
+        if !rl.requests_per_sec.is_finite() || rl.requests_per_sec <= 0.0 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "provider '{}' rateLimit.requestsPerSec must be finite and > 0",
+                provider.id
+            )));
+        }
+        if rl.burst < 1 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "provider '{}' rateLimit.burst must be >= 1",
+                provider.id
+            )));
+        }
+    }
+    if let Some(batch) = &provider.batch {
+        if batch.max_items < 1 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "provider '{}' batch.maxItems must be >= 1",
+                provider.id
+            )));
+        }
+        if batch.max_chars < 1 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "provider '{}' batch.maxChars must be >= 1",
+                provider.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_circuit_breaker(cb: &CircuitBreakerConfig) -> Result<(), ProtocolError> {
+    if cb.base_cooldown_secs < 1 {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.baseCooldownSecs must be >= 1".to_owned(),
+        ));
+    }
+    if cb.captcha_base_cooldown_secs < 1 {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.captchaBaseCooldownSecs must be >= 1".to_owned(),
+        ));
+    }
+    if cb.max_cooldown_secs < 1 {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.maxCooldownSecs must be >= 1".to_owned(),
+        ));
+    }
+    if cb.failure_threshold < 1 {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.failureThreshold must be >= 1".to_owned(),
+        ));
+    }
+    if !cb.jitter_ratio.is_finite() || !(0.0..=1.0).contains(&cb.jitter_ratio) {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.jitterRatio must be finite and within 0.0..=1.0".to_owned(),
+        ));
+    }
+    Ok(())
 }

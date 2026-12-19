@@ -213,13 +213,15 @@ export class RpcClient implements vscode.Disposable {
         resolve();
         return;
       }
+      let killTimer: NodeJS.Timeout | undefined;
       const timeout = setTimeout(() => {
         try {
           child.kill('SIGTERM');
         } catch {
           // ignore
         }
-        setTimeout(() => {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
           try {
             if (child.exitCode === null) {
               child.kill('SIGKILL');
@@ -233,6 +235,10 @@ export class RpcClient implements vscode.Disposable {
 
       child.once('exit', () => {
         clearTimeout(timeout);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
         resolve();
       });
     });

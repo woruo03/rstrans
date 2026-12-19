@@ -29,6 +29,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | null = null;
   private activeTranslateCancel: (() => void) | null = null;
   private translateSeq = 0;
+  private historySeq = 0;
 
   constructor(
     private readonly rpc: RpcClient,
@@ -68,17 +69,24 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       limit: maxEntries,
       ...(query && query.trim().length > 0 ? { query: query.trim() } : {}),
     };
+    const seq = ++this.historySeq;
     try {
       const res = await this.rpc.request<HistoryListResponse>(
         RpcMethods.HISTORY_LIST,
         params,
         10_000,
       );
+      if (seq !== this.historySeq || !this.view) {
+        return;
+      }
       void this.view.webview.postMessage({
         type: 'history',
         entries: res.entries,
       });
     } catch (err) {
+      if (seq !== this.historySeq) {
+        return;
+      }
       this.logger.debug('sidebar', `history/list failed: ${String(err)}`);
     }
   }

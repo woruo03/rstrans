@@ -1,6 +1,7 @@
 //! Built-in CS/tech terminology preset merged with user `GlossaryConfig`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rstrans_protocol::config::GlossaryConfig;
 
@@ -82,13 +83,18 @@ pub const BUILTIN_TECH_DNT: &[&str] = &[
     "CD",
 ];
 
-/// Compiled glossary used for placeholder protection and LLM prompt injection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Glossary {
+#[derive(Debug, PartialEq, Eq)]
+struct GlossaryInner {
     enabled: bool,
     do_not_translate: Vec<String>,
     terms: Vec<(String, String)>,
     hash: String,
+}
+
+/// Compiled, cheaply cloneable glossary used for placeholder protection and LLM prompt injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glossary {
+    inner: Arc<GlossaryInner>,
 }
 
 impl Glossary {
@@ -104,10 +110,12 @@ impl Glossary {
 
         if !config.enabled {
             return Self {
-                enabled: false,
-                do_not_translate: Vec::new(),
-                terms: Vec::new(),
-                hash: hasher.finalize().to_hex().to_string(),
+                inner: Arc::new(GlossaryInner {
+                    enabled: false,
+                    do_not_translate: Vec::new(),
+                    terms: Vec::new(),
+                    hash: hasher.finalize().to_hex().to_string(),
+                }),
             };
         }
 
@@ -143,51 +151,58 @@ impl Glossary {
         do_not_translate.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         terms.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
+        // Length-prefix entries so characters like '=' or control bytes can never collide.
+        update_len_prefixed(&mut hasher, b"dnt");
+        let dnt_count = u64::try_from(do_not_translate.len()).unwrap_or(u64::MAX);
+        hasher.update(&dnt_count.to_le_bytes());
         for term in &do_not_translate {
-            hasher.update(b"\x01");
-            hasher.update(term.as_bytes());
+            update_len_prefixed(&mut hasher, term.as_bytes());
         }
+        update_len_prefixed(&mut hasher, b"terms");
+        let terms_count = u64::try_from(terms.len()).unwrap_or(u64::MAX);
+        hasher.update(&terms_count.to_le_bytes());
         for (src, dst) in &terms {
-            hasher.update(b"\x02");
-            hasher.update(src.as_bytes());
-            hasher.update(b"=");
-            hasher.update(dst.as_bytes());
+            update_len_prefixed(&mut hasher, src.as_bytes());
+            update_len_prefixed(&mut hasher, dst.as_bytes());
         }
 
         Self {
-            enabled: true,
-            do_not_translate,
-            terms,
-            hash: hasher.finalize().to_hex().to_string(),
+            inner: Arc::new(GlossaryInner {
+                enabled: true,
+                do_not_translate,
+                terms,
+                hash: hasher.finalize().to_hex().to_string(),
+            }),
         }
     }
 
     /// Return whether glossary protection is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.inner.enabled
     }
 
     /// Return a stable BLAKE3 hash summarizing the active glossary for cache keys.
     pub fn hash(&self) -> &str {
-        &self.hash
+        &self.inner.hash
     }
 
     /// Return deduplicated do-not-translate terms ordered longest-first.
     pub fn do_not_translate(&self) -> &[String] {
-        &self.do_not_translate
+        &self.inner.do_not_translate
     }
 
     /// Return explicit `(source, target)` term overrides ordered longest-first.
     pub fn terms(&self) -> &[(String, String)] {
-        &self.terms
+        &self.inner.terms
     }
 
     /// Return explicit glossary terms appearing in `text` (case-insensitive boundary check).
     pub fn match_terms(&self, text: &str) -> Vec<(&str, &str)> {
-        if !self.enabled {
+        if !self.inner.enabled {
             return Vec::new();
         }
-        self.terms
+        self.inner
+            .terms
             .iter()
             .filter(|(src, _)| contains_term(text, src))
             .map(|(src, dst)| (src.as_str(), dst.as_str()))
@@ -196,10 +211,11 @@ impl Glossary {
 
     /// Return do-not-translate terms appearing in `text` (case-insensitive boundary check).
     pub fn match_dnt(&self, text: &str) -> Vec<&str> {
-        if !self.enabled {
+        if !self.inner.enabled {
             return Vec::new();
         }
-        self.do_not_translate
+        self.inner
+            .do_not_translate
             .iter()
             .filter(|term| contains_term(text, term))
             .map(String::as_str)
@@ -208,7 +224,7 @@ impl Glossary {
 
     /// Build a concise glossary instruction block for LLM system prompts matching `texts`.
     pub fn format_prompt_fragment(&self, texts: &[&str]) -> Option<String> {
-        if !self.enabled {
+        if !self.inner.enabled {
             return None;
         }
 
@@ -231,11 +247,13 @@ impl Glossary {
         if !matched_terms.is_empty() {
             lines.push("Mandatory glossary translations:".to_owned());
             for (src, dst) in matched_terms {
-                lines.push(format!("- \"{src}\" -> \"{dst}\""));
+                let s = sanitize_prompt_value(src);
+                let d = sanitize_prompt_value(dst);
+                lines.push(format!("- \"{s}\" -> \"{d}\""));
             }
         }
         if !matched_dnt.is_empty() {
-            let list: Vec<&str> = matched_dnt.into_iter().collect();
+            let list: Vec<String> = matched_dnt.into_iter().map(sanitize_prompt_value).collect();
             lines.push(format!(
                 "Keep these technical terms verbatim (do not translate): {}.",
                 list.join(", ")
@@ -246,30 +264,47 @@ impl Glossary {
     }
 }
 
-/// Check whether `term` occurs in `haystack` with ASCII word-boundary semantics.
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn sanitize_prompt_value(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\t' => ' ',
+            '"' => '\'',
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Check whether `term` occurs in `haystack` with word-boundary semantics.
 pub(crate) fn contains_term(haystack: &str, term: &str) -> bool {
     find_term_span(haystack, term, 0).is_some()
 }
 
 /// Find the first byte range `(start, end)` of `term` in `haystack[from..]`,
-/// matching ASCII case-insensitively and honoring ASCII alphanumeric boundaries.
+/// matching case-insensitively (both ASCII and Unicode) and honoring word boundaries.
 pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<(usize, usize)> {
     if term.is_empty() || from >= haystack.len() {
         return None;
     }
 
-    let term_lower = term.to_lowercase();
-    let hay_slice = &haystack[from..];
+    let hay_slice = haystack.get(from..)?;
 
     if term.is_ascii() {
-        let term_bytes = term_lower.as_bytes();
+        let term_bytes = term.as_bytes();
         let hay_bytes = hay_slice.as_bytes();
         if term_bytes.len() > hay_bytes.len() {
             return None;
         }
-        let check_left = term_bytes[0].is_ascii_alphanumeric() || term_bytes[0] == b'_';
-        let check_right = term_bytes[term_bytes.len() - 1].is_ascii_alphanumeric()
-            || term_bytes[term_bytes.len() - 1] == b'_';
+        let check_left = is_word_byte(term_bytes[0]);
+        let check_right = is_word_byte(term_bytes[term_bytes.len() - 1]);
 
         let mut idx = 0;
         while idx + term_bytes.len() <= hay_bytes.len() {
@@ -278,11 +313,15 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
                 let abs_start = from + idx;
                 let abs_end = abs_start + term_bytes.len();
                 let left_ok = !check_left
-                    || abs_start == 0
-                    || !is_word_byte(haystack.as_bytes()[abs_start - 1]);
+                    || haystack[..abs_start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
                 let right_ok = !check_right
-                    || abs_end == haystack.len()
-                    || !is_word_byte(haystack.as_bytes()[abs_end]);
+                    || haystack[abs_end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
                 if left_ok && right_ok {
                     return Some((abs_start, abs_end));
                 }
@@ -291,11 +330,46 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
         }
         None
     } else {
-        // Unicode / CJK substring match.
-        hay_slice
-            .find(term)
-            .map(|rel| (from + rel, from + rel + term.len()))
+        // Unicode case-insensitive substring match preserving exact byte offsets in `haystack`.
+        find_unicode_case_insensitive(hay_slice, term).map(|(s, e)| (from + s, from + e))
     }
+}
+
+fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
+        return None;
+    }
+
+    for (start_byte, _) in haystack.char_indices() {
+        let mut hay_chars = haystack[start_byte..].char_indices();
+        let mut matched_len = 0usize;
+        let mut needle_pos = 0usize;
+
+        while needle_pos < needle_lower.len() {
+            let Some((rel_byte, ch)) = hay_chars.next() else {
+                break;
+            };
+            let mut char_ok = true;
+            for lc in ch.to_lowercase() {
+                if needle_lower.get(needle_pos) == Some(&lc) {
+                    needle_pos += 1;
+                } else {
+                    char_ok = false;
+                    break;
+                }
+            }
+            if !char_ok {
+                break;
+            }
+            matched_len = rel_byte + ch.len_utf8();
+        }
+
+        if needle_pos == needle_lower.len() {
+            return Some((start_byte, start_byte + matched_len));
+        }
+    }
+    None
 }
 
 fn is_word_byte(b: u8) -> bool {

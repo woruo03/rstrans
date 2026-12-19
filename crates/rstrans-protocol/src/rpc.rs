@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 
 use crate::error::ProtocolError;
@@ -92,6 +92,7 @@ pub struct RpcRequest {
 
 impl RpcRequest {
     /// Construct a new JSON-RPC 2.0 request.
+    #[must_use]
     pub fn new(id: RequestId, method: impl Into<String>, params: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -116,6 +117,7 @@ pub struct RpcError {
 
 impl RpcError {
     /// Construct an error without additional payload data.
+    #[must_use]
     pub fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -125,6 +127,7 @@ impl RpcError {
     }
 
     /// Construct an error with structured payload data.
+    #[must_use]
     pub fn with_data(code: i32, message: impl Into<String>, data: Value) -> Self {
         Self {
             code,
@@ -135,7 +138,10 @@ impl RpcError {
 }
 
 /// JSON-RPC 2.0 response envelope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Exactly one of `result` or `error` must be `Some` (enforced by all
+/// constructors and during deserialization).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RpcResponse {
     /// Protocol version string (always `"2.0"`).
     pub jsonrpc: String,
@@ -149,8 +155,71 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_error<'de, D>(deserializer: D) -> Result<Option<RpcError>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(de::Error::custom(
+            "error field must be an object when present",
+        ));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(de::Error::custom)
+}
+
+impl<'de> Deserialize<'de> for RpcResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRpcResponse {
+            jsonrpc: String,
+            #[serde(default)]
+            id: Option<RequestId>,
+            #[serde(default, deserialize_with = "deserialize_present_value")]
+            result: Option<Value>,
+            #[serde(default, deserialize_with = "deserialize_present_error")]
+            error: Option<RpcError>,
+        }
+
+        let raw = RawRpcResponse::deserialize(deserializer)?;
+        if raw.jsonrpc != JSONRPC_VERSION {
+            return Err(de::Error::custom(format!(
+                "invalid JSON-RPC version: expected {JSONRPC_VERSION:?}, found {:?}",
+                raw.jsonrpc
+            )));
+        }
+        match (raw.result.is_some(), raw.error.is_some()) {
+            (true, false) | (false, true) => Ok(Self {
+                jsonrpc: raw.jsonrpc,
+                id: raw.id,
+                result: raw.result,
+                error: raw.error,
+            }),
+            (true, true) => Err(de::Error::custom(
+                "response must not contain both result and error",
+            )),
+            (false, false) => Err(de::Error::custom(
+                "response must contain either result or error",
+            )),
+        }
+    }
+}
+
 impl RpcResponse {
     /// Construct a successful JSON-RPC response from a JSON value.
+    #[must_use]
     pub fn ok(id: RequestId, result: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -161,11 +230,16 @@ impl RpcResponse {
     }
 
     /// Serialize a typed payload into a successful JSON-RPC response.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `result` cannot be serialized to a JSON value.
     pub fn try_ok<T: Serialize>(id: RequestId, result: &T) -> Result<Self, serde_json::Error> {
         Ok(Self::ok(id, serde_json::to_value(result)?))
     }
 
     /// Construct an error JSON-RPC response with an optional request ID.
+    #[must_use]
     pub fn err(id: Option<RequestId>, error: RpcError) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -176,6 +250,7 @@ impl RpcResponse {
     }
 
     /// Construct an error JSON-RPC response tied to a specific request ID.
+    #[must_use]
     pub fn error_for(id: RequestId, error: RpcError) -> Self {
         Self::err(Some(id), error)
     }
@@ -195,6 +270,7 @@ pub struct RpcNotification {
 
 impl RpcNotification {
     /// Construct a new JSON-RPC 2.0 notification from a JSON value.
+    #[must_use]
     pub fn new(method: impl Into<String>, params: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -204,6 +280,10 @@ impl RpcNotification {
     }
 
     /// Serialize a typed payload into a new JSON-RPC 2.0 notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `params` cannot be serialized to a JSON value.
     pub fn try_new<T: Serialize>(
         method: impl Into<String>,
         params: &T,
@@ -223,6 +303,12 @@ pub enum IncomingMessage {
 
 impl IncomingMessage {
     /// Parse a single NDJSON line into a validated JSON-RPC request or notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidJson`] for malformed JSON syntax, and
+    /// [`ProtocolError::MissingField`], [`ProtocolError::InvalidVersion`], or
+    /// [`ProtocolError::InvalidMessage`] for structurally invalid JSON-RPC 2.0 envelopes.
     pub fn parse_line(line: &str) -> Result<Self, ProtocolError> {
         let value: Value = serde_json::from_str(line)?;
         let Some(object) = value.as_object() else {
@@ -256,16 +342,37 @@ impl IncomingMessage {
         }
 
         match object.get("id") {
-            Some(Value::Null) | None => {
-                let notification: RpcNotification = serde_json::from_value(value)?;
+            None => {
+                let notification: RpcNotification =
+                    serde_json::from_value(value).map_err(|err| {
+                        ProtocolError::InvalidMessage(format!(
+                            "invalid notification envelope: {err}"
+                        ))
+                    })?;
                 Ok(Self::Notification(notification))
             }
-            Some(Value::Number(_) | Value::String(_)) => {
-                let request: RpcRequest = serde_json::from_value(value)?;
+            Some(Value::Null) => Err(ProtocolError::InvalidMessage(
+                "id field must not be null".to_owned(),
+            )),
+            Some(Value::Number(num)) => {
+                if num.as_i64().is_none() {
+                    return Err(ProtocolError::InvalidMessage(
+                        "id number must be a signed 64-bit integer".to_owned(),
+                    ));
+                }
+                let request: RpcRequest = serde_json::from_value(value).map_err(|err| {
+                    ProtocolError::InvalidMessage(format!("invalid request envelope: {err}"))
+                })?;
+                Ok(Self::Request(request))
+            }
+            Some(Value::String(_)) => {
+                let request: RpcRequest = serde_json::from_value(value).map_err(|err| {
+                    ProtocolError::InvalidMessage(format!("invalid request envelope: {err}"))
+                })?;
                 Ok(Self::Request(request))
             }
             Some(_) => Err(ProtocolError::InvalidMessage(
-                "id field must be a number, string, or null".to_owned(),
+                "id field must be an integer or string".to_owned(),
             )),
         }
     }

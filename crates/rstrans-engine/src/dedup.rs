@@ -32,6 +32,35 @@ impl<V> fmt::Debug for Flight<V> {
     }
 }
 
+struct TaskCleanupGuard<V> {
+    key: String,
+    map: Arc<DashMap<String, Arc<Flight<V>>>>,
+    flight: Arc<Flight<V>>,
+    completed: bool,
+}
+
+impl<V> Drop for TaskCleanupGuard<V> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Task panicked or was aborted before delivering a result: notify waiters and evict
+        // so the key is never poisoned.
+        let _ = self.flight.tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(Err(EngineError::InvalidResponse(
+                    "single-flight task aborted".to_owned(),
+                )));
+                true
+            } else {
+                false
+            }
+        });
+        self.map
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
+    }
+}
+
 struct WaiterGuard<V> {
     key: String,
     map: Arc<DashMap<String, Arc<Flight<V>>>>,
@@ -129,9 +158,18 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
             let task_flight = Arc::clone(&flight);
             let upstream_cancel = flight.upstream_cancel.clone();
             tokio::spawn(async move {
+                let mut cleanup = TaskCleanupGuard {
+                    key: task_key,
+                    map: task_map,
+                    flight: task_flight,
+                    completed: false,
+                };
                 let result = work(upstream_cancel).await;
-                let _ = task_flight.tx.send(Some(result));
-                task_map.remove_if(&task_key, |_, current| Arc::ptr_eq(current, &task_flight));
+                cleanup.completed = true;
+                let _ = cleanup.flight.tx.send(Some(result));
+                cleanup.map.remove_if(&cleanup.key, |_, current| {
+                    Arc::ptr_eq(current, &cleanup.flight)
+                });
             });
         }
 

@@ -184,14 +184,17 @@ impl LineIndex {
         meta.byte_start + byte_rel
     }
 
-    /// Convert a UTF-16 `Position` into a UTF-8 byte offset, failing if out of bounds.
+    /// Convert a UTF-16 `Position` into a UTF-8 byte offset, failing if out of bounds
+    /// or inside a UTF-16 surrogate pair.
     pub fn position_to_offset_strict(&self, position: Position) -> Result<usize, ExtractError> {
         let line_idx = usize::try_from(position.line).map_err(|_| ExtractError::OutOfBounds)?;
         let meta = self.lines.get(line_idx).ok_or(ExtractError::OutOfBounds)?;
         if position.character > meta.utf16_len {
             return Err(ExtractError::OutOfBounds);
         }
-        let byte_rel = self.utf16_to_byte_rel(*meta, position.character);
+        let byte_rel = self
+            .utf16_to_byte_rel_strict(*meta, position.character)
+            .ok_or(ExtractError::OutOfBounds)?;
         Ok(meta.byte_start + byte_rel)
     }
 
@@ -258,6 +261,25 @@ impl LineIndex {
         let prev = wide[idx - 1];
         let ascii_after = usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).unwrap_or(0);
         prev.byte_end + ascii_after
+    }
+
+    fn utf16_to_byte_rel_strict(&self, meta: LineMeta, utf16_rel: u32) -> Option<usize> {
+        let wide = &self.wide_chars[meta.wide_start..meta.wide_end];
+        if wide.is_empty() {
+            return usize::try_from(utf16_rel).ok();
+        }
+        let idx = wide.partition_point(|w| w.utf16_end <= utf16_rel);
+        if let Some(cur) = wide.get(idx)
+            && utf16_rel >= cur.utf16_start
+        {
+            return (utf16_rel == cur.utf16_start).then_some(cur.byte_start);
+        }
+        if idx == 0 {
+            return usize::try_from(utf16_rel).ok();
+        }
+        let prev = wide[idx - 1];
+        let ascii_after = usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?;
+        Some(prev.byte_end + ascii_after)
     }
 }
 
@@ -568,6 +590,79 @@ mod tests {
             }),
             Err(ExtractError::OutOfBounds),
             "strict rejects out of bounds line"
+        );
+    }
+
+    #[test]
+    fn strict_rejects_mid_surrogate_positions_and_slices() {
+        let text = "a😀";
+        let idx = LineIndex::new(text);
+
+        assert_eq!(
+            idx.position_to_offset_strict(Position {
+                line: 0,
+                character: 1
+            }),
+            Ok(1),
+            "start of emoji surrogate pair is valid"
+        );
+        assert_eq!(
+            idx.position_to_offset_strict(Position {
+                line: 0,
+                character: 2
+            }),
+            Err(ExtractError::OutOfBounds),
+            "mid-surrogate offset must be rejected in strict mode"
+        );
+        assert_eq!(
+            idx.position_to_offset_strict(Position {
+                line: 0,
+                character: 3
+            }),
+            Ok(5),
+            "end of emoji surrogate pair is valid"
+        );
+        assert_eq!(
+            idx.slice_range(
+                text,
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 1
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 2
+                    },
+                }
+            ),
+            Err(ExtractError::OutOfBounds),
+            "slice ending mid-surrogate must fail"
+        );
+        assert_eq!(
+            idx.slice_range(
+                text,
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 2
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 3
+                    },
+                }
+            ),
+            Err(ExtractError::OutOfBounds),
+            "slice starting mid-surrogate must fail"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 2
+            }),
+            1,
+            "non-strict lookup still clamps to emoji start"
         );
     }
 }

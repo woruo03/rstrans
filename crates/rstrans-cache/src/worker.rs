@@ -1,16 +1,21 @@
 //! Dedicated SQLite worker thread managing L2 cache and history persistence.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
 use rstrans_protocol::types::HistoryEntry;
-use rusqlite::{Connection, params};
-use tokio::sync::oneshot;
+use rusqlite::{Connection, TransactionBehavior, params};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::CacheError;
 
 const SECS_PER_DAY: u64 = 86_400;
+const SCHEMA_VERSION: i64 = 2;
+/// Maximum forward timestamp skew tolerated before treating a row as corrupted/expired.
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
+/// Bounded worker command queue capacity for backpressure under burst writes.
+pub(crate) const COMMAND_QUEUE_CAPACITY: usize = 256;
 
 /// Storage backend selection for the SQLite L2 tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,9 +44,11 @@ pub(crate) struct LookupHit {
 pub(crate) struct PutRecord {
     pub(crate) digest: String,
     pub(crate) provider_id: String,
+    pub(crate) provider_fingerprint: String,
     pub(crate) source_lang: String,
     pub(crate) target_lang: String,
     pub(crate) mode: String,
+    pub(crate) glossary_hash: String,
     pub(crate) translated: String,
 }
 
@@ -106,8 +113,8 @@ pub(crate) enum WorkerCommand {
 pub(crate) fn spawn_worker(
     backend: CacheBackend,
 ) -> Result<(mpsc::Sender<WorkerCommand>, JoinHandle<()>), CacheError> {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), CacheError>>(1);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(COMMAND_QUEUE_CAPACITY);
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), CacheError>>(1);
 
     let handle = thread::Builder::new()
         .name("rstrans-cache-sqlite".to_owned())
@@ -115,14 +122,18 @@ pub(crate) fn spawn_worker(
             let mut db = match open_database(&backend) {
                 Ok(conn) => {
                     let _ = ready_tx.send(Ok(()));
-                    DbWorker { conn, backend }
+                    DbWorker {
+                        conn,
+                        backend,
+                        disk_known_empty: false,
+                    }
                 }
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
             };
-            db.run_loop(&cmd_rx);
+            db.run_loop(&mut cmd_rx);
         })?;
 
     match ready_rx.recv() {
@@ -138,16 +149,24 @@ pub(crate) fn spawn_worker(
     }
 }
 
+/// Check whether a cached entry is expired given its creation timestamp and TTL.
+///
+/// - `ttl_days == 0` disables TTL expiration.
+/// - Rows whose `created_at` is more than [`MAX_FUTURE_CLOCK_SKEW_SECS`] ahead of
+///   `now_secs` are treated as expired so corrupted/skewed future timestamps self-heal.
 pub(crate) fn is_expired(created_at: i64, now_secs: i64, ttl_days: u64) -> bool {
     if ttl_days == 0 {
         return false;
+    }
+    if created_at.saturating_sub(now_secs) > MAX_FUTURE_CLOCK_SKEW_SECS {
+        return true;
     }
     let ttl_secs = i64::try_from(ttl_days.saturating_mul(SECS_PER_DAY)).unwrap_or(i64::MAX);
     now_secs.saturating_sub(created_at) >= ttl_secs
 }
 
 fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
-    let conn = match backend {
+    let mut conn = match backend {
         CacheBackend::Persistent(path) => {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -155,11 +174,13 @@ fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
                 std::fs::create_dir_all(parent)?;
             }
             let conn = Connection::open(path)?;
+            // `busy_timeout` must precede `journal_mode = WAL` so opening under
+            // contention waits instead of failing immediately with SQLITE_BUSY.
             conn.execute_batch(
-                "PRAGMA journal_mode = WAL;\
+                "PRAGMA busy_timeout = 5000;\
+                 PRAGMA journal_mode = WAL;\
                  PRAGMA synchronous = NORMAL;\
-                 PRAGMA foreign_keys = ON;\
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA foreign_keys = ON;",
             )?;
             conn
         }
@@ -173,48 +194,92 @@ fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
         }
     };
 
-    init_schema(&conn)?;
+    init_schema(&mut conn)?;
     Ok(conn)
 }
 
-fn init_schema(conn: &Connection) -> Result<(), CacheError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS translations (
-            cache_key TEXT PRIMARY KEY,
-            provider_id TEXT NOT NULL,
-            source_lang TEXT NOT NULL,
-            target_lang TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            translated TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            last_accessed INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_translations_last_accessed
-            ON translations(last_accessed);
+fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(CacheError::UnsupportedSchemaVersion(version));
+    }
 
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_text TEXT NOT NULL,
-            translated_text TEXT NOT NULL,
-            source_lang TEXT NOT NULL,
-            target_lang TEXT NOT NULL,
-            provider_id TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_history_created_at
-            ON history(created_at);",
-    )?;
+    if version == 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS translations (
+                cache_key TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL,
+                source_lang TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                translated TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_accessed INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                source_lang TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_created_at
+                ON history(created_at);
+            PRAGMA user_version = 1;",
+        )?;
+        tx.commit()?;
+        version = 1;
+    }
+
+    if version == 1 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_column(&tx, "translations", "provider_fingerprint")? {
+            tx.execute_batch(
+                "ALTER TABLE translations ADD COLUMN provider_fingerprint TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !has_column(&tx, "translations", "glossary_hash")? {
+            tx.execute_batch(
+                "ALTER TABLE translations ADD COLUMN glossary_hash TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_translations_last_accessed;
+             CREATE INDEX IF NOT EXISTS idx_translations_evict
+                 ON translations(last_accessed, created_at, cache_key);
+             PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CacheError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct DbWorker {
     conn: Connection,
     backend: CacheBackend,
+    disk_known_empty: bool,
 }
 
 impl DbWorker {
-    fn run_loop(&mut self, cmd_rx: &mpsc::Receiver<WorkerCommand>) {
-        while let Ok(cmd) = cmd_rx.recv() {
+    fn run_loop(&mut self, cmd_rx: &mut mpsc::Receiver<WorkerCommand>) {
+        while let Some(cmd) = cmd_rx.blocking_recv() {
             match cmd {
                 WorkerCommand::GetBatch {
                     lookups,
@@ -282,16 +347,12 @@ impl DbWorker {
             return Ok(Vec::new());
         }
 
-        let tx = self.conn.transaction()?;
         let mut hits = Vec::new();
         let mut expired_keys = Vec::new();
 
         {
-            let mut select_stmt = tx.prepare_cached(
+            let mut select_stmt = self.conn.prepare_cached(
                 "SELECT translated, created_at FROM translations WHERE cache_key = ?1",
-            )?;
-            let mut touch_stmt = tx.prepare_cached(
-                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2",
             )?;
 
             for lookup in lookups {
@@ -302,7 +363,6 @@ impl DbWorker {
                     if is_expired(created_at, now_secs, ttl_days) {
                         expired_keys.push(lookup.digest.clone());
                     } else {
-                        touch_stmt.execute(params![now_secs, lookup.digest])?;
                         hits.push(LookupHit {
                             index: lookup.index,
                             digest: lookup.digest.clone(),
@@ -314,15 +374,32 @@ impl DbWorker {
             }
         }
 
+        if hits.is_empty() && expired_keys.is_empty() {
+            return Ok(hits);
+        }
+
+        // Use IMMEDIATE for writes so WAL contention waits on `busy_timeout`
+        // instead of failing immediately on a DEFERRED reader->writer upgrade.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !hits.is_empty() {
+            let mut touch_stmt = tx.prepare_cached(
+                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2",
+            )?;
+            for hit in &hits {
+                touch_stmt.execute(params![now_secs, hit.digest])?;
+            }
+        }
         if !expired_keys.is_empty() {
             let mut del_stmt =
                 tx.prepare_cached("DELETE FROM translations WHERE cache_key = ?1")?;
-            for key in expired_keys {
+            for key in &expired_keys {
                 del_stmt.execute(params![key])?;
             }
         }
-
         tx.commit()?;
+
         Ok(hits)
     }
 
@@ -339,18 +416,22 @@ impl DbWorker {
             return self.enforce_max_disk_entries(0);
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO translations (
-                    cache_key, provider_id, source_lang, target_lang, mode,
-                    translated, created_at, last_accessed
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                    cache_key, provider_id, provider_fingerprint, source_lang, target_lang,
+                    mode, glossary_hash, translated, created_at, last_accessed
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
                  ON CONFLICT(cache_key) DO UPDATE SET
                     provider_id = excluded.provider_id,
+                    provider_fingerprint = excluded.provider_fingerprint,
                     source_lang = excluded.source_lang,
                     target_lang = excluded.target_lang,
                     mode = excluded.mode,
+                    glossary_hash = excluded.glossary_hash,
                     translated = excluded.translated,
                     created_at = excluded.created_at,
                     last_accessed = excluded.last_accessed",
@@ -360,9 +441,11 @@ impl DbWorker {
                 upsert.execute(params![
                     record.digest,
                     record.provider_id,
+                    record.provider_fingerprint,
                     record.source_lang,
                     record.target_lang,
                     record.mode,
+                    record.glossary_hash,
                     record.translated,
                     now_secs,
                 ])?;
@@ -371,13 +454,21 @@ impl DbWorker {
 
         evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
+        self.disk_known_empty = false;
         Ok(())
     }
 
     fn enforce_max_disk_entries(&mut self, max_disk_entries: usize) -> Result<(), CacheError> {
-        let tx = self.conn.transaction()?;
-        evict_excess_translations(&tx, max_disk_entries)?;
+        if max_disk_entries == 0 && self.disk_known_empty {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
+        self.disk_known_empty = count == 0;
         Ok(())
     }
 
@@ -396,8 +487,13 @@ impl DbWorker {
         })
     }
 
-    fn clear_translations(&self) -> Result<(), CacheError> {
-        self.conn.execute("DELETE FROM translations", [])?;
+    fn clear_translations(&mut self) -> Result<(), CacheError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM translations", [])?;
+        tx.commit()?;
+        self.disk_known_empty = true;
         Ok(())
     }
 
@@ -406,7 +502,9 @@ impl DbWorker {
             return Ok(());
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO history (
                 source_text, translated_text, source_lang, target_lang, provider_id, created_at
@@ -455,18 +553,22 @@ impl DbWorker {
 
         let mut results = Vec::new();
         if let Some(needle) = needle {
+            // Match in Rust rather than SQL LIKE so `%`, `_`, and `\` are treated
+            // literally (no wildcard injection) and full Unicode case-folding works.
+            // Borrow raw column slices first so non-matching rows skip HistoryEntry allocs.
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id, source_text, translated_text, source_lang, target_lang, provider_id, created_at
                  FROM history
                  ORDER BY created_at DESC, id DESC",
             )?;
-            let rows = stmt.query_map([], map_history_row)?;
-            for row in rows {
-                let entry = row?;
-                if entry.source_text.to_lowercase().contains(&needle)
-                    || entry.translated_text.to_lowercase().contains(&needle)
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let source_text = row.get_ref(1)?.as_str().unwrap_or("");
+                let translated_text = row.get_ref(2)?.as_str().unwrap_or("");
+                if contains_case_insensitive(source_text, &needle)
+                    || contains_case_insensitive(translated_text, &needle)
                 {
-                    results.push(entry);
+                    results.push(map_history_row(row)?);
                     if results.len() >= limit {
                         break;
                     }
@@ -489,8 +591,12 @@ impl DbWorker {
         Ok(results)
     }
 
-    fn clear_history(&self) -> Result<(), CacheError> {
-        self.conn.execute("DELETE FROM history", [])?;
+    fn clear_history(&mut self) -> Result<(), CacheError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -504,10 +610,25 @@ impl DbWorker {
     }
 }
 
-fn evict_excess_translations(conn: &Connection, max_disk_entries: usize) -> Result<(), CacheError> {
+fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
+    if haystack.is_ascii() && lowercase_needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = lowercase_needle.as_bytes();
+        return h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(lowercase_needle)
+}
+
+fn evict_excess_translations(
+    conn: &Connection,
+    max_disk_entries: usize,
+) -> Result<usize, CacheError> {
     if max_disk_entries == 0 {
-        conn.execute("DELETE FROM translations", [])?;
-        return Ok(());
+        let count = query_count(conn, "SELECT COUNT(*) FROM translations")?;
+        if count > 0 {
+            conn.execute("DELETE FROM translations", [])?;
+        }
+        return Ok(0);
     }
 
     let count = query_count(conn, "SELECT COUNT(*) FROM translations")?;
@@ -522,8 +643,9 @@ fn evict_excess_translations(conn: &Connection, max_disk_entries: usize) -> Resu
              )",
             params![excess],
         )?;
+        return Ok(max_disk_entries);
     }
-    Ok(())
+    Ok(count)
 }
 
 fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {

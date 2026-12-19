@@ -28,12 +28,15 @@ impl ScriptCounts {
                 '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => {
                     counts.cjk += 1;
                 }
-                '\u{0400}'..='\u{04FF}' => counts.cyrillic += 1,
+                '\u{0400}'..='\u{052F}' => counts.cyrillic += 1,
                 '\u{0600}'..='\u{06FF}' => counts.arabic += 1,
-                '\u{0370}'..='\u{03FF}' => counts.greek += 1,
+                '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => counts.greek += 1,
                 '\u{0E00}'..='\u{0E7F}' => counts.thai += 1,
                 '\u{0590}'..='\u{05FF}' => counts.hebrew += 1,
-                c if c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&c) => {
+                c if c.is_ascii_alphabetic()
+                    || ('\u{00C0}'..='\u{024F}').contains(&c)
+                    || ('\u{1EA0}'..='\u{1EF9}').contains(&c) =>
+                {
                     counts.latin += 1;
                 }
                 _ => {}
@@ -66,10 +69,11 @@ pub fn detect_language(text: &str) -> &'static str {
         return "und";
     }
 
-    // Japanese mixes Hiragana/Katakana with Kanji; even modest kana indicates Japanese.
+    // Japanese mixes Hiragana/Katakana with Kanji; avoid integer-division false positives
+    // such as "a a a あ" (1 kana vs 3 latin).
     if counts.kana > 0
         && counts.kana + counts.cjk >= counts.hangul
-        && counts.kana + counts.cjk >= counts.latin / 2
+        && (counts.kana + counts.cjk) * 2 > counts.latin
     {
         return "ja";
     }
@@ -101,18 +105,19 @@ pub fn detect_language(text: &str) -> &'static str {
 
 /// Return the lowercase base language subtag (e.g. `"zh-CN"` -> `"zh"`).
 pub fn base_lang(code: &str) -> String {
-    code.trim()
-        .to_ascii_lowercase()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    let first = code.trim().split(['-', '_']).next().unwrap_or_default();
+    first.to_ascii_lowercase()
 }
 
 /// Return `true` when `text` appears to already be written in `target`.
 ///
 /// Handles region subtags such as `"zh-CN"`, `"zh-TW"`, `"zh-Hans"`, `"zh-Hant"`,
 /// as well as `"ja"`, `"ko"`, `"ru"`, `"ar"`, `"el"`, `"th"`, `"he"`, and `"en"`.
+///
+/// # Limitations
+/// Detection is strictly script-based with zero network calls:
+/// - It cannot distinguish Latin-script languages (e.g. French, German, Spanish) from English.
+/// - It cannot distinguish Simplified (`zh-CN`/`zh-Hans`) from Traditional (`zh-TW`/`zh-Hant`) Han text.
 pub fn is_target_language(text: &str, target: &str) -> bool {
     let counts = ScriptCounts::from_text(text);
     let total = counts.total_letters();
@@ -122,7 +127,7 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
 
     let target_base = base_lang(target);
     match target_base.as_str() {
-        "zh" => counts.kana == 0 && counts.cjk > 0 && counts.cjk * 10 >= total * 3,
+        "zh" => counts.kana == 0 && counts.cjk > 0 && counts.cjk * 2 > total,
         "ja" => counts.kana > 0 && (counts.kana + counts.cjk) * 10 >= total * 3,
         "ko" => counts.hangul > 0 && counts.hangul * 10 >= total * 3,
         "ru" | "uk" | "bg" => counts.cyrillic > 0 && counts.cyrillic * 2 >= total,
@@ -136,6 +141,9 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
                 && counts.hangul == 0
                 && counts.cyrillic == 0
                 && counts.arabic == 0
+                && counts.greek == 0
+                && counts.thai == 0
+                && counts.hebrew == 0
                 && counts.latin > 0
                 && counts.latin * 10 >= total * 7
         }

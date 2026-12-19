@@ -14,6 +14,11 @@ pub struct BlockDiff<'a> {
 }
 
 /// Partition `blocks` into unchanged and changed slices relative to `known_hashes`.
+///
+/// Uses content-addressed set membership (`HashSet`): any block whose hash appears
+/// in `known_hashes` is classified as `unchanged` regardless of position or duplicate
+/// count. Callers should cache rendered HTML by block hash so reordered or duplicated
+/// unchanged blocks can be reused without re-translation.
 pub fn diff_blocks<'a>(blocks: &'a [ParsedBlock], known_hashes: &[String]) -> BlockDiff<'a> {
     let known: HashSet<&str> = known_hashes.iter().map(String::as_str).collect();
     let mut unchanged = Vec::new();

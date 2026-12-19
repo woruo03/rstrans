@@ -95,35 +95,79 @@ enum TokenKind {
     WideChar,
 }
 
+fn is_cluster_extender(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200D}' // Zero-Width Joiner
+        | '\u{FE00}'..='\u{FE0F}' // Variation Selectors
+        | '\u{E0100}'..='\u{E01EF}' // Variation Selectors Supplement
+        | '\u{1F3FB}'..='\u{1F3FF}' // Emoji skin-tone modifiers
+    ) || ch.width().unwrap_or(0) == 0
+}
+
+fn next_cluster_end(text: &str, start: usize, first_ch: char) -> usize {
+    let base_end = start + first_ch.len_utf8();
+    let mut end = base_end;
+    let mut expect_zwj_base = first_ch == '\u{200D}';
+    for (rel, ch) in text[base_end..].char_indices() {
+        if expect_zwj_base {
+            end = base_end + rel + ch.len_utf8();
+            expect_zwj_base = ch == '\u{200D}';
+            continue;
+        }
+        if is_cluster_extender(ch) {
+            end = base_end + rel + ch.len_utf8();
+            if ch == '\u{200D}' {
+                expect_zwj_base = true;
+            }
+            continue;
+        }
+        break;
+    }
+    end
+}
+
 fn tokenize(text: &str) -> Vec<(TokenKind, &str)> {
     let mut tokens = Vec::new();
-    let mut iter = text.char_indices().peekable();
+    let mut pos = 0_usize;
 
-    while let Some((start, ch)) = iter.next() {
+    while pos < text.len() {
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
         if ch.is_whitespace() {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(next_idx, next_ch)) = iter.peek() {
+            let mut end = pos + ch.len_utf8();
+            while let Some(next_ch) = text[end..].chars().next() {
                 if next_ch.is_whitespace() {
-                    end = next_idx + next_ch.len_utf8();
-                    iter.next();
+                    end += next_ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            tokens.push((TokenKind::Space, &text[start..end]));
-        } else if ch.width().unwrap_or(0) >= 2 {
-            tokens.push((TokenKind::WideChar, &text[start..start + ch.len_utf8()]));
+            tokens.push((TokenKind::Space, &text[pos..end]));
+            pos = end;
         } else {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(next_idx, next_ch)) = iter.peek() {
-                if !next_ch.is_whitespace() && next_ch.width().unwrap_or(0) < 2 {
-                    end = next_idx + next_ch.len_utf8();
-                    iter.next();
-                } else {
-                    break;
+            let cluster_end = next_cluster_end(text, pos, ch);
+            let cluster = &text[pos..cluster_end];
+            if cluster.width() >= 2 || cluster_end > pos + ch.len_utf8() {
+                tokens.push((TokenKind::WideChar, cluster));
+                pos = cluster_end;
+            } else {
+                let mut end = cluster_end;
+                while let Some(next_ch) = text[end..].chars().next() {
+                    if next_ch.is_whitespace() {
+                        break;
+                    }
+                    let next_end = next_cluster_end(text, end, next_ch);
+                    let next_cluster = &text[end..next_end];
+                    if next_cluster.width() >= 2 || next_end > end + next_ch.len_utf8() {
+                        break;
+                    }
+                    end = next_end;
                 }
+                tokens.push((TokenKind::Word, &text[pos..end]));
+                pos = end;
             }
-            tokens.push((TokenKind::Word, &text[start..end]));
         }
     }
 
@@ -145,7 +189,7 @@ fn wrap_paragraph(paragraph: &str, max_width: usize) -> Vec<String> {
             }
             TokenKind::WideChar => {
                 let tok_w = token.width();
-                let space_w = usize::from(pending_space && needs_space_with_next(&current, token));
+                let space_w = usize::from(pending_space && !current.is_empty());
                 if !current.is_empty() && current_width + space_w + tok_w > max_width {
                     lines.push(std::mem::take(&mut current));
                     current_width = 0;
@@ -240,14 +284,21 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     let budget = max_width.saturating_sub(ellipsis_w);
     let mut out = String::new();
     let mut used = 0_usize;
+    let mut pos = 0_usize;
 
-    for ch in text.chars() {
-        let cw = ch.width().unwrap_or(0);
+    while pos < text.len() {
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
+        let end = next_cluster_end(text, pos, ch);
+        let cluster = &text[pos..end];
+        let cw = cluster.width();
         if used + cw > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(cluster);
         used += cw;
+        pos = end;
     }
     let trimmed = out.trim_end();
     let mut final_str = trimmed.to_owned();
@@ -263,10 +314,6 @@ fn needs_space_between(left: &str, right: &str) -> bool {
         return false;
     };
     last_ch.width().unwrap_or(0) < 2 && first_ch.width().unwrap_or(0) < 2
-}
-
-fn needs_space_with_next(left: &str, right: &str) -> bool {
-    needs_space_between(left, right)
 }
 
 #[cfg(test)]
@@ -311,6 +358,7 @@ mod tests {
             },
             indent: String::new(),
             clean_text: String::new(),
+            line_ending: crate::merge::LineEnding::Lf,
             original_lines: lines,
         }
     }
@@ -380,5 +428,44 @@ mod tests {
         assert_eq!(rendered[0].text, "", "opening delimiter line stays empty");
         assert_eq!(rendered[1].text, "你好世界", "content placed on line 1");
         assert_eq!(rendered[2].text, "", "closing delimiter line stays empty");
+    }
+
+    #[test]
+    fn preserves_ascii_cjk_spacing_and_keeps_emoji_clusters_intact() {
+        let block = sample_block(2);
+        let en_cjk = reflow_translation(&block, "hello 世界", 20);
+        assert_eq!(
+            en_cjk[0].text, "hello 世界",
+            "explicit space before CJK preserved"
+        );
+        let cjk_en = reflow_translation(&block, "世界 hello", 20);
+        assert_eq!(
+            cjk_en[0].text, "世界 hello",
+            "explicit space after CJK preserved"
+        );
+
+        let emoji = reflow_translation(&sample_block(3), "👋🏽你好", 2);
+        assert_eq!(
+            emoji[0].text, "👋🏽",
+            "skin-tone modifier stays attached to emoji"
+        );
+        assert_eq!(
+            emoji[1].text, "你",
+            "first CJK char wrapped onto second line"
+        );
+        assert_eq!(
+            emoji[2].text, "好",
+            "second CJK char wrapped onto third line"
+        );
+
+        let truncated = reflow_translation(&sample_block(2), "👋🏽你好", 3);
+        assert_eq!(
+            truncated[0].text, "👋🏽",
+            "narrow width keeps skin-tone emoji cluster intact"
+        );
+        assert_eq!(
+            truncated[1].text, "你…",
+            "overflow folds with ellipsis within width 3"
+        );
     }
 }

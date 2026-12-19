@@ -345,7 +345,6 @@ export class BrowseModeController implements vscode.Disposable {
         end: { line: r.end.line, character: r.end.character },
       })),
       bufferLines,
-      viewMode: state.viewMode,
       maxLineWidth,
     };
 
@@ -365,6 +364,14 @@ export class BrowseModeController implements vscode.Disposable {
       }
       if (err instanceof JsonRpcError && err.code === RpcErrorCodes.ALL_PROVIDERS_RATE_LIMITED) {
         state.pausedByCooldown = true;
+        return;
+      }
+      if (
+        err instanceof JsonRpcError &&
+        err.code === RpcErrorCodes.INVALID_PARAMS &&
+        err.message.includes('document version mismatch')
+      ) {
+        this.logger.debug('browse', `Viewport skipped due to version mismatch for ${uri}`);
         return;
       }
       this.logger.warn('browse', `Viewport translation failed: ${String(err)}`);

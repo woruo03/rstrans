@@ -216,4 +216,314 @@ mod tests {
         let decoded_hover: HoverResponse = serde_json::from_str(&encoded_hover).unwrap();
         assert_eq!(decoded_hover, hover_resp);
     }
+
+    #[test]
+    fn incoming_message_rejects_null_and_non_integer_ids() {
+        let null_id = r#"{"jsonrpc":"2.0","id":null,"method":"system/ping"}"#;
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(null_id),
+                Err(ProtocolError::InvalidMessage(_))
+            ),
+            "id:null must be rejected as InvalidMessage"
+        );
+
+        let float_id = r#"{"jsonrpc":"2.0","id":1.5,"method":"system/ping"}"#;
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(float_id),
+                Err(ProtocolError::InvalidMessage(_))
+            ),
+            "float id must be rejected as InvalidMessage"
+        );
+
+        let overflow_id = r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"system/ping"}"#;
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(overflow_id),
+                Err(ProtocolError::InvalidMessage(_))
+            ),
+            "u64 > i64::MAX id must be rejected as InvalidMessage"
+        );
+
+        let bad_syntax = r#"{"jsonrpc":"2.0", invalid"#;
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(bad_syntax),
+                Err(ProtocolError::InvalidJson(_))
+            ),
+            "malformed JSON must return InvalidJson"
+        );
+    }
+
+    #[test]
+    fn rpc_response_enforces_result_error_exclusivity() {
+        let null_result = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
+        let parsed: RpcResponse =
+            serde_json::from_str(null_result).expect("explicit null result is valid JSON-RPC 2.0");
+        assert_eq!(
+            parsed.result,
+            Some(serde_json::Value::Null),
+            "null result preserved"
+        );
+        assert!(parsed.error.is_none(), "error must be None");
+
+        let both = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32600,"message":"x"}}"#;
+        assert!(
+            serde_json::from_str::<RpcResponse>(both).is_err(),
+            "response with both result and error must fail"
+        );
+
+        let neither = r#"{"jsonrpc":"2.0","id":1}"#;
+        assert!(
+            serde_json::from_str::<RpcResponse>(neither).is_err(),
+            "response with neither result nor error must fail"
+        );
+
+        let null_error = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":null}"#;
+        assert!(
+            serde_json::from_str::<RpcResponse>(null_error).is_err(),
+            "response with explicit null error must fail"
+        );
+
+        let bad_version = r#"{"jsonrpc":"1.0","id":1,"result":{}}"#;
+        assert!(
+            serde_json::from_str::<RpcResponse>(bad_version).is_err(),
+            "response with wrong jsonrpc version must fail"
+        );
+    }
+
+    #[test]
+    fn optional_config_and_hover_fields_are_omitted_when_none() {
+        let provider = serde_json::to_value(ProviderConfig::default_google2())
+            .expect("serialize ProviderConfig");
+        let obj = provider.as_object().expect("provider object");
+        for key in [
+            "mirror",
+            "baseUrl",
+            "model",
+            "apiKeySecret",
+            "apiKeyEnv",
+            "apiKey",
+            "rateLimit",
+            "batch",
+            "timeoutMs",
+        ] {
+            assert!(!obj.contains_key(key), "None field {key} must be omitted");
+        }
+
+        let network = serde_json::to_value(NetworkConfig::default()).expect("serialize network");
+        assert!(
+            network.as_object().expect("network object").get("proxy")
+                == Some(&serde_json::Value::Null),
+            "NetworkConfig.proxy preserves explicit null"
+        );
+
+        let hover = serde_json::to_value(HoverResponse {
+            target_kind: HoverTargetKind::Comment,
+            range: None,
+            original_text: String::new(),
+            translated_text: String::new(),
+            display_mode: HoverDisplayMode::Replace,
+            provider_id: "skip".to_owned(),
+            from_cache: false,
+            replacement_text: None,
+            skipped: true,
+        })
+        .expect("serialize HoverResponse");
+        assert!(
+            !hover.as_object().expect("hover").contains_key("range"),
+            "range omitted"
+        );
+        assert!(
+            !hover
+                .as_object()
+                .expect("hover")
+                .contains_key("replacementText"),
+            "replacementText omitted"
+        );
+    }
+
+    #[test]
+    fn optional_status_viewport_and_probe_fields_are_omitted_when_none() {
+        let status = serde_json::to_value(StatusNotification {
+            providers: vec![ProviderStatus {
+                id: "google2".to_owned(),
+                r#type: ProviderType::Google2,
+                enabled: true,
+                state: CircuitBreakerStateKind::Closed,
+                retry_after_secs: None,
+                consecutive_failures: 0,
+                consecutive_trips: 0,
+                last_error: None,
+            }],
+            all_cooling: false,
+            next_retry_after_secs: None,
+            active_provider_id: None,
+            summary: None,
+        })
+        .expect("serialize StatusNotification");
+        let status_obj = status.as_object().expect("status");
+        assert!(
+            !status_obj.contains_key("nextRetryAfterSecs"),
+            "nextRetryAfterSecs omitted"
+        );
+        assert!(
+            !status_obj.contains_key("activeProviderId"),
+            "activeProviderId omitted"
+        );
+        assert!(!status_obj.contains_key("summary"), "summary omitted");
+        let p_obj = status["providers"][0].as_object().expect("provider status");
+        assert!(
+            !p_obj.contains_key("retryAfterSecs"),
+            "retryAfterSecs omitted"
+        );
+        assert!(!p_obj.contains_key("lastError"), "lastError omitted");
+
+        let vp = serde_json::to_value(ViewportResponse {
+            comments: Vec::new(),
+            skipped_target_lang: 0,
+            cache_hits: 0,
+            network_translated: 0,
+            all_providers_cooling: false,
+            next_retry_after_secs: None,
+        })
+        .expect("serialize ViewportResponse");
+        assert!(
+            !vp.as_object()
+                .expect("vp")
+                .contains_key("nextRetryAfterSecs"),
+            "ViewportResponse.nextRetryAfterSecs omitted"
+        );
+
+        let probe = serde_json::to_value(ProviderTestResult {
+            id: "google2".to_owned(),
+            ok: true,
+            latency_ms: 10,
+            sample_translation: None,
+            error: None,
+        })
+        .expect("serialize ProviderTestResult");
+        assert!(
+            !probe
+                .as_object()
+                .expect("probe")
+                .contains_key("sampleTranslation"),
+            "sampleTranslation omitted"
+        );
+        assert!(
+            !probe.as_object().expect("probe").contains_key("error"),
+            "error omitted"
+        );
+    }
+
+    #[test]
+    fn provider_config_requires_id_and_type() {
+        assert!(
+            serde_json::from_str::<ProviderConfig>("{}").is_err(),
+            "empty object must not default to google2"
+        );
+        assert!(
+            serde_json::from_str::<ProviderConfig>(r#"{"id":"x"}"#).is_err(),
+            "missing type must fail deserialization"
+        );
+        let minimal: ProviderConfig =
+            serde_json::from_str(r#"{"id":"x","type":"google2"}"#).expect("id+type valid");
+        assert!(minimal.enabled, "enabled defaults to true");
+    }
+
+    #[test]
+    fn runtime_config_validate_bounds_and_naming_style_all() {
+        assert_eq!(
+            NamingStyle::default_styles().as_slice(),
+            &NamingStyle::ALL,
+            "NamingStyle::ALL matches default_styles"
+        );
+        let base = RuntimeConfig::default();
+        assert!(base.validate().is_ok(), "default config must validate");
+
+        let mut dup = base.clone();
+        dup.providers.push(ProviderConfig::default_google2());
+        assert!(
+            matches!(dup.validate(), Err(ProtocolError::InvalidConfig(_))),
+            "duplicate provider id rejected"
+        );
+
+        let mut empty_id = base.clone();
+        empty_id.providers[0].id = "  ".to_owned();
+        assert!(empty_id.validate().is_err(), "empty provider id rejected");
+
+        let mut zero_timeout = base.clone();
+        zero_timeout.providers[0].timeout_ms = Some(0);
+        assert!(
+            zero_timeout.validate().is_err(),
+            "provider timeoutMs=0 rejected"
+        );
+
+        let mut bad_rl = base.clone();
+        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
+            max_concurrency: 0,
+            requests_per_sec: 1.0,
+            burst: 1,
+        });
+        assert!(bad_rl.validate().is_err(), "max_concurrency=0 rejected");
+        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
+            max_concurrency: 1,
+            requests_per_sec: f64::NAN,
+            burst: 1,
+        });
+        assert!(bad_rl.validate().is_err(), "NaN requests_per_sec rejected");
+        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
+            max_concurrency: 1,
+            requests_per_sec: 0.0,
+            burst: 1,
+        });
+        assert!(bad_rl.validate().is_err(), "0 requests_per_sec rejected");
+        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
+            max_concurrency: 1,
+            requests_per_sec: 1.0,
+            burst: 0,
+        });
+        assert!(bad_rl.validate().is_err(), "burst=0 rejected");
+
+        let mut bad_batch = base.clone();
+        bad_batch.providers[0].batch = Some(BatchConfig {
+            max_items: 0,
+            max_chars: 100,
+        });
+        assert!(bad_batch.validate().is_err(), "batch max_items=0 rejected");
+        bad_batch.providers[0].batch = Some(BatchConfig {
+            max_items: 1,
+            max_chars: 0,
+        });
+        assert!(bad_batch.validate().is_err(), "batch max_chars=0 rejected");
+
+        let mut bad_cb = base.clone();
+        bad_cb.circuit_breaker.jitter_ratio = 1.5;
+        assert!(bad_cb.validate().is_err(), "jitter_ratio > 1 rejected");
+        bad_cb.circuit_breaker.jitter_ratio = f64::NAN;
+        assert!(bad_cb.validate().is_err(), "NaN jitter_ratio rejected");
+        bad_cb.circuit_breaker.jitter_ratio = 0.1;
+        bad_cb.circuit_breaker.failure_threshold = 0;
+        assert!(bad_cb.validate().is_err(), "failure_threshold=0 rejected");
+
+        let mut bad_misc = base;
+        bad_misc.cache.ttl_days = 0;
+        assert!(bad_misc.validate().is_err(), "ttl_days=0 rejected");
+        bad_misc.cache.ttl_days = 1;
+        bad_misc.extract.max_file_size_bytes = 1023;
+        assert!(
+            bad_misc.validate().is_err(),
+            "max_file_size_bytes < 1024 rejected"
+        );
+        bad_misc.extract.max_file_size_bytes = 1024;
+        bad_misc.browse.max_line_width = 19;
+        assert!(bad_misc.validate().is_err(), "max_line_width < 20 rejected");
+        bad_misc.browse.max_line_width = 20;
+        bad_misc.sidebar.max_history_entries = 0;
+        assert!(
+            bad_misc.validate().is_err(),
+            "max_history_entries=0 rejected"
+        );
+    }
 }

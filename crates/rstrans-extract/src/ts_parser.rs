@@ -71,7 +71,7 @@ impl TsLanguage {
     }
 
     /// Build the `tree-sitter` [`Language`] handle for this grammar.
-    pub fn to_tree_sitter_language(self) -> Language {
+    pub(crate) fn to_tree_sitter_language(self) -> Language {
         match self {
             Self::Rust => Language::new(tree_sitter_rust::LANGUAGE),
             Self::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -135,7 +135,9 @@ pub fn extract_with_tree_sitter(
             }
             descend = false;
         } else if is_string_node(language, kind) {
-            if let Some(span) = build_string_span(node.byte_range(), text, line_index) {
+            if !node.is_missing()
+                && let Some(span) = build_string_span(node.byte_range(), text, line_index)
+            {
                 strings.push(span);
             }
             descend = false;
@@ -163,9 +165,8 @@ pub fn extract_with_tree_sitter(
 
 fn is_comment_node(language: TsLanguage, kind: &str) -> bool {
     match language {
-        TsLanguage::Rust | TsLanguage::Java => {
-            matches!(kind, "line_comment" | "block_comment" | "doc_comment")
-        }
+        TsLanguage::Rust => matches!(kind, "line_comment" | "block_comment" | "doc_comment"),
+        TsLanguage::Java => matches!(kind, "line_comment" | "block_comment"),
         TsLanguage::TypeScript | TsLanguage::Tsx | TsLanguage::JavaScript => {
             matches!(kind, "comment" | "html_comment")
         }
@@ -188,8 +189,11 @@ fn is_string_node(language: TsLanguage, kind: &str) -> bool {
         TsLanguage::C | TsLanguage::Cpp => {
             matches!(kind, "string_literal" | "raw_string_literal")
         }
-        TsLanguage::Java => matches!(kind, "string_literal" | "text_block"),
-        TsLanguage::Bash => matches!(kind, "string" | "raw_string"),
+        TsLanguage::Java => kind == "string_literal",
+        TsLanguage::Bash => matches!(
+            kind,
+            "string" | "raw_string" | "ansi_c_string" | "translated_string"
+        ),
     }
 }
 
@@ -228,8 +232,7 @@ fn build_raw_comment(
 }
 
 fn is_block_comment_text(trimmed: &str) -> bool {
-    (trimmed.starts_with("/*") && trimmed.ends_with("*/"))
-        || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
+    trimmed.starts_with("/*") || trimmed.starts_with("<!--")
 }
 
 fn build_string_span(
@@ -238,6 +241,9 @@ fn build_string_span(
     line_index: &LineIndex,
 ) -> Option<StringSpan> {
     let raw = text.get(byte_range.start..byte_range.end)?;
+    if raw.is_empty() {
+        return None;
+    }
     let content = strip_string_quotes(raw).to_owned();
     let range = line_index.byte_range_to_range(byte_range.start..byte_range.end);
     Some(StringSpan {
@@ -363,6 +369,53 @@ mod tests {
                 close: "*/".to_owned()
             },
             "block comment detected"
+        );
+    }
+
+    #[test]
+    fn classifies_unterminated_block_comments_and_skips_missing_strings() {
+        for src in ["/* work in progress\nstill going", "<!-- unclosed html"] {
+            let idx = LineIndex::new(src);
+            let raw = build_raw_comment("comment", 0..src.len(), src, &idx)
+                .expect("expected raw block comment");
+            assert!(
+                matches!(raw.kind, CommentKind::Block { .. }),
+                "unterminated block comment {src:?} must be Block, got {:?}",
+                raw.kind
+            );
+        }
+
+        for (lang, src) in [
+            (TsLanguage::C, "/* unterminated c block"),
+            (TsLanguage::Go, "/* unterminated go block"),
+        ] {
+            let idx = LineIndex::new(src);
+            let extracted = extract_with_tree_sitter(lang, src, &idx).unwrap();
+            if let Some(comment) = extracted.comments.first() {
+                assert!(
+                    matches!(comment.kind, CommentKind::Block { .. }),
+                    "{lang:?}: unterminated /* must be Block, got {:?}",
+                    comment.kind
+                );
+            }
+        }
+
+        let broken = "let s = \"unclosed";
+        let idx = LineIndex::new(broken);
+        let extracted = extract_with_tree_sitter(TsLanguage::JavaScript, broken, &idx).unwrap();
+        assert!(
+            extracted.strings.iter().all(|s| !s.raw_text.is_empty()),
+            "missing/empty string nodes must be skipped"
+        );
+
+        let bash = "A=$'hello world'\nB=$\"translated\"\n";
+        let b_idx = LineIndex::new(bash);
+        let b_ext = extract_with_tree_sitter(TsLanguage::Bash, bash, &b_idx).unwrap();
+        assert_eq!(
+            b_ext.strings.len(),
+            2,
+            "bash ansi_c_string and translated_string extracted: {:?}",
+            b_ext.strings
         );
     }
 }

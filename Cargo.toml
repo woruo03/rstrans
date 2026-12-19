@@ -15,6 +15,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
+[profile.release]
+strip = true
+lto = "thin"
+
 [workspace.dependencies]
 rstrans-protocol = { path = "crates/rstrans-protocol" }
 rstrans-cache = { path = "crates/rstrans-cache" }
@@ -26,12 +30,30 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 anyhow = "1.0"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "signal", "fs"] }
+tokio = { version = "1.54", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-std",
+    "io-util",
+    "signal",
+    "fs",
+] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4.6", features = ["derive"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "json", "gzip", "brotli", "deflate", "query", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "socks",
+    "json",
+    "gzip",
+    "brotli",
+    "deflate",
+    "query",
+    "system-proxy",
+] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 lru = "0.19"
 blake3 = "1.8"

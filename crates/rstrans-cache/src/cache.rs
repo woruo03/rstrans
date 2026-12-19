@@ -3,14 +3,14 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use rstrans_protocol::config::CacheConfig;
 use rstrans_protocol::types::{CacheStatsResponse, HistoryEntry};
-use tokio::sync::oneshot;
+use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use crate::error::CacheError;
 use crate::key::CacheKey;
@@ -19,6 +19,23 @@ use crate::worker::{
 };
 
 pub use crate::worker::CacheBackend;
+
+/// Parameters for appending a translation entry to persistent history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRecord {
+    /// Original source text.
+    pub source_text: String,
+    /// Translated output text.
+    pub translated_text: String,
+    /// Source language code (or detected language).
+    pub source_lang: String,
+    /// Target language code.
+    pub target_lang: String,
+    /// Provider identifier that produced the translation.
+    pub provider_id: String,
+    /// Maximum number of history entries retained after pruning (`0` skips recording).
+    pub max_entries: usize,
+}
 
 pub(crate) trait Clock: Send + Sync {
     fn now_secs(&self) -> i64;
@@ -45,13 +62,25 @@ struct L1State {
     cache: LruCache<String, L1Entry>,
     cap: Option<NonZeroUsize>,
     config: CacheConfig,
+    /// Monotonic counter incremented on every L1 mutation (`put`, `clear`, resize/disable)
+    /// so an in-flight `get_batch` never overwrites fresher L1 entries with stale L2 results.
+    generation: u64,
+    /// Monotonic counter incremented on `clear()` so in-flight lookups never resurrect
+    /// cleared entries or post-clear hit/miss statistics.
+    clear_epoch: u64,
 }
 
 impl L1State {
     fn new(config: CacheConfig) -> Self {
         let cap = NonZeroUsize::new(config.max_memory_entries);
         let cache = cap.map_or_else(LruCache::unbounded, LruCache::new);
-        Self { cache, cap, config }
+        Self {
+            cache,
+            cap,
+            config,
+            generation: 0,
+            clear_epoch: 0,
+        }
     }
 
     fn insert(&mut self, digest: String, translated: String, created_at: i64) {
@@ -69,17 +98,24 @@ impl L1State {
 
     fn apply_config(&mut self, new_config: CacheConfig) {
         let new_cap = NonZeroUsize::new(new_config.max_memory_entries);
+        let mut changed_shape = !new_config.enabled && self.config.enabled;
         match (self.cap, new_cap) {
             (_, None) => {
                 self.cache.clear();
+                changed_shape = true;
             }
             (None, Some(cap)) => {
                 self.cache = LruCache::new(cap);
+                changed_shape = true;
             }
             (Some(old), Some(cap)) if old != cap => {
                 self.cache.resize(cap);
+                changed_shape = true;
             }
             (Some(_), Some(_)) => {}
+        }
+        if changed_shape {
+            self.generation = self.generation.wrapping_add(1);
         }
         self.cap = new_cap;
         self.config = new_config;
@@ -90,6 +126,7 @@ struct Inner {
     l1: Mutex<L1State>,
     worker_tx: mpsc::Sender<WorkerCommand>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
+    shutdown_done: OnceCell<()>,
     closed: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -98,8 +135,12 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            let _ = self.worker_tx.send(WorkerCommand::Shutdown { reply: None });
+        if !self.closed.swap(true, Ordering::Release) {
+            // Non-blocking best-effort shutdown; if the bounded queue is full,
+            // dropping `worker_tx` still causes the worker to drain and checkpoint.
+            let _ = self
+                .worker_tx
+                .try_send(WorkerCommand::Shutdown { reply: None });
         }
     }
 }
@@ -117,7 +158,7 @@ impl fmt::Debug for TranslationCache {
             .field("memory_entries", &memory_entries)
             .field("hits", &self.inner.hits.load(Ordering::Relaxed))
             .field("misses", &self.inner.misses.load(Ordering::Relaxed))
-            .field("closed", &self.inner.closed.load(Ordering::Relaxed))
+            .field("closed", &self.inner.closed.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -139,6 +180,7 @@ impl TranslationCache {
                 l1: Mutex::new(L1State::new(config)),
                 worker_tx,
                 worker_handle: Mutex::new(Some(handle)),
+                shutdown_done: OnceCell::new(),
                 closed: AtomicBool::new(false),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -149,11 +191,34 @@ impl TranslationCache {
 
     /// Look up a single key in L1 and then L2, promoting L2 hits into L1 and enforcing TTL.
     pub async fn get(&self, key: &CacheKey) -> Result<Option<String>, CacheError> {
+        self.ensure_open()?;
+        let now_secs = self.inner.clock.now_secs();
+        let digest = key.digest();
+
+        // Fast path: avoid Vec allocations on L1 hit or disabled cache.
+        {
+            let mut l1 = self.lock_l1()?;
+            if !l1.config.enabled {
+                return Ok(None);
+            }
+            let ttl_days = l1.config.ttl_days;
+            if let Some(entry) = l1.cache.get(&digest) {
+                if is_expired(entry.created_at, now_secs, ttl_days) {
+                    let _ = l1.cache.pop(&digest);
+                } else {
+                    let translated = entry.translated.clone();
+                    drop(l1);
+                    self.inner.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(translated));
+                }
+            }
+        }
+
         let mut results = self.get_batch(std::slice::from_ref(key)).await?;
         Ok(results.pop().flatten())
     }
 
-    /// Store a single translation in both L1 and L2, enforcing `max_disk_entries` eviction.
+    /// Store a single translation in L2 and then L1, enforcing `max_disk_entries` eviction.
     pub async fn put(&self, key: &CacheKey, translated: &str) -> Result<(), CacheError> {
         self.put_batch(&[(key, translated)]).await
     }
@@ -171,12 +236,14 @@ impl TranslationCache {
         let mut pending = Vec::new();
         let mut l1_hits: u64 = 0;
 
-        let ttl_days = {
+        let (ttl_days, start_gen, start_clear_epoch) = {
             let mut l1 = self.lock_l1()?;
             if !l1.config.enabled {
                 return Ok(results);
             }
             let ttl_days = l1.config.ttl_days;
+            let start_gen = l1.generation;
+            let start_clear_epoch = l1.clear_epoch;
             for (index, digest) in digests.into_iter().enumerate() {
                 if let Some(entry) = l1.cache.get(&digest) {
                     if is_expired(entry.created_at, now_secs, ttl_days) {
@@ -190,7 +257,7 @@ impl TranslationCache {
                     pending.push(LookupRequest { index, digest });
                 }
             }
-            ttl_days
+            (ttl_days, start_gen, start_clear_epoch)
         };
 
         if pending.is_empty() {
@@ -211,68 +278,118 @@ impl TranslationCache {
         let l2_hit_count = u64::try_from(l2_hits.len()).unwrap_or(u64::MAX);
         let miss_count = pending_len.saturating_sub(l2_hit_count);
 
-        {
+        let same_clear_epoch = {
             let mut l1 = self.lock_l1()?;
+            let can_promote = l1.config.enabled && l1.generation == start_gen;
+            let same_epoch = l1.clear_epoch == start_clear_epoch;
             for hit in l2_hits {
-                if l1.config.enabled {
+                if can_promote {
                     l1.insert(hit.digest, hit.translated.clone(), hit.created_at);
                 }
                 if let Some(slot) = results.get_mut(hit.index) {
                     *slot = Some(hit.translated);
                 }
             }
-        }
+            same_epoch
+        };
 
-        let total_hits = l1_hits.saturating_add(l2_hit_count);
-        if total_hits > 0 {
-            self.inner.hits.fetch_add(total_hits, Ordering::Relaxed);
-        }
-        if miss_count > 0 {
-            self.inner.misses.fetch_add(miss_count, Ordering::Relaxed);
+        if same_clear_epoch {
+            let total_hits = l1_hits.saturating_add(l2_hit_count);
+            if total_hits > 0 {
+                self.inner.hits.fetch_add(total_hits, Ordering::Relaxed);
+            }
+            if miss_count > 0 {
+                self.inner.misses.fetch_add(miss_count, Ordering::Relaxed);
+            }
         }
         Ok(results)
     }
 
-    /// Store multiple translations in L1 and commit them to L2 in a single transaction.
+    /// Store multiple translations by committing L2 first, then updating L1.
     pub async fn put_batch(&self, items: &[(&CacheKey, &str)]) -> Result<(), CacheError> {
         if items.is_empty() {
             return Ok(());
         }
+        let owned: Vec<(CacheKey, String)> = items
+            .iter()
+            .map(|(key, translated)| ((*key).clone(), (*translated).to_owned()))
+            .collect();
+        self.put_batch_owned(owned).await
+    }
+
+    /// Store multiple owned translations by committing L2 first, then updating L1.
+    ///
+    /// Prefer this over [`Self::put_batch`] when callers already own the keys and values
+    /// to avoid extra clones.
+    pub async fn put_batch_owned(
+        &self,
+        entries: Vec<(CacheKey, String)>,
+    ) -> Result<(), CacheError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         self.ensure_open()?;
 
-        let now_secs = self.inner.clock.now_secs();
-        let mut records = Vec::with_capacity(items.len());
-
-        let max_disk_entries = {
-            let mut l1 = self.lock_l1()?;
+        let (max_disk_entries, stage_l1, start_clear_epoch) = {
+            let l1 = self.lock_l1()?;
             if !l1.config.enabled {
                 return Ok(());
             }
-            for (key, translated) in items {
-                let digest = key.digest();
-                l1.insert(digest.clone(), (*translated).to_owned(), now_secs);
-                records.push(PutRecord {
-                    digest,
-                    provider_id: key.provider_id.clone(),
-                    source_lang: key.source_lang.clone(),
-                    target_lang: key.target_lang.clone(),
-                    mode: key.mode.clone(),
-                    translated: (*translated).to_owned(),
-                });
-            }
-            l1.config.max_disk_entries
+            (l1.config.max_disk_entries, l1.cap.is_some(), l1.clear_epoch)
         };
 
+        let now_secs = self.inner.clock.now_secs();
+        let mut records = Vec::with_capacity(entries.len());
+        let mut l1_staged = if stage_l1 {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
+
+        for (key, translated) in entries {
+            let digest = key.digest();
+            if stage_l1 {
+                l1_staged.push((digest.clone(), translated.clone()));
+            }
+            records.push(PutRecord {
+                digest,
+                provider_id: key.provider_id,
+                provider_fingerprint: key.provider_fingerprint,
+                source_lang: key.source_lang,
+                target_lang: key.target_lang,
+                mode: key.mode,
+                glossary_hash: key.glossary_hash,
+                translated,
+            });
+        }
+
+        // Commit L2 before updating L1 so SQLite failures or concurrent shutdown
+        // never leave uncommitted entries in memory.
         self.send_command(|reply| WorkerCommand::PutBatch {
             records,
             now_secs,
             max_disk_entries,
             reply,
         })
-        .await
+        .await?;
+
+        let mut l1 = self.lock_l1()?;
+        if !self.inner.closed.load(Ordering::Acquire)
+            && l1.config.enabled
+            && l1.clear_epoch == start_clear_epoch
+        {
+            l1.generation = l1.generation.wrapping_add(1);
+            for (digest, translated) in l1_staged {
+                l1.insert(digest, translated, now_secs);
+            }
+        }
+        Ok(())
     }
 
     /// Return current L1/L2 entry counts, hit/miss counters, history count, and DB size.
+    ///
+    /// Note that `memory_entries` reports the current L1 LRU occupancy and may include
+    /// expired entries that have not yet been accessed and lazily evicted.
     pub async fn stats(&self) -> Result<CacheStatsResponse, CacheError> {
         self.ensure_open()?;
         let disk = self
@@ -292,7 +409,12 @@ impl TranslationCache {
     /// Clear all cached translations from L1 and L2 and reset hit/miss counters.
     pub async fn clear(&self) -> Result<(), CacheError> {
         self.ensure_open()?;
-        self.lock_l1()?.cache.clear();
+        {
+            let mut l1 = self.lock_l1()?;
+            l1.cache.clear();
+            l1.generation = l1.generation.wrapping_add(1);
+            l1.clear_epoch = l1.clear_epoch.wrapping_add(1);
+        }
         self.inner.hits.store(0, Ordering::Relaxed);
         self.inner.misses.store(0, Ordering::Relaxed);
         self.send_command(|reply| WorkerCommand::ClearTranslations { reply })
@@ -300,23 +422,15 @@ impl TranslationCache {
     }
 
     /// Append a translation entry to persistent history and prune entries beyond `max_entries`.
-    pub async fn record_history(
-        &self,
-        source_text: &str,
-        translated_text: &str,
-        source_lang: &str,
-        target_lang: &str,
-        provider_id: &str,
-        max_entries: usize,
-    ) -> Result<(), CacheError> {
+    pub async fn record_history(&self, record: HistoryRecord) -> Result<(), CacheError> {
         self.ensure_open()?;
         let entry = HistoryInsert {
-            source_text: source_text.to_owned(),
-            translated_text: translated_text.to_owned(),
-            source_lang: source_lang.to_owned(),
-            target_lang: target_lang.to_owned(),
-            provider_id: provider_id.to_owned(),
-            max_entries,
+            source_text: record.source_text,
+            translated_text: record.translated_text,
+            source_lang: record.source_lang,
+            target_lang: record.target_lang,
+            provider_id: record.provider_id,
+            max_entries: record.max_entries,
             now_secs: self.inner.clock.now_secs(),
         };
         self.send_command(|reply| WorkerCommand::RecordHistory { entry, reply })
@@ -359,39 +473,57 @@ impl TranslationCache {
     }
 
     /// Flush the WAL checkpoint, stop the SQLite worker thread, and join it cleanly.
+    ///
+    /// Concurrent callers all wait until the checkpoint and worker join complete.
     pub async fn shutdown(&self) -> Result<(), CacheError> {
-        if self.inner.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
+        let mut first_err: Option<CacheError> = None;
+        let () = self
+            .inner
+            .shutdown_done
+            .get_or_init(|| async {
+                self.inner.closed.store(true, Ordering::Release);
 
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let send_result = self.inner.worker_tx.send(WorkerCommand::Shutdown {
-            reply: Some(reply_tx),
-        });
-        let checkpoint_result = if send_result.is_ok() {
-            reply_rx.await.map_err(|_| CacheError::WorkerClosed)?
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let send_result = self
+                    .inner
+                    .worker_tx
+                    .send(WorkerCommand::Shutdown {
+                        reply: Some(reply_tx),
+                    })
+                    .await;
+                let checkpoint_result = if send_result.is_ok() {
+                    reply_rx.await.unwrap_or(Err(CacheError::WorkerClosed))
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = checkpoint_result {
+                    first_err = Some(err);
+                }
+
+                let handle = self
+                    .inner
+                    .worker_handle
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(handle) = handle {
+                    let join_res = tokio::task::spawn_blocking(move || handle.join()).await;
+                    if !matches!(join_res, Ok(Ok(()))) && first_err.is_none() {
+                        first_err = Some(CacheError::WorkerPanicked);
+                    }
+                }
+            })
+            .await;
+
+        if let Some(err) = first_err {
+            Err(err)
         } else {
             Ok(())
-        };
-
-        let handle = self
-            .inner
-            .worker_handle
-            .lock()
-            .map_err(|_| CacheError::LockPoisoned)?
-            .take();
-        if let Some(handle) = handle {
-            tokio::task::spawn_blocking(move || handle.join())
-                .await
-                .map_err(|_| CacheError::WorkerPanicked)?
-                .map_err(|_| CacheError::WorkerPanicked)?;
         }
-
-        checkpoint_result
     }
 
     fn ensure_open(&self) -> Result<(), CacheError> {
-        if self.inner.closed.load(Ordering::Relaxed) {
+        if self.inner.closed.load(Ordering::Acquire) {
             Err(CacheError::WorkerClosed)
         } else {
             Ok(())
@@ -410,6 +542,7 @@ impl TranslationCache {
         self.inner
             .worker_tx
             .send(build(tx))
+            .await
             .map_err(|_| CacheError::WorkerClosed)?;
         rx.await.map_err(|_| CacheError::WorkerClosed)?
     }
@@ -468,7 +601,23 @@ mod tests {
     }
 
     fn key(text: &str) -> CacheKey {
-        CacheKey::new("google2", "en", "zh-CN", "hover", text)
+        CacheKey::new("google2", "en", "zh-CN", "standard", text)
+    }
+
+    fn history_record(
+        source: &str,
+        translated: &str,
+        provider: &str,
+        max_entries: usize,
+    ) -> HistoryRecord {
+        HistoryRecord {
+            source_text: source.to_owned(),
+            translated_text: translated.to_owned(),
+            source_lang: "en".to_owned(),
+            target_lang: "zh-CN".to_owned(),
+            provider_id: provider.to_owned(),
+            max_entries,
+        }
     }
 
     #[tokio::test]
@@ -529,9 +678,12 @@ mod tests {
         let cache =
             TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
                 .unwrap();
-        cache.put(&key("hello"), "你好").await.unwrap();
+        let k = key("hello")
+            .with_provider_fingerprint("fp-v1")
+            .with_glossary_hash("gh-1");
+        cache.put(&k, "你好").await.unwrap();
         cache
-            .record_history("hello", "你好", "en", "zh-CN", "google2", 10)
+            .record_history(history_record("hello", "你好", "google2", 10))
             .await
             .unwrap();
         cache.shutdown().await.unwrap();
@@ -549,7 +701,7 @@ mod tests {
             "L2 persisted entry"
         );
         assert_eq!(
-            reopened.get(&key("hello")).await.unwrap().as_deref(),
+            reopened.get(&k).await.unwrap().as_deref(),
             Some("你好"),
             "L2 hit should return persisted value"
         );
@@ -557,6 +709,16 @@ mod tests {
             reopened.stats().await.unwrap().memory_entries,
             1,
             "L2 hit promotes to L1"
+        );
+
+        // Changing fingerprint misses the cache cleanly.
+        let different_fp = key("hello")
+            .with_provider_fingerprint("fp-v2")
+            .with_glossary_hash("gh-1");
+        assert_eq!(
+            reopened.get(&different_fp).await.unwrap(),
+            None,
+            "changed provider fingerprint must miss"
         );
 
         let history = reopened.list_history(None, 10).await.unwrap();
@@ -571,7 +733,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttl_expiry_evicts_from_l1_and_l2() {
+    async fn schema_migrates_legacy_v0_and_rejects_future_version() {
+        let temp = TempDbPath::new("migrate");
+        if let Some(parent) = temp.path().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(temp.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE translations (
+                    cache_key TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    source_lang TEXT NOT NULL,
+                    target_lang TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    translated TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_accessed INTEGER NOT NULL
+                );
+                CREATE INDEX idx_translations_last_accessed ON translations(last_accessed);
+                INSERT INTO translations VALUES ('legacy-key', 'google2', 'en', 'zh-CN', 'standard', '旧值', 1000, 1000);",
+            )
+            .unwrap();
+        }
+
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 8,
+            max_disk_entries: 16,
+            ttl_days: 0,
+        };
+        let cache =
+            TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
+                .unwrap();
+        assert_eq!(
+            cache.stats().await.unwrap().disk_entries,
+            1,
+            "legacy row preserved across v0->v2 migration"
+        );
+        cache.put(&key("new"), "新值").await.unwrap();
+        cache.shutdown().await.unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(temp.path()).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 2, "schema should be migrated to v2");
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+
+        let err = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg)
+            .expect_err("future schema version must be rejected");
+        assert!(
+            matches!(err, CacheError::UnsupportedSchemaVersion(99)),
+            "expected UnsupportedSchemaVersion(99), got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_two_connections_share_wal_without_busy_failure() {
+        let temp = TempDbPath::new("wal-concurrent");
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 0,
+            max_disk_entries: 500,
+            ttl_days: 30,
+        };
+        let c1 = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
+            .unwrap();
+        let c2 =
+            TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg).unwrap();
+
+        let t1 = {
+            let c1 = c1.clone();
+            tokio::spawn(async move {
+                for i in 0..40_u32 {
+                    c1.put(&key(&format!("a-{i}")), &format!("A-{i}"))
+                        .await
+                        .unwrap();
+                    let _ = c1.get(&key(&format!("a-{i}"))).await.unwrap();
+                }
+            })
+        };
+        let t2 = {
+            let c2 = c2.clone();
+            tokio::spawn(async move {
+                for i in 0..40_u32 {
+                    c2.put(&key(&format!("b-{i}")), &format!("B-{i}"))
+                        .await
+                        .unwrap();
+                    let _ = c2.get(&key(&format!("b-{i}"))).await.unwrap();
+                }
+            })
+        };
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        assert_eq!(
+            c1.stats().await.unwrap().disk_entries,
+            80,
+            "both WAL connections should persist all writes"
+        );
+        c1.shutdown().await.unwrap();
+        c2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_and_future_clock_skew_evict_from_l1_and_l2() {
         let clock = Arc::new(MockClock::new(1_000_000));
         let cfg = CacheConfig {
             enabled: true,
@@ -598,11 +867,20 @@ mod tests {
             "expired at exact TTL boundary"
         );
 
+        // Far-future timestamp beyond MAX_FUTURE_CLOCK_SKEW_SECS should self-heal.
+        cache.put(&key("skewed"), "偏移").await.unwrap();
+        clock.advance(-1_000);
+        assert_eq!(
+            cache.get(&key("skewed")).await.unwrap(),
+            None,
+            "far-future skewed entry should expire"
+        );
+
         let stats = cache.stats().await.unwrap();
-        assert_eq!(stats.memory_entries, 0, "expired entry removed from L1");
-        assert_eq!(stats.disk_entries, 0, "expired entry deleted from L2");
+        assert_eq!(stats.memory_entries, 0, "expired entries removed from L1");
+        assert_eq!(stats.disk_entries, 0, "expired entries deleted from L2");
         assert_eq!(stats.hits, 1, "one hit before expiry");
-        assert_eq!(stats.misses, 1, "one miss after expiry");
+        assert_eq!(stats.misses, 2, "two misses after expiry/skew");
 
         cache.shutdown().await.unwrap();
     }
@@ -681,10 +959,10 @@ mod tests {
         let batch_one = key("batch-1");
         let batch_two = key("batch-2");
         cache
-            .put_batch(&[
-                (&k_l1, "来自L1"),
-                (&batch_one, "批量1"),
-                (&batch_two, "批量2"),
+            .put_batch_owned(vec![
+                (k_l1.clone(), "来自L1".to_owned()),
+                (batch_one.clone(), "批量1".to_owned()),
+                (batch_two.clone(), "批量2".to_owned()),
             ])
             .await
             .unwrap();
@@ -718,7 +996,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_record_prune_search_and_clear() {
+    async fn history_record_prune_literal_wildcard_search_and_clear() {
         let clock = Arc::new(MockClock::new(500));
         let clock_dyn: Arc<dyn Clock> = Arc::<MockClock>::clone(&clock);
         let cache = TranslationCache::open_with_clock(
@@ -729,32 +1007,37 @@ mod tests {
         .unwrap();
 
         cache
-            .record_history("First alpha", "第一个阿尔法", "en", "zh-CN", "google2", 3)
+            .record_history(history_record("First alpha", "第一个阿尔法", "google2", 4))
             .await
             .unwrap();
         clock.advance(1);
         cache
-            .record_history("Second Beta", "第二个贝塔", "en", "zh-CN", "bing", 3)
+            .record_history(history_record("Second Beta", "第二个贝塔", "bing", 4))
             .await
             .unwrap();
         clock.advance(1);
         cache
-            .record_history("Third GAMMA", "第三个伽马", "en", "zh-CN", "google2", 3)
+            .record_history(history_record("Third GAMMA", "第三个伽马", "google2", 4))
             .await
             .unwrap();
         clock.advance(1);
         cache
-            .record_history("Fourth beta extra", "第四个", "en", "zh-CN", "google2", 3)
+            .record_history(history_record("100% done_ok \\path", "完成", "google2", 4))
+            .await
+            .unwrap();
+        clock.advance(1);
+        cache
+            .record_history(history_record("Fourth beta extra", "第四个", "google2", 4))
             .await
             .unwrap();
 
         let all = cache.list_history(None, 10).await.unwrap();
-        assert_eq!(all.len(), 3, "history should prune to max_entries=3");
+        assert_eq!(all.len(), 4, "history should prune to max_entries=4");
         assert_eq!(
             all[0].source_text, "Fourth beta extra",
             "newest entry first"
         );
-        assert_eq!(all[2].source_text, "Second Beta", "oldest entry was pruned");
+        assert_eq!(all[3].source_text, "Second Beta", "oldest entry was pruned");
 
         let by_source = cache.list_history(Some("BETA"), 10).await.unwrap();
         assert_eq!(
@@ -773,6 +1056,13 @@ mod tests {
             by_target[0].source_text, "Third GAMMA",
             "matched expected row"
         );
+
+        let by_percent = cache.list_history(Some("%"), 10).await.unwrap();
+        assert_eq!(by_percent.len(), 1, "`%` must match literally");
+        let by_underscore = cache.list_history(Some("_"), 10).await.unwrap();
+        assert_eq!(by_underscore.len(), 1, "`_` must match literally");
+        let by_backslash = cache.list_history(Some("\\"), 10).await.unwrap();
+        assert_eq!(by_backslash.len(), 1, "`\\` must match literally");
 
         let limited = cache.list_history(None, 1).await.unwrap();
         assert_eq!(limited.len(), 1, "limit should cap returned entries");
@@ -806,7 +1096,7 @@ mod tests {
             "expected miss"
         );
         cache
-            .record_history("hello", "你好", "en", "zh-CN", "google2", 10)
+            .record_history(history_record("hello", "你好", "google2", 10))
             .await
             .unwrap();
 
@@ -886,7 +1176,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_multi_task_reads_and_writes() {
+    async fn concurrent_get_put_clear_never_resurrects_stale_l1() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
+        let k = key("hot");
+        cache.put(&k, "v0").await.unwrap();
+
+        let mut handles = Vec::new();
+        for task in 0..6_u32 {
+            let cache = cache.clone();
+            let k = k.clone();
+            handles.push(tokio::spawn(async move {
+                for step in 0..30_u32 {
+                    match (task + step) % 3 {
+                        0 => {
+                            let _ = cache.get_batch(std::slice::from_ref(&k)).await.unwrap();
+                        }
+                        1 => {
+                            cache.put(&k, &format!("v-{task}-{step}")).await.unwrap();
+                        }
+                        _ => {
+                            cache.clear().await.unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        cache.clear().await.unwrap();
+        let stats = cache.stats().await.unwrap();
+        assert_eq!(stats.memory_entries, 0, "L1 empty after final clear");
+        assert_eq!(stats.disk_entries, 0, "L2 empty after final clear");
+        assert_eq!(stats.hits, 0, "hits zero after final clear");
+        assert_eq!(stats.misses, 0, "misses zero after final clear");
+        cache.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_task_reads_writes_and_shutdown() {
         let cache = TranslationCache::open(
             CacheBackend::InMemory,
             CacheConfig {
@@ -907,8 +1236,8 @@ mod tests {
                         "google2",
                         "en",
                         "zh-CN",
-                        "viewport",
-                        format!("t{task_id}-i{item}"),
+                        "standard",
+                        &format!("t{task_id}-i{item}"),
                     );
                     let val = format!("v{task_id}-{item}");
                     cache.put(&k, &val).await.unwrap();
@@ -934,10 +1263,15 @@ mod tests {
         assert_eq!(stats.hits, 200, "all 200 read-after-write checks hit");
         assert_eq!(stats.misses, 0, "no unexpected misses");
 
-        cache.shutdown().await.unwrap();
+        // Concurrent shutdown callers must both wait cleanly and succeed.
+        let s1 = cache.clone();
+        let s2 = cache.clone();
+        let (r1, r2) = tokio::join!(s1.shutdown(), s2.shutdown());
+        assert!(r1.is_ok(), "first shutdown succeeds: {r1:?}");
+        assert!(r2.is_ok(), "concurrent second shutdown succeeds: {r2:?}");
         assert!(
             cache.shutdown().await.is_ok(),
-            "double shutdown is idempotent"
+            "subsequent shutdown is idempotent"
         );
         assert!(
             matches!(
@@ -945,6 +1279,24 @@ mod tests {
                 Err(CacheError::WorkerClosed)
             ),
             "operations after shutdown return WorkerClosed"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_after_shutdown_does_not_pollute_l1() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
+        cache.shutdown().await.unwrap();
+        assert!(
+            matches!(
+                cache.put(&key("ghost"), "幽灵").await,
+                Err(CacheError::WorkerClosed)
+            ),
+            "put after shutdown must fail"
+        );
+        assert_eq!(
+            cache.lock_l1().unwrap().cache.len(),
+            0,
+            "failed put must not insert into L1"
         );
     }
 }

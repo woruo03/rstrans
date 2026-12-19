@@ -3,12 +3,13 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstrans_protocol::config::{CircuitBreakerConfig, ProviderType};
 use rstrans_protocol::types::{CircuitBreakerStateKind, ProviderStatus};
 
 pub use crate::error::TripReason;
+use crate::error::ceil_secs;
 
 /// Injectable monotonic clock abstraction enabling deterministic unit tests.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -107,6 +108,7 @@ struct CircuitInner {
     state: CircuitState,
     config: CircuitBreakerConfig,
     clock: Arc<dyn Clock>,
+    epoch: u64,
     probe_token: u64,
     last_error: Option<String>,
 }
@@ -152,6 +154,7 @@ impl CircuitInner {
 
     fn apply_success(&mut self) -> Transition {
         let prev = self.state.kind();
+        self.epoch = self.epoch.wrapping_add(1);
         self.probe_token = self.probe_token.wrapping_add(1);
         self.state = CircuitState::Closed {
             consecutive_failures: 0,
@@ -169,7 +172,15 @@ impl CircuitInner {
         reason: TripReason,
         retry_after: Option<Duration>,
         error_msg: Option<String>,
+        expected_epoch: Option<u64>,
     ) -> Transition {
+        // Ignore failures originating from a request started before the breaker tripped or reset.
+        if let Some(ep) = expected_epoch
+            && ep != self.epoch
+        {
+            return Transition::Unchanged;
+        }
+
         if let Some(msg) = error_msg {
             self.last_error = Some(msg);
         }
@@ -183,6 +194,7 @@ impl CircuitInner {
                 consecutive_failures,
             } => {
                 if reason.trips_immediately() {
+                    self.epoch = self.epoch.wrapping_add(1);
                     let cooldown = self.compute_cooldown(reason, 0, retry_after);
                     CircuitState::Open {
                         opened_at: now,
@@ -194,6 +206,7 @@ impl CircuitInner {
                     let next_failures = consecutive_failures.saturating_add(1);
                     let threshold = self.config.failure_threshold.max(1);
                     if next_failures >= threshold {
+                        self.epoch = self.epoch.wrapping_add(1);
                         let cooldown = self.compute_cooldown(reason, 0, retry_after);
                         CircuitState::Open {
                             opened_at: now,
@@ -211,7 +224,8 @@ impl CircuitInner {
             CircuitState::Open {
                 consecutive_trips, ..
             } => {
-                // Another failure while already open extends the cooldown window.
+                // Explicit failure while already open extends the cooldown window.
+                self.epoch = self.epoch.wrapping_add(1);
                 let cooldown = self.compute_cooldown(reason, *consecutive_trips, retry_after);
                 CircuitState::Open {
                     opened_at: now,
@@ -224,6 +238,7 @@ impl CircuitInner {
                 consecutive_trips, ..
             } => {
                 // Any failure during a HalfOpen probe immediately trips back to Open.
+                self.epoch = self.epoch.wrapping_add(1);
                 let cooldown = self.compute_cooldown(reason, *consecutive_trips, retry_after);
                 CircuitState::Open {
                     opened_at: now,
@@ -267,8 +282,11 @@ impl CircuitInner {
 /// Permit returned by [`CircuitBreaker::acquire`].
 #[derive(Debug)]
 pub enum AcquirePermit {
-    /// Breaker is `Closed`; normal concurrent execution is permitted.
-    Normal,
+    /// Breaker is `Closed`; carries the acquisition `epoch` so stale failures never re-escalate.
+    Normal {
+        /// Breaker epoch captured when this permit was issued.
+        epoch: u64,
+    },
     /// Breaker is `HalfOpen`; this caller owns the exclusive probe slot.
     Probe(ProbeGuard),
 }
@@ -277,7 +295,7 @@ impl AcquirePermit {
     /// Record a successful call, consuming this permit so any `ProbeGuard` is cleanly resolved.
     pub fn record_success(self, breaker: &CircuitBreaker) -> Transition {
         match self {
-            Self::Normal => breaker.record_success(),
+            Self::Normal { epoch } => breaker.record_success_with_epoch(epoch),
             Self::Probe(guard) => guard.record_success(),
         }
     }
@@ -291,7 +309,9 @@ impl AcquirePermit {
         error_msg: Option<String>,
     ) -> Transition {
         match self {
-            Self::Normal => breaker.record_failure_inner(reason, retry_after, error_msg),
+            Self::Normal { epoch } => {
+                breaker.record_failure_inner(reason, retry_after, error_msg, Some(epoch))
+            }
             Self::Probe(guard) => guard.record_failure(reason, retry_after, error_msg),
         }
     }
@@ -311,13 +331,20 @@ pub struct ProbeGuard {
 
 impl ProbeGuard {
     /// Resolve this probe as successful, transitioning the breaker to `Closed`.
+    ///
+    /// Returns [`Transition::Unchanged`] if the breaker has already transitioned or been reset.
     pub fn record_success(mut self) -> Transition {
         self.resolved = true;
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
+        if inner.probe_token != self.token {
+            return Transition::Unchanged;
+        }
         inner.apply_success()
     }
 
     /// Resolve this probe as failed, immediately tripping the breaker back to `Open`.
+    ///
+    /// Returns [`Transition::Unchanged`] if the breaker has already transitioned or been reset.
     pub fn record_failure(
         mut self,
         reason: TripReason,
@@ -325,8 +352,11 @@ impl ProbeGuard {
         error_msg: Option<String>,
     ) -> Transition {
         self.resolved = true;
-        let mut inner = lock_unpoisoned(&self.inner);
-        inner.apply_failure(reason, retry_after, error_msg)
+        let mut inner = lock_circuit(&self.inner);
+        if inner.probe_token != self.token {
+            return Transition::Unchanged;
+        }
+        inner.apply_failure(reason, retry_after, error_msg, None)
     }
 }
 
@@ -335,7 +365,7 @@ impl Drop for ProbeGuard {
         if self.resolved {
             return;
         }
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
         if inner.probe_token != self.token {
             return;
         }
@@ -369,6 +399,7 @@ impl CircuitBreaker {
                 },
                 config,
                 clock,
+                epoch: 0,
                 probe_token: 0,
                 last_error: None,
             })),
@@ -380,11 +411,11 @@ impl CircuitBreaker {
     /// Returns `Err(retry_after_secs)` when `Open` (still cooling down) or when `HalfOpen`
     /// already has a probe request in flight.
     pub fn acquire(&self) -> Result<AcquirePermit, u64> {
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
         let now = inner.clock.now();
 
         match inner.state {
-            CircuitState::Closed { .. } => Ok(AcquirePermit::Normal),
+            CircuitState::Closed { .. } => Ok(AcquirePermit::Normal { epoch: inner.epoch }),
             CircuitState::Open {
                 opened_at,
                 cooldown,
@@ -437,13 +468,21 @@ impl CircuitBreaker {
 
     /// Record a successful call, resetting the breaker to `Closed`.
     pub fn record_success(&self) -> Transition {
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
+        inner.apply_success()
+    }
+
+    fn record_success_with_epoch(&self, epoch: u64) -> Transition {
+        let mut inner = lock_circuit(&self.inner);
+        if inner.epoch != epoch {
+            return Transition::Unchanged;
+        }
         inner.apply_success()
     }
 
     /// Record a failed call with the classified [`TripReason`] and optional `Retry-After`.
     pub fn record_failure(&self, reason: TripReason, retry_after: Option<Duration>) -> Transition {
-        self.record_failure_inner(reason, retry_after, None)
+        self.record_failure_inner(reason, retry_after, None, None)
     }
 
     /// Record a failed call and store a human-readable diagnostic message for status output.
@@ -453,7 +492,7 @@ impl CircuitBreaker {
         retry_after: Option<Duration>,
         message: String,
     ) -> Transition {
-        self.record_failure_inner(reason, retry_after, Some(message))
+        self.record_failure_inner(reason, retry_after, Some(message), None)
     }
 
     fn record_failure_inner(
@@ -461,38 +500,39 @@ impl CircuitBreaker {
         reason: TripReason,
         retry_after: Option<Duration>,
         error_msg: Option<String>,
+        expected_epoch: Option<u64>,
     ) -> Transition {
-        let mut inner = lock_unpoisoned(&self.inner);
-        inner.apply_failure(reason, retry_after, error_msg)
+        let mut inner = lock_circuit(&self.inner);
+        inner.apply_failure(reason, retry_after, error_msg, expected_epoch)
     }
 
     /// Reset the breaker to a clean `Closed` state.
     pub fn reset(&self) -> Transition {
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
         inner.apply_success()
     }
 
     /// Update the breaker's threshold/cooldown configuration in place without losing state.
     pub fn update_config(&self, config: CircuitBreakerConfig) {
-        let mut inner = lock_unpoisoned(&self.inner);
+        let mut inner = lock_circuit(&self.inner);
         inner.config = config;
     }
 
     /// Return the current state kind.
     pub fn state_kind(&self) -> CircuitBreakerStateKind {
-        let inner = lock_unpoisoned(&self.inner);
+        let inner = lock_circuit(&self.inner);
         inner.state.kind()
     }
 
     /// Return a snapshot of the full internal [`CircuitState`].
     pub fn state_snapshot(&self) -> CircuitState {
-        let inner = lock_unpoisoned(&self.inner);
+        let inner = lock_circuit(&self.inner);
         inner.state.clone()
     }
 
     /// Return seconds remaining until the next probe attempt if currently cooling down.
     pub fn retry_after_secs(&self) -> Option<u64> {
-        let inner = lock_unpoisoned(&self.inner);
+        let inner = lock_circuit(&self.inner);
         inner.remaining_open_secs()
     }
 
@@ -503,7 +543,7 @@ impl CircuitBreaker {
         provider_type: ProviderType,
         enabled: ProviderEnabled,
     ) -> ProviderStatus {
-        let inner = lock_unpoisoned(&self.inner);
+        let inner = lock_circuit(&self.inner);
         let (state, retry_after_secs) = match &inner.state {
             CircuitState::Open { .. } => {
                 if let Some(secs) = inner.remaining_open_secs() {
@@ -547,31 +587,138 @@ impl CircuitBreaker {
     }
 }
 
-/// Parse an HTTP `Retry-After` header value expressed as integer seconds.
+/// Parse an HTTP `Retry-After` header value as either integer delay-seconds or an
+/// RFC 9110 HTTP-date (IMF-fixdate, RFC 850, or asctime).
 ///
-/// Negative, zero, empty, or non-numeric values return `None`.
+/// Negative, zero, past, empty, or unparseable values return `None`.
 pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
+    parse_retry_after_at(header_value, SystemTime::now())
+}
+
+/// Parse `Retry-After` relative to an explicit `now` timestamp (useful for deterministic tests).
+pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = header_value.trim();
-    let secs = trimmed.parse::<u64>().ok()?;
-    if secs == 0 {
-        None
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    let target = parse_http_date(trimmed)?;
+    let delta = target.duration_since(now).ok()?;
+    let secs = ceil_secs(delta);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let (day_str, month_str, year_str, time_str) = match parts.as_slice() {
+        // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+        [_wkday, day, month, year, time, tz] if tz.eq_ignore_ascii_case("GMT") => {
+            (*day, *month, *year, *time)
+        }
+        // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+        [_wkday, date, time, tz] if tz.eq_ignore_ascii_case("GMT") => {
+            let mut segs = date.split('-');
+            let day = segs.next()?;
+            let month = segs.next()?;
+            let year = segs.next()?;
+            if segs.next().is_some() {
+                return None;
+            }
+            (day, month, year, *time)
+        }
+        // ANSI C asctime: "Sun Nov  6 08:49:37 1994"
+        [_wkday, month, day, time, year] => (*day, *month, *year, *time),
+        _ => return None,
+    };
+
+    let day = day_str.parse::<u32>().ok()?;
+    let month = parse_month_abbrev(month_str)?;
+    let raw_year = year_str.parse::<i64>().ok()?;
+    let year = if year_str.len() == 2 {
+        if raw_year < 70 {
+            2000 + raw_year
+        } else {
+            1900 + raw_year
+        }
     } else {
-        Some(Duration::from_secs(secs))
+        raw_year
+    };
+
+    let mut t = time_str.split(':');
+    let hour = t.next()?.parse::<u64>().ok()?;
+    let minute = t.next()?.parse::<u64>().ok()?;
+    let second = t.next()?.parse::<u64>().ok()?;
+    if t.next().is_some() || !(1..=31).contains(&day) || hour >= 24 || minute >= 60 || second >= 60
+    {
+        return None;
+    }
+
+    let max_day = days_in_month(year, month);
+    if day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    Some(UNIX_EPOCH + Duration::from_secs(total_secs))
+}
+
+fn parse_month_abbrev(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn ceil_secs(duration: Duration) -> u64 {
-    if duration.subsec_nanos() > 0 {
-        duration.as_secs().saturating_add(1)
-    } else {
-        duration.as_secs()
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
+}
+
+/// Howard Hinnant's civil-from-days inverse returning days since 1970-01-01 (rejects pre-epoch).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<u64> {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y = if m <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok()
+}
+
+fn lock_circuit<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().expect("circuit breaker lock poisoned")
 }
 
 /// Convert `u64` to `f64` using lossless 32-bit halves to satisfy `as_conversions`.

@@ -21,7 +21,7 @@ fn tokenize_words(phrase: &str) -> Vec<String> {
     let mut current = String::new();
 
     for ch in phrase.chars() {
-        if ch.is_ascii_alphanumeric() {
+        if ch.is_alphanumeric() {
             current.push(ch);
         } else if !current.is_empty() {
             raw_tokens.push(std::mem::take(&mut current));
@@ -68,28 +68,27 @@ fn split_camel_token(token: &str, out: &mut Vec<String>) {
     out.push(tail.to_ascii_lowercase());
 }
 
-fn strip_stop_words(words: Vec<String>) -> Vec<String> {
-    let filtered: Vec<String> = words
-        .iter()
-        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
-        .cloned()
-        .collect();
-    if filtered.is_empty() { words } else { filtered }
+fn strip_stop_words(mut words: Vec<String>) -> Vec<String> {
+    if words.iter().all(|w| STOP_WORDS.contains(&w.as_str())) {
+        return words;
+    }
+    words.retain(|w| !STOP_WORDS.contains(&w.as_str()));
+    words
 }
 
-fn capitalize(word: &str) -> String {
+fn capitalize_into(out: &mut String, word: &str) {
     let mut chars = word.chars();
     let Some(first) = chars.next() else {
-        return String::new();
+        return;
     };
-    let mut out = String::with_capacity(word.len());
-    out.push(first.to_ascii_uppercase());
+    for ch in first.to_uppercase() {
+        out.push(ch);
+    }
     out.push_str(chars.as_str());
-    out
 }
 
 /// Format lowercase `words` according to `style`.
-pub fn format_words(words: &[String], style: NamingStyle) -> String {
+pub fn format_words<S: AsRef<str>>(words: &[S], style: NamingStyle) -> String {
     if words.is_empty() {
         return String::new();
     }
@@ -98,10 +97,11 @@ pub fn format_words(words: &[String], style: NamingStyle) -> String {
         NamingStyle::CamelCase => {
             let mut out = String::new();
             for (idx, word) in words.iter().enumerate() {
+                let w = word.as_ref();
                 if idx == 0 {
-                    out.push_str(word);
+                    out.push_str(w);
                 } else {
-                    out.push_str(&capitalize(word));
+                    capitalize_into(&mut out, w);
                 }
             }
             out
@@ -109,18 +109,38 @@ pub fn format_words(words: &[String], style: NamingStyle) -> String {
         NamingStyle::PascalCase => {
             let mut out = String::new();
             for word in words {
-                out.push_str(&capitalize(word));
+                capitalize_into(&mut out, word.as_ref());
             }
             out
         }
-        NamingStyle::SnakeCase => words.join("_"),
-        NamingStyle::ScreamingSnakeCase => words
-            .iter()
-            .map(|w| w.to_ascii_uppercase())
-            .collect::<Vec<_>>()
-            .join("_"),
-        NamingStyle::KebabCase => words.join("-"),
+        NamingStyle::SnakeCase => join_words(words, '_'),
+        NamingStyle::ScreamingSnakeCase => {
+            let mut out = String::new();
+            for (idx, word) in words.iter().enumerate() {
+                if idx > 0 {
+                    out.push('_');
+                }
+                for ch in word.as_ref().chars() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                }
+            }
+            out
+        }
+        NamingStyle::KebabCase => join_words(words, '-'),
     }
+}
+
+fn join_words<S: AsRef<str>>(words: &[S], sep: char) -> String {
+    let mut out = String::new();
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            out.push(sep);
+        }
+        out.push_str(word.as_ref());
+    }
+    out
 }
 
 /// Generate deduplicated [`VarNameCandidate`]s from an English `phrase` for `styles`.

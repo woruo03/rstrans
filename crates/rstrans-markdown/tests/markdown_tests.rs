@@ -378,14 +378,12 @@ fn incremental_diff_and_render_response_only_translate_changed_blocks() {
     let mut translated_map = HashMap::new();
     translated_map.insert(blocks_v2[1].hash.clone(), vec!["第一段已更新。".to_owned()]);
 
-    let (response, unchanged_count, changed_count) = build_render_response(
+    let response = build_render_response(
         &blocks_v2,
         &known_hashes,
         &translated_map,
         MarkdownViewMode::Bilingual,
     );
-    assert_eq!(unchanged_count, 2, "expected 2 unchanged blocks");
-    assert_eq!(changed_count, 1, "expected 1 changed block");
     assert_eq!(response.block_order.len(), 3, "block_order length mismatch");
     assert_eq!(response.patches.len(), 3, "patches length mismatch");
     assert!(
@@ -411,7 +409,7 @@ fn incremental_diff_and_render_response_only_translate_changed_blocks() {
 }
 
 #[test]
-fn bilingual_and_replace_modes_emit_data_attributes() {
+fn bilingual_and_replace_modes_emit_hash_wrapper_without_stale_line_attrs() {
     let doc = "Hello world\n";
     let blocks = parse_markdown(doc);
     let block = &blocks[0];
@@ -419,12 +417,16 @@ fn bilingual_and_replace_modes_emit_data_attributes() {
 
     let bilingual = render_block_html(block, &tr, MarkdownViewMode::Bilingual);
     let expected_attrs = format!(
-        "data-source-line=\"{}\" data-end-line=\"{}\" data-block-hash=\"{}\"",
-        block.start_line, block.end_line, block.hash
+        "class=\"rst-block-paragraph\" data-block-hash=\"{}\"",
+        block.hash
     );
     assert!(
         bilingual.contains(&expected_attrs),
-        "missing data attributes in bilingual html: {bilingual}"
+        "missing hash wrapper attrs in bilingual html: {bilingual}"
+    );
+    assert!(
+        !bilingual.contains("data-source-line=") && !bilingual.contains("class=\"rst-block "),
+        "inner html must not duplicate .rst-block or bake stale line attrs: {bilingual}"
     );
     assert!(
         bilingual.contains("<div class=\"rst-orig\"><p>Hello world</p></div>"),
@@ -526,5 +528,206 @@ fn currency_and_tilde_code_fences_are_not_masked_as_math() {
     assert!(
         code_html.contains("$HOME") && code_html.contains("$USER"),
         "shell variables preserved in tilde fence: {code_html}"
+    );
+}
+
+#[test]
+fn fences_indented_code_and_blockquote_tildes_never_leak_math_sentinels() {
+    let doc = "\
+```bash
+echo \"```\"
+echo $a$ and $b$
+````
+
+> ~~~bash
+> echo $x$ and $y$
+> ~~~
+
+- Item
+
+      echo $z$
+";
+    let blocks = parse_markdown(doc);
+    for block in &blocks {
+        let html = render_block_html(block, &[], MarkdownViewMode::Replace);
+        assert!(
+            !html.contains('\u{E000}') && !html.contains("RSTMATH"),
+            "math sentinel leaked into html: {html}"
+        );
+    }
+    let fence_html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        fence_html.contains("$a$") && fence_html.contains("$b$"),
+        "3-open/4-close fence with embedded backticks must preserve $vars verbatim: {fence_html}"
+    );
+    let bq_html = render_block_html(&blocks[1], &[], MarkdownViewMode::Replace);
+    assert!(
+        bq_html.contains("$x$") && bq_html.contains("$y$"),
+        "tilde fence inside blockquote must preserve $vars verbatim: {bq_html}"
+    );
+    let list_html = render_block_html(&blocks[2], &[], MarkdownViewMode::Replace);
+    assert!(
+        list_html.contains("$z$"),
+        "indented code block inside list must preserve $z$ verbatim: {list_html}"
+    );
+}
+
+#[test]
+fn dollar_signs_in_link_urls_do_not_corrupt_links_or_leak_sentinels() {
+    let doc = "See [first](https://x.com?q=$foo) and [second](https://y.com?q=$bar) plus [pair](https://z.com/$a$b).";
+    let blocks = parse_markdown(doc);
+    assert_eq!(blocks.len(), 1, "expected single paragraph");
+    let html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        !html.contains('\u{E000}') && !html.contains("RSTMATH"),
+        "sentinel leaked into link html: {html}"
+    );
+    assert!(
+        html.contains("href=\"https://x.com?q=$foo\"")
+            && html.contains("href=\"https://y.com?q=$bar\"")
+            && html.contains("href=\"https://z.com/$a$b\""),
+        "all three links with $ in URL must stay intact: {html}"
+    );
+}
+
+#[test]
+fn allowlist_blocks_dangerous_and_custom_schemes() {
+    let doc = "\
+[cmd](command:workbench.action.terminal.new) \
+[file](file:///etc/passwd) \
+[vsc](vscode://ms-vscode.foo) \
+[proto](//evil.example/x) \
+[nb](ja\u{00A0}vascript:alert(1)) \
+[mail](mailto:hi@example.com) \
+![mailimg](mailto:hi@example.com) \
+[rel](./guide.md?a=1) \
+[frag](#section-1) \
+[ok](https://example.com/ok)";
+    let blocks = parse_markdown(doc);
+    let html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    for forbidden in [
+        "href=\"command:",
+        "href=\"file:",
+        "href=\"vscode:",
+        "href=\"//evil.example",
+        "href=\"javascript:",
+        "src=\"mailto:",
+    ] {
+        assert!(
+            !html.to_ascii_lowercase().contains(forbidden),
+            "forbidden scheme `{forbidden}` slipped into html: {html}"
+        );
+    }
+    for allowed in [
+        "href=\"mailto:hi@example.com\"",
+        "href=\"./guide.md?a=1\"",
+        "href=\"#section-1\"",
+        "href=\"https://example.com/ok\"",
+    ] {
+        assert!(
+            html.contains(allowed),
+            "allowed URL `{allowed}` missing from html: {html}"
+        );
+    }
+}
+
+#[test]
+fn escaped_closing_double_dollar_is_not_math_block() {
+    let doc = "$$a\\$$\n\n$$a\\\\$$\n";
+    let blocks = parse_markdown(doc);
+    assert_eq!(blocks.len(), 2, "expected two blocks");
+    assert_eq!(
+        blocks[0].kind,
+        BlockKind::Paragraph,
+        "escaped closing \\$$ must remain a paragraph"
+    );
+    assert_eq!(
+        blocks[1].kind,
+        BlockKind::MathBlock,
+        "even preceding backslashes before $$ must be a MathBlock"
+    );
+}
+
+#[test]
+fn nested_image_inside_alt_text_closes_outer_image_at_depth_zero() {
+    let doc = "![outer ![inner](https://example.com/b.png) tail](https://example.com/a.png)\n";
+    let blocks = parse_markdown(doc);
+    let html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        html.contains("<img src=\"https://example.com/a.png\" alt=\"outer inner tail\" />"),
+        "nested image must not close outer image early: {html}"
+    );
+    assert_eq!(
+        html.matches("<img ").count(),
+        1,
+        "expected exactly one outer img tag: {html}"
+    );
+}
+
+#[test]
+fn reference_style_links_resolve_and_invalidate_hash_on_def_change() {
+    let doc_v1 = "Read [the docs][docs] now.\n\n[docs]: https://example.com/v1 \"Docs\"\n";
+    let doc_v2 = "Read [the docs][docs] now.\n\n[docs]: https://example.com/v2 \"Docs\"\n";
+    let blocks_v1 = parse_markdown(doc_v1);
+    let blocks_v2 = parse_markdown(doc_v2);
+    assert_eq!(blocks_v1.len(), 1, "ref def itself emits no block");
+    assert_ne!(
+        blocks_v1[0].hash, blocks_v2[0].hash,
+        "updating a referenced link definition must invalidate block hash"
+    );
+    assert!(
+        blocks_v1[0]
+            .translatable_segments
+            .iter()
+            .all(|s| !s.contains("[docs]")),
+        "reference label must not leak into translatable segments: {:?}",
+        blocks_v1[0].translatable_segments
+    );
+    let html = render_block_html(
+        &blocks_v1[0],
+        &["阅读".to_owned(), "文档".to_owned(), "现在。".to_owned()],
+        MarkdownViewMode::Replace,
+    );
+    assert!(
+        html.contains(
+            "<a href=\"https://example.com/v1\" rel=\"noopener noreferrer\" title=\"Docs\">文档</a>"
+        ),
+        "reference link must resolve with title and translated text: {html}"
+    );
+}
+
+#[test]
+fn duplicate_and_reordered_blocks_and_footnote_kind() {
+    let doc = "Alpha\n\n---\n\nAlpha\n\n[^1]: Footnote body.\n";
+    let blocks = parse_markdown(doc);
+    assert_eq!(blocks.len(), 4, "expected 4 top-level blocks");
+    assert_eq!(
+        blocks[0].hash, blocks[2].hash,
+        "duplicate blocks share content hash"
+    );
+    assert_eq!(
+        blocks[3].kind,
+        BlockKind::Footnote,
+        "footnote definition should use BlockKind::Footnote"
+    );
+
+    let items = collect_translatable_items(&blocks, &[]);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.block_hash == blocks[0].hash)
+            .count(),
+        1,
+        "duplicate changed blocks must be deduplicated for translation"
+    );
+
+    let known = vec![blocks[2].hash.clone(), blocks[1].hash.clone()];
+    let diff = diff_blocks(&blocks, &known);
+    assert_eq!(diff.unchanged.len(), 3, "both Alpha and --- match set");
+    assert_eq!(diff.changed.len(), 1, "only footnote is new");
+    assert_eq!(
+        diff.changed[0].kind,
+        BlockKind::Footnote,
+        "footnote changed"
     );
 }

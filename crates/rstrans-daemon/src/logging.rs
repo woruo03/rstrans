@@ -1,4 +1,4 @@
-//! Stderr-only tracing initialization and optional `rstrans/log` notification forwarding.
+//! Stderr-only tracing initialization and bounded `rstrans/log` notification forwarding.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,11 +14,14 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
-/// Shared handle allowing the tracing layer to forward log events over the
-/// serialized NDJSON stdout channel once the writer task has started.
+/// Shared handle allowing the tracing layer to forward log events over a bounded
+/// NDJSON stdout channel once the writer task has started.
+///
+/// Under backpressure, excess `rstrans/log` notifications are dropped via
+/// `try_send` so responses are never stalled and memory remains bounded.
 #[derive(Debug, Default)]
 pub(crate) struct LogSink {
-    tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    tx: Mutex<Option<mpsc::Sender<String>>>,
 }
 
 impl LogSink {
@@ -26,27 +29,30 @@ impl LogSink {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<String>) {
-        if let Ok(mut guard) = self.tx.lock() {
-            *guard = Some(tx);
-        }
+    pub(crate) fn attach(&self, tx: mpsc::Sender<String>) {
+        let mut guard = self.tx.lock().expect("log sink mutex poisoned");
+        *guard = Some(tx);
     }
 
     pub(crate) fn detach(&self) {
-        if let Ok(mut guard) = self.tx.lock() {
-            *guard = None;
-        }
+        let mut guard = self.tx.lock().expect("log sink mutex poisoned");
+        *guard = None;
     }
 
     fn emit(&self, notification: &LogNotification) {
-        let sender = self.tx.lock().ok().and_then(|guard| guard.clone());
+        let sender = self
+            .tx
+            .lock()
+            .expect("log sink mutex poisoned")
+            .as_ref()
+            .cloned();
         let Some(tx) = sender else {
             return;
         };
         if let Ok(envelope) = RpcNotification::try_new(methods::LOG, notification)
             && let Ok(line) = serde_json::to_string(&envelope)
         {
-            let _ = tx.send(line);
+            let _ = tx.try_send(line);
         }
     }
 }
@@ -135,6 +141,9 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for NotificationLayer {
 }
 
 /// Handle allowing runtime updates to both stderr `EnvFilter` and `rstrans/log` forwarding threshold.
+///
+/// Startup respects `RUST_LOG` if present; subsequent calls to [`LogController::set_level`]
+/// replace the active filter directive with the configured `logging.level`.
 pub(crate) struct LogController {
     reload_handle: Option<reload::Handle<EnvFilter, Registry>>,
     min_level: Arc<AtomicU8>,
@@ -152,8 +161,10 @@ impl LogController {
     /// Update the active log level for both stderr output and forwarded `rstrans/log` notifications.
     pub(crate) fn set_level(&self, level: LogLevel) {
         self.min_level.store(level_rank(level), Ordering::Relaxed);
-        if let Some(handle) = self.reload_handle.as_ref() {
-            let _ = handle.reload(EnvFilter::new(level_directive(level)));
+        if let Some(handle) = self.reload_handle.as_ref()
+            && let Err(err) = handle.reload(EnvFilter::new(level_directive(level)))
+        {
+            tracing::warn!(error = %err, "failed to reload tracing filter");
         }
     }
 }
@@ -181,7 +192,8 @@ pub(crate) fn level_directive(level: LogLevel) -> &'static str {
 
 /// Initialize global tracing strictly writing formatted logs to `stderr`.
 ///
-/// Stdout is exclusively reserved for NDJSON JSON-RPC frames.
+/// Stdout is exclusively reserved for NDJSON JSON-RPC frames. Startup uses
+/// `RUST_LOG` when set; otherwise it falls back to `level`.
 pub(crate) fn init_tracing(level: LogLevel, sink: Arc<LogSink>) -> LogController {
     let default_filter = level_directive(level);
     let env_filter =

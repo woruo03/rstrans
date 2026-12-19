@@ -40,6 +40,16 @@ pub enum TranslateMode {
     VarName,
 }
 
+impl TranslateMode {
+    /// Return the stable lowercase wire/cache tag for this mode (`"standard"` or `"varname"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::VarName => "varname",
+        }
+    }
+}
+
 /// Dyn-safe trait implemented by each translation backend adapter.
 pub trait TranslationProvider: Send + Sync + fmt::Debug {
     /// Unique configured instance ID.
@@ -56,6 +66,12 @@ pub trait TranslationProvider: Send + Sync + fmt::Debug {
 
     /// Default bulkhead/token-bucket settings when not overridden in config.
     fn default_rate_limit(&self) -> RateLimitConfig;
+
+    /// Cost of packing `item` into a batch request (defaults to Unicode scalar count;
+    /// GET-based providers override with percent-encoded byte length).
+    fn batch_item_cost(&self, item: &str) -> usize {
+        item.chars().count()
+    }
 
     /// Translate a batch of already-protected strings from `source_lang` to `target_lang`.
     fn translate_batch<'a>(
@@ -98,9 +114,12 @@ fn build_http_client_inner(
     timeout_ms: u64,
     policy: ProxyPolicy,
 ) -> Result<Client, EngineError> {
+    let total_timeout = Duration::from_millis(timeout_ms.max(500));
+    let connect_timeout = Duration::from_millis(timeout_ms.clamp(500, 5_000));
     let mut builder = Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
-        .timeout(Duration::from_millis(timeout_ms.max(500)));
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout);
 
     if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let reqwest_proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
@@ -116,24 +135,26 @@ fn build_http_client_inner(
         .map_err(|err| EngineError::Config(format!("failed to build HTTP client: {err}")))
 }
 
-/// Return whether `url` points at a loopback host (`localhost`, `127.0.0.1`, `::1`).
+/// Return whether `url` points at a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+///
+/// Uses full RFC 3986 parsing via `reqwest::Url` so userinfo-spoofing URLs such as
+/// `http://127.0.0.1:8080@evil.com/v1` are strictly rejected.
 pub(crate) fn is_localhost_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let without_scheme = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or(&lower);
-    let authority = without_scheme.split('/').next().unwrap_or_default();
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches('[')
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") || bare.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Construct a concrete [`TranslationProvider`] from runtime configuration.
@@ -186,26 +207,58 @@ pub fn build_provider(
     }
 }
 
-/// Compute a deterministic fingerprint of connection/auth fields for config-update diffing.
+/// Compute a deterministic fingerprint of connection/auth/timeout fields for config-update
+/// diffing and cache key isolation.
 ///
 /// If this fingerprint changes across `update_config`, the engine rebuilds the provider
 /// client and resets its circuit breaker.
 pub fn provider_config_fingerprint(cfg: &ProviderConfig, network: &NetworkConfig) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(format!("{:?}", cfg.r#type).as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.mirror.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.base_url.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.model.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.api_key.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.api_key_env.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(network.proxy.as_deref().unwrap_or_default().as_bytes());
+    let type_tag = match cfg.r#type {
+        ProviderType::Google2 => "google2",
+        ProviderType::Google1 => "google1",
+        ProviderType::Bing => "bing",
+        ProviderType::OpenaiCompatible => "openaiCompatible",
+    };
+    let mirror = cfg
+        .mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_base_url)
+        .unwrap_or_default();
+    let base_url = cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_base_url)
+        .unwrap_or_default();
+    let model = cfg.model.as_deref().map(str::trim).unwrap_or_default();
+    let api_key = cfg.api_key.as_deref().map(str::trim).unwrap_or_default();
+    let api_key_env = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    let proxy = network.proxy.as_deref().map(str::trim).unwrap_or_default();
+    let timeout_ms = cfg.timeout_ms.unwrap_or(network.timeout_ms);
+
+    update_len_prefixed(&mut hasher, type_tag.as_bytes());
+    update_len_prefixed(&mut hasher, mirror.as_bytes());
+    update_len_prefixed(&mut hasher, base_url.as_bytes());
+    update_len_prefixed(&mut hasher, model.as_bytes());
+    update_len_prefixed(&mut hasher, api_key.as_bytes());
+    update_len_prefixed(&mut hasher, api_key_env.as_bytes());
+    update_len_prefixed(&mut hasher, proxy.as_bytes());
+    hasher.update(&timeout_ms.to_le_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
 }
 
 /// Resolve optional API key from `cfg.api_key` or the environment variable in `cfg.api_key_env`.
@@ -246,16 +299,47 @@ pub(crate) fn resolve_endpoint(cfg: &ProviderConfig, default: &str) -> String {
 /// Normalize a base URL or bare mirror hostname, ensuring a scheme and removing trailing `/`.
 pub(crate) fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let has_http = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let has_https = trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if has_http || has_https {
         trimmed.to_owned()
     } else {
         format!("https://{trimmed}")
     }
 }
 
+/// Check whether an HTTP response is a CAPTCHA/unusual-traffic challenge page.
+///
+/// Returns `false` when the `Content-Type` header indicates JSON (preventing legitimate
+/// translated text mentioning `<div>` and `captcha` from falsely tripping the circuit breaker).
+pub(crate) fn is_captcha_response(headers: &HeaderMap, body: &str) -> bool {
+    let is_json = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        });
+    if is_json {
+        return false;
+    }
+    detect_captcha_html(body)
+}
+
 /// Detect Google/Bing CAPTCHA or unusual-traffic challenge HTML pages, even on HTTP 200.
+///
+/// Bodies starting with `{` or `[` are treated as JSON payloads and never trigger HTML heuristics.
 pub fn detect_captcha_html(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
     let looks_like_html = lower.contains("<html")
         || lower.contains("<!doctype")
         || lower.contains("<form")
@@ -281,7 +365,7 @@ pub(crate) fn classify_http_error(
     headers: &HeaderMap,
     body: &str,
 ) -> EngineError {
-    if detect_captcha_html(body) {
+    if is_captcha_response(headers, body) {
         return EngineError::CaptchaDetected;
     }
     match status {

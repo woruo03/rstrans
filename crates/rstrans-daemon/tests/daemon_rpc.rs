@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rstrans_protocol::error::METHOD_NOT_FOUND;
+use rstrans_protocol::error::{
+    INVALID_CONFIG, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    REQUEST_CANCELLED,
+};
 use serde_json::{Value, json};
 
 struct DaemonClient {
@@ -447,4 +450,363 @@ fn verify_admin_and_error_rpcs(client: &mut DaemonClient) {
         unknown["error"]["code"], METHOD_NOT_FOUND,
         "unknown method returns -32601"
     );
+}
+
+fn send_raw_bytes(client: &mut DaemonClient, bytes: &[u8]) {
+    client.stdin.write_all(bytes).expect("write raw bytes");
+    client.stdin.flush().expect("flush raw bytes");
+}
+
+fn read_until_error_or_id(client: &mut DaemonClient, target_id: Option<i64>) -> Value {
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let n = client.stdout.read_line(&mut buf).expect("read stdout line");
+        assert!(n > 0, "daemon closed stdout before responding");
+        let parsed: Value = serde_json::from_str(buf.trim()).expect("valid NDJSON line");
+        if parsed.get("method").is_some() && parsed.get("id").is_none() {
+            continue;
+        }
+        match target_id {
+            Some(id) => {
+                if parsed.get("id").and_then(Value::as_i64) == Some(id) {
+                    return parsed;
+                }
+            }
+            None => {
+                if parsed.get("id").is_some_and(Value::is_null) {
+                    return parsed;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_slow_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(2));
+                let body =
+                    r#"{"choices":[{"message":{"content":"{\"translations\":[\"慢响应\"]}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn daemon_cancel_race_duplicate_id_and_provider_test_cancel() {
+    let (addr, _server) = spawn_slow_server();
+    let mut client = DaemonClient::spawn("cancel-dup");
+    let base_url = format!("http://{addr}/v1");
+    let cfg = configure_offline_provider(&mut client, &base_url);
+    assert!(cfg.get("error").is_none(), "config/update ok: {cfg}");
+
+    // Increase timeout so slow server stays in-flight long enough for cancel & duplicate ID tests.
+    let ws_root = client.temp_dir.to_string_lossy().to_string();
+    let cfg_slow = client.request(
+        "config/update",
+        &json!({
+            "workspaceRoots": [ws_root],
+            "config": {
+                "providers": [{
+                    "id": "offline-test",
+                    "type": "openaiCompatible",
+                    "enabled": true,
+                    "baseUrl": base_url,
+                    "model": "test-model",
+                    "apiKey": "sk-secret",
+                    "timeoutMs": 5000
+                }]
+            }
+        }),
+    );
+    assert!(
+        cfg_slow.get("error").is_none(),
+        "slow config ok: {cfg_slow}"
+    );
+
+    // 1. Cancel-before-poll: pipeline request + immediate $/cancelRequest in a single write.
+    let pipelined = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "translate/text",
+            "params": { "text": "slow cancellation test one" }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 1001 }
+        })
+    );
+    send_raw_bytes(&mut client, pipelined.as_bytes());
+    let cancelled = read_until_error_or_id(&mut client, Some(1001));
+    assert_eq!(
+        cancelled["error"]["code"], REQUEST_CANCELLED,
+        "pipelined cancel must return -32800: {cancelled}"
+    );
+
+    // 2. Duplicate active request ID returns INVALID_REQUEST without clobbering original token.
+    let dup_batch = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1002,
+            "method": "translate/text",
+            "params": { "text": "slow duplicate id test two" }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1002,
+            "method": "translate/text",
+            "params": { "text": "duplicate id rejected" }
+        })
+    );
+    send_raw_bytes(&mut client, dup_batch.as_bytes());
+    let dup_resp = read_until_error_or_id(&mut client, Some(1002));
+    assert_eq!(
+        dup_resp["error"]["code"], INVALID_REQUEST,
+        "duplicate active ID must return -32600: {dup_resp}"
+    );
+    client.send_notification("$/cancelRequest", &json!({ "id": 1002 }));
+    let first_cancelled = read_until_error_or_id(&mut client, Some(1002));
+    assert_eq!(
+        first_cancelled["error"]["code"], REQUEST_CANCELLED,
+        "original request must remain cancellable after duplicate rejection: {first_cancelled}"
+    );
+
+    // 3. provider/test cancellation returns REQUEST_CANCELLED (-32800).
+    let probe_cancel = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1003,
+            "method": "provider/test",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 1003 }
+        })
+    );
+    send_raw_bytes(&mut client, probe_cancel.as_bytes());
+    let probe_resp = read_until_error_or_id(&mut client, Some(1003));
+    assert_eq!(
+        probe_resp["error"]["code"], REQUEST_CANCELLED,
+        "cancelled provider/test must return -32800: {probe_resp}"
+    );
+
+    let shutdown = client.request("system/shutdown", &json!({}));
+    assert!(shutdown.get("error").is_none(), "shutdown ok");
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+}
+
+#[test]
+fn daemon_invalid_utf8_bad_ids_and_invalid_config() {
+    let mut client = DaemonClient::spawn("framing-validation");
+
+    // 1. Invalid UTF-8 line returns PARSE_ERROR and daemon stays alive.
+    send_raw_bytes(&mut client, b"\xff\xfe\n");
+    let utf8_err = read_until_error_or_id(&mut client, None);
+    assert_eq!(
+        utf8_err["error"]["code"], PARSE_ERROR,
+        "invalid UTF-8 returns -32700: {utf8_err}"
+    );
+
+    // 2. id:null and id:1.5 return INVALID_REQUEST (-32600).
+    send_raw_bytes(
+        &mut client,
+        br#"{"jsonrpc":"2.0","id":null,"method":"system/ping"}"#.as_slice(),
+    );
+    send_raw_bytes(&mut client, b"\n");
+    let null_id_err = read_until_error_or_id(&mut client, None);
+    assert_eq!(
+        null_id_err["error"]["code"], INVALID_REQUEST,
+        "id:null returns -32600: {null_id_err}"
+    );
+
+    send_raw_bytes(
+        &mut client,
+        br#"{"jsonrpc":"2.0","id":1.5,"method":"system/ping"}"#.as_slice(),
+    );
+    send_raw_bytes(&mut client, b"\n");
+    let float_id_err = read_until_error_or_id(&mut client, None);
+    assert_eq!(
+        float_id_err["error"]["code"], INVALID_REQUEST,
+        "id:1.5 returns -32600: {float_id_err}"
+    );
+
+    // Daemon is still alive after framing errors.
+    let ping = client.request("system/ping", &json!({}));
+    assert!(ping.get("error").is_none(), "ping succeeds after errors");
+
+    // 3. Invalid config returns INVALID_CONFIG (-32004).
+    let bad_cfg = client.request(
+        "config/update",
+        &json!({
+            "workspaceRoots": [],
+            "config": {
+                "providers": [{ "id": "p1", "type": "google2" }],
+                "circuitBreaker": { "jitterRatio": 2.5 }
+            }
+        }),
+    );
+    assert_eq!(
+        bad_cfg["error"]["code"], INVALID_CONFIG,
+        "invalid config returns -32004: {bad_cfg}"
+    );
+
+    let shutdown = client.request("system/shutdown", &json!({}));
+    assert!(shutdown.get("error").is_none(), "shutdown ok");
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+}
+
+#[test]
+fn daemon_version_mismatch_and_concurrent_config_updates() {
+    let mut client = DaemonClient::spawn("version-config");
+
+    // Version mismatch on all four doc RPCs returns INVALID_PARAMS (-32602).
+    let uri = "file:///tmp/version_check.rs";
+    client.send_notification(
+        "doc/sync",
+        &json!({
+            "uri": uri,
+            "version": 2,
+            "languageId": "rust",
+            "text": "// hello world comment\nfn main() {}\n"
+        }),
+    );
+    let hover = client.request(
+        "translate/hover",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "position": { "line": 0, "character": 5 }
+        }),
+    );
+    assert_eq!(
+        hover["error"]["code"], INVALID_PARAMS,
+        "hover version mismatch returns -32602: {hover}"
+    );
+    let replace = client.request(
+        "translate/replace",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "position": { "line": 0, "character": 5 }
+        }),
+    );
+    assert_eq!(
+        replace["error"]["code"], INVALID_PARAMS,
+        "replace version mismatch returns -32602: {replace}"
+    );
+    let vp = client.request(
+        "translate/viewport",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "visibleRanges": [{ "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } }]
+        }),
+    );
+    assert_eq!(
+        vp["error"]["code"], INVALID_PARAMS,
+        "viewport version mismatch returns -32602: {vp}"
+    );
+    let md = client.request(
+        "markdown/render",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "knownBlockHashes": []
+        }),
+    );
+    assert_eq!(
+        md["error"]["code"], INVALID_PARAMS,
+        "markdown version mismatch returns -32602: {md}"
+    );
+
+    // Concurrent config/update calls complete cleanly with consistent state.
+    let c1 = json!({
+        "jsonrpc": "2.0",
+        "id": 2001,
+        "method": "config/update",
+        "params": {
+            "workspaceRoots": [],
+            "config": {
+                "providers": [{ "id": "p-a", "type": "google2" }],
+                "cache": { "maxMemoryEntries": 200 }
+            }
+        }
+    });
+    let c2 = json!({
+        "jsonrpc": "2.0",
+        "id": 2002,
+        "method": "config/update",
+        "params": {
+            "workspaceRoots": [],
+            "config": {
+                "providers": [{ "id": "p-b", "type": "bing" }],
+                "cache": { "maxMemoryEntries": 300 }
+            }
+        }
+    });
+    send_raw_bytes(&mut client, format!("{c1}\n{c2}\n").as_bytes());
+    let r1 = read_until_error_or_id(&mut client, Some(2001));
+    let r2 = read_until_error_or_id(&mut client, Some(2002));
+    assert!(r1.get("error").is_none(), "concurrent config 1 ok: {r1}");
+    assert!(r2.get("error").is_none(), "concurrent config 2 ok: {r2}");
+
+    let shutdown = client.request("system/shutdown", &json!({}));
+    assert!(shutdown.get("error").is_none(), "shutdown ok");
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+}
+
+#[test]
+fn daemon_exits_promptly_on_stdout_broken_pipe() {
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_rstrans-daemon");
+    let mut child = Command::new(bin)
+        .args(["--log-level", "info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rstrans-daemon");
+
+    let _stdin = child.stdin.take().expect("keep stdin open");
+    // Drop stdout immediately to trigger EPIPE when daemon emits initial status notification.
+    drop(child.stdout.take());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(_status) = child.try_wait().expect("poll child") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit after stdout closed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

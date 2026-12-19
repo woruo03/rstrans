@@ -31,7 +31,7 @@ impl TripReason {
 #[derive(Debug, Clone, Error)]
 pub enum EngineError {
     /// Provider returned HTTP 429 Too Many Requests.
-    #[error("rate limited (HTTP 429){}", retry_after.map_or_else(String::new, |d| format!(", retry after {}s", d.as_secs())))]
+    #[error("rate limited (HTTP 429){}", retry_after.map_or_else(String::new, |d| format!(", retry after {}s", ceil_secs(d))))]
     RateLimited429 {
         /// Optional server-supplied `Retry-After` duration.
         retry_after: Option<Duration>,
@@ -99,7 +99,7 @@ impl EngineError {
     /// circuit-open errors, cancellation, and config errors are never retried.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::HttpStatus { status, .. } => *status >= 500,
+            Self::HttpStatus { status, .. } => *status >= 500 && !matches!(*status, 501 | 505),
             Self::Network(_) | Self::Timeout => true,
             Self::RateLimited429 { .. }
             | Self::CaptchaDetected
@@ -116,7 +116,8 @@ impl EngineError {
     }
 
     /// Map this error to the [`TripReason`] that should be recorded on a circuit breaker,
-    /// or `None` for caller-side errors (cancellation, config, store, circuit already open).
+    /// or `None` for caller-side or per-request client errors (4xx except 401/403/408/429,
+    /// cancellation, config, store, circuit already open).
     ///
     /// Note: `Unauthorized401` is only surfaced by providers after any internal token refresh
     /// (e.g. Bing's 1-shot JWT refresh) has already failed, so it maps to immediate trip
@@ -126,11 +127,14 @@ impl EngineError {
             Self::RateLimited429 { .. } => Some(TripReason::RateLimited429),
             Self::CaptchaDetected => Some(TripReason::CaptchaDetected),
             Self::QuotaForbidden403 | Self::Unauthorized401 => Some(TripReason::QuotaForbidden403),
+            Self::HttpStatus { status, .. } if *status >= 500 || *status == 408 => {
+                Some(TripReason::ConsecutiveFailures)
+            }
+            Self::Network(_) | Self::Timeout | Self::InvalidResponse(_) => {
+                Some(TripReason::ConsecutiveFailures)
+            }
             Self::HttpStatus { .. }
-            | Self::Network(_)
-            | Self::Timeout
-            | Self::InvalidResponse(_) => Some(TripReason::ConsecutiveFailures),
-            Self::CircuitOpen { .. }
+            | Self::CircuitOpen { .. }
             | Self::AllProvidersRateLimited { .. }
             | Self::NoProvidersConfigured
             | Self::Cancelled
@@ -151,5 +155,13 @@ impl EngineError {
             } => Some(Duration::from_secs(*next_retry_after_secs)),
             _ => None,
         }
+    }
+}
+
+pub(crate) fn ceil_secs(duration: Duration) -> u64 {
+    if duration.subsec_nanos() > 0 {
+        duration.as_secs().saturating_add(1)
+    } else {
+        duration.as_secs()
     }
 }

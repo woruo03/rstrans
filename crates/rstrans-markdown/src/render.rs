@@ -1,17 +1,18 @@
 //! Safe offline HTML rendering and response assembly for translated Markdown blocks.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use html_escape::{encode_double_quoted_attribute, encode_text};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rstrans_protocol::config::MarkdownViewMode;
 use rstrans_protocol::types::{MarkdownBlockPatch, MarkdownRenderResponse};
 
-use crate::diff::diff_blocks;
 use crate::parser::{
-    BlockKind, MathKind, ParsedBlock, TextPiece, is_safe_url, is_translatable_text,
-    markdown_options, mask_math_spans, split_math_sentinels,
+    BlockKind, MaskedMarkdown, MathKind, ParsedBlock, TextPiece, UrlKind, is_safe_url,
+    is_translatable_text, markdown_options, mask_math_spans, parse_code_lang, split_math_sentinels,
+    unshield_math_text, with_link_defs,
 };
 
 /// Single translatable prose segment extracted for daemon batch translation.
@@ -33,18 +34,20 @@ enum TextSource<'a> {
     },
 }
 
-impl TextSource<'_> {
-    fn next_text(&mut self, original: &str) -> String {
+impl<'a> TextSource<'a> {
+    fn next_text<'b>(&mut self, original: &'b str) -> Cow<'b, str>
+    where
+        'a: 'b,
+    {
         match self {
-            Self::Original => original.to_owned(),
+            Self::Original => Cow::Borrowed(original),
             Self::Translated { segments, cursor } => {
                 let idx = *cursor;
                 *cursor = cursor.saturating_add(1);
                 segments
                     .get(idx)
                     .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| original.to_owned())
+                    .map_or(Cow::Borrowed(original), |s| Cow::Borrowed(s.as_str()))
             }
         }
     }
@@ -71,6 +74,7 @@ struct ImageState {
     src: String,
     title: String,
     alt: String,
+    depth: usize,
 }
 
 struct NestedCodeState {
@@ -79,7 +83,7 @@ struct NestedCodeState {
 }
 
 struct FragmentRenderer<'a> {
-    masked: &'a crate::parser::MaskedMarkdown,
+    masked: &'a MaskedMarkdown,
     source: TextSource<'a>,
     out: String,
     link_stack: Vec<LinkState>,
@@ -93,7 +97,7 @@ pub fn collect_translatable_items(
     blocks: &[ParsedBlock],
     known_hashes: &[String],
 ) -> Vec<TranslationItem> {
-    let diff = diff_blocks(blocks, known_hashes);
+    let diff = crate::diff::diff_blocks(blocks, known_hashes);
     let mut seen = HashSet::new();
     let mut items = Vec::new();
 
@@ -115,24 +119,21 @@ pub fn collect_translatable_items(
 
 /// Build a [`MarkdownRenderResponse`] from parsed blocks, cached hashes, and translated segments.
 ///
-/// Returns `(response, unchanged_count, changed_count)`. The caller (`rstrans-daemon`) should
-/// populate `response.cache_hits` and `response.network_translated` from engine metrics.
+/// The caller (`rstrans-daemon`) should populate `response.cache_hits` and
+/// `response.network_translated` from engine metrics.
 pub fn build_render_response<S: std::hash::BuildHasher>(
     blocks: &[ParsedBlock],
     known_hashes: &[String],
     translated_map: &HashMap<String, Vec<String>, S>,
     view_mode: MarkdownViewMode,
-) -> (MarkdownRenderResponse, usize, usize) {
+) -> MarkdownRenderResponse {
     let known: HashSet<&str> = known_hashes.iter().map(String::as_str).collect();
     let mut block_order = Vec::with_capacity(blocks.len());
     let mut patches = Vec::with_capacity(blocks.len());
-    let mut unchanged_count: usize = 0;
-    let mut changed_count: usize = 0;
 
     for block in blocks {
         block_order.push(block.hash.clone());
         if known.contains(block.hash.as_str()) {
-            unchanged_count = unchanged_count.saturating_add(1);
             patches.push(MarkdownBlockPatch {
                 hash: block.hash.clone(),
                 start_line: block.start_line,
@@ -141,7 +142,6 @@ pub fn build_render_response<S: std::hash::BuildHasher>(
                 unchanged: true,
             });
         } else {
-            changed_count = changed_count.saturating_add(1);
             let translated = translated_map
                 .get(&block.hash)
                 .map_or(&[][..], Vec::as_slice);
@@ -155,18 +155,20 @@ pub fn build_render_response<S: std::hash::BuildHasher>(
         }
     }
 
-    let response = MarkdownRenderResponse {
+    MarkdownRenderResponse {
         block_order,
         patches,
         view_mode,
         cache_hits: 0,
         network_translated: 0,
-    };
-
-    (response, unchanged_count, changed_count)
+    }
 }
 
-/// Render a single [`ParsedBlock`] to safe HTML with source-line and hash attributes.
+/// Render a single [`ParsedBlock`] to safe HTML identified by its block hash.
+///
+/// Line-mapping attributes (`data-source-line`/`data-end-line`) belong on the outer
+/// preview container managed by the client so cached inner HTML never goes stale when
+/// unchanged blocks shift lines.
 pub fn render_block_html(
     block: &ParsedBlock,
     translated_segments: &[String],
@@ -176,53 +178,52 @@ pub fn render_block_html(
     let escaped_hash = encode_double_quoted_attribute(&block.hash);
     let _ = write!(
         out,
-        "<div class=\"rst-block rst-block-{}\" data-source-line=\"{}\" data-end-line=\"{}\" data-block-hash=\"{}\">",
+        "<div class=\"rst-block-{}\" data-block-hash=\"{}\">",
         block.kind.css_class(),
-        block.start_line,
-        block.end_line,
         escaped_hash,
     );
 
-    match &block.kind {
-        BlockKind::CodeBlock { .. }
-        | BlockKind::MathBlock
-        | BlockKind::ThematicBreak
-        | BlockKind::RawHtml => {
-            render_protected_block(&mut out, block);
-        }
-        _ => {
-            if block.translatable_segments.is_empty() {
-                out.push_str(&render_markdown_fragment(
-                    &block.raw_markdown,
-                    TextSource::Original,
-                ));
-            } else {
-                match view_mode {
-                    MarkdownViewMode::Bilingual => {
-                        out.push_str("<div class=\"rst-orig\">");
-                        out.push_str(&render_markdown_fragment(
-                            &block.raw_markdown,
-                            TextSource::Original,
-                        ));
-                        out.push_str("</div><div class=\"rst-tr\">");
-                        out.push_str(&render_markdown_fragment(
-                            &block.raw_markdown,
-                            TextSource::Translated {
-                                segments: translated_segments,
-                                cursor: 0,
-                            },
-                        ));
-                        out.push_str("</div>");
-                    }
-                    MarkdownViewMode::Replace => {
-                        out.push_str(&render_markdown_fragment(
-                            &block.raw_markdown,
-                            TextSource::Translated {
-                                segments: translated_segments,
-                                cursor: 0,
-                            },
-                        ));
-                    }
+    if block.kind.is_protected() {
+        render_protected_block(&mut out, block);
+    } else {
+        let masked = mask_math_spans(&block.raw_markdown);
+        let full_text = with_link_defs(&masked.text, &block.link_defs);
+
+        if block.translatable_segments.is_empty() {
+            out.push_str(&render_masked_fragment(
+                &full_text,
+                &masked,
+                TextSource::Original,
+            ));
+        } else {
+            match view_mode {
+                MarkdownViewMode::Bilingual => {
+                    out.push_str("<div class=\"rst-orig\">");
+                    out.push_str(&render_masked_fragment(
+                        &full_text,
+                        &masked,
+                        TextSource::Original,
+                    ));
+                    out.push_str("</div><div class=\"rst-tr\">");
+                    out.push_str(&render_masked_fragment(
+                        &full_text,
+                        &masked,
+                        TextSource::Translated {
+                            segments: translated_segments,
+                            cursor: 0,
+                        },
+                    ));
+                    out.push_str("</div>");
+                }
+                MarkdownViewMode::Replace => {
+                    out.push_str(&render_masked_fragment(
+                        &full_text,
+                        &masked,
+                        TextSource::Translated {
+                            segments: translated_segments,
+                            cursor: 0,
+                        },
+                    ));
                 }
             }
         }
@@ -235,7 +236,7 @@ pub fn render_block_html(
 fn render_protected_block(out: &mut String, block: &ParsedBlock) {
     match &block.kind {
         BlockKind::CodeBlock { lang } => {
-            let parser = Parser::new_ext(&block.raw_markdown, markdown_options());
+            let parser = Parser::new_ext(&block.raw_markdown, Options::empty());
             let mut code_body = String::new();
             let mut in_code = false;
             for event in parser {
@@ -299,11 +300,14 @@ fn alignment_attr(alignment: Alignment) -> &'static str {
     }
 }
 
-fn render_markdown_fragment(raw_markdown: &str, source: TextSource<'_>) -> String {
-    let masked = mask_math_spans(raw_markdown);
-    let parser = Parser::new_ext(&masked.text, markdown_options());
+fn render_masked_fragment(
+    full_text: &str,
+    masked: &MaskedMarkdown,
+    source: TextSource<'_>,
+) -> String {
+    let parser = Parser::new_ext(full_text, markdown_options());
     let mut renderer = FragmentRenderer {
-        masked: &masked,
+        masked,
         source,
         out: String::new(),
         link_stack: Vec::new(),
@@ -334,8 +338,9 @@ impl FragmentRenderer<'_> {
             Event::End(tag_end) => self.handle_end_tag(tag_end),
             Event::Text(text) => self.process_text_event(&text),
             Event::Code(code) => {
+                let restored = unshield_math_text(&code, self.masked);
                 self.out.push_str("<code>");
-                self.out.push_str(&encode_text(&code));
+                self.out.push_str(&encode_text(&restored));
                 self.out.push_str("</code>");
             }
             Event::InlineMath(latex) => {
@@ -349,13 +354,15 @@ impl FragmentRenderer<'_> {
                 self.out.push_str("$$</div>");
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                self.out.push_str(&encode_text(&html));
+                let restored = unshield_math_text(&html, self.masked);
+                self.out.push_str(&encode_text(&restored));
             }
             Event::FootnoteReference(name) => {
+                let restored = unshield_math_text(&name, self.masked);
                 let _ = write!(
                     self.out,
                     "<sup class=\"footnote-ref\">[{}]</sup>",
-                    encode_text(&name)
+                    encode_text(&restored)
                 );
             }
             Event::SoftBreak => self.out.push('\n'),
@@ -377,8 +384,13 @@ impl FragmentRenderer<'_> {
             return;
         };
         match event {
+            Event::Start(Tag::Image { .. }) => {
+                image.depth = image.depth.saturating_add(1);
+            }
             Event::End(TagEnd::Image) => {
-                if let Some(done) = self.image_state.take() {
+                if image.depth > 1 {
+                    image.depth = image.depth.saturating_sub(1);
+                } else if let Some(done) = self.image_state.take() {
                     push_image(&mut self.out, &done);
                 }
             }
@@ -395,7 +407,9 @@ impl FragmentRenderer<'_> {
                     }
                 }
             }
-            Event::Code(code) => image.alt.push_str(&code),
+            Event::Code(code) => {
+                image.alt.push_str(&unshield_math_text(&code, self.masked));
+            }
             _ => {}
         }
     }
@@ -409,7 +423,7 @@ impl FragmentRenderer<'_> {
             }
             Event::Text(text) => {
                 if let Some(code) = self.nested_code.as_mut() {
-                    code.body.push_str(&text);
+                    code.body.push_str(&unshield_math_text(&text, self.masked));
                 }
             }
             _ => {}
@@ -447,14 +461,19 @@ impl FragmentRenderer<'_> {
             Tag::Strikethrough => self.out.push_str("<del>"),
             Tag::Link {
                 dest_url, title, ..
-            } => self.open_link(dest_url, title),
+            } => {
+                let url = unshield_math_text(dest_url, self.masked);
+                let title = unshield_math_text(title, self.masked);
+                self.open_link(&url, &title);
+            }
             Tag::Image {
                 dest_url, title, ..
             } => {
                 self.image_state = Some(ImageState {
-                    src: dest_url.to_string(),
-                    title: title.to_string(),
+                    src: unshield_math_text(dest_url, self.masked).into_owned(),
+                    title: unshield_math_text(title, self.masked).into_owned(),
                     alt: String::new(),
+                    depth: 1,
                 });
             }
             Tag::Table(alignments) => self.open_table(alignments),
@@ -463,10 +482,11 @@ impl FragmentRenderer<'_> {
             Tag::TableCell => self.open_table_cell(),
             Tag::CodeBlock(kind) => self.open_code_block(kind),
             Tag::FootnoteDefinition(name) => {
+                let restored = unshield_math_text(name, self.masked);
                 let _ = write!(
                     self.out,
                     "<div class=\"footnote-def\" data-footnote=\"{}\">",
-                    encode_double_quoted_attribute(name)
+                    encode_double_quoted_attribute(&restored)
                 );
             }
             Tag::HtmlBlock
@@ -488,7 +508,7 @@ impl FragmentRenderer<'_> {
     }
 
     fn open_link(&mut self, dest_url: &str, title: &str) {
-        if is_safe_url(dest_url) {
+        if is_safe_url(dest_url, UrlKind::Link) {
             self.link_stack.push(LinkState::Safe);
             let _ = write!(
                 self.out,
@@ -565,16 +585,8 @@ impl FragmentRenderer<'_> {
     }
 
     fn open_code_block(&mut self, kind: &CodeBlockKind<'_>) {
-        let lang = match kind {
-            CodeBlockKind::Indented => None,
-            CodeBlockKind::Fenced(info) => info
-                .split_whitespace()
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        };
         self.nested_code = Some(NestedCodeState {
-            lang,
+            lang: parse_code_lang(kind),
             body: String::new(),
         });
     }
@@ -642,36 +654,42 @@ enum EscapeTarget {
     Plain,
 }
 
-fn push_rendered_text(
+fn push_rendered_text<'a, 'b>(
     out: &mut String,
-    plain: &str,
-    source: &mut TextSource<'_>,
+    plain: &'b str,
+    source: &mut TextSource<'a>,
     escape: EscapeTarget,
-) {
+) where
+    'a: 'b,
+{
     let trimmed = plain.trim();
-    let final_text = if is_translatable_text(trimmed) {
+    if is_translatable_text(trimmed) {
         let leading_len = plain.len().saturating_sub(plain.trim_start().len());
         let trailing_len = plain.len().saturating_sub(plain.trim_end().len());
         let leading = &plain[..leading_len];
         let trailing = &plain[plain.len().saturating_sub(trailing_len)..];
         let replaced = source.next_text(trimmed);
-        let mut combined = String::with_capacity(
-            leading
-                .len()
-                .saturating_add(replaced.len())
-                .saturating_add(trailing.len()),
-        );
-        combined.push_str(leading);
-        combined.push_str(&replaced);
-        combined.push_str(trailing);
-        combined
+        match escape {
+            EscapeTarget::HtmlText => {
+                if !leading.is_empty() {
+                    out.push_str(&encode_text(leading));
+                }
+                out.push_str(&encode_text(&replaced));
+                if !trailing.is_empty() {
+                    out.push_str(&encode_text(trailing));
+                }
+            }
+            EscapeTarget::Plain => {
+                out.push_str(leading);
+                out.push_str(&replaced);
+                out.push_str(trailing);
+            }
+        }
     } else {
-        plain.to_owned()
-    };
-
-    match escape {
-        EscapeTarget::HtmlText => out.push_str(&encode_text(&final_text)),
-        EscapeTarget::Plain => out.push_str(&final_text),
+        match escape {
+            EscapeTarget::HtmlText => out.push_str(&encode_text(plain)),
+            EscapeTarget::Plain => out.push_str(plain),
+        }
     }
 }
 
@@ -691,7 +709,7 @@ fn push_math_token(out: &mut String, kind: MathKind, raw: &str) {
 }
 
 fn push_image(out: &mut String, image: &ImageState) {
-    if is_safe_url(&image.src) {
+    if is_safe_url(&image.src, UrlKind::Image) {
         let _ = write!(
             out,
             "<img src=\"{}\" alt=\"{}\"",

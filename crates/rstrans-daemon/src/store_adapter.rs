@@ -4,15 +4,17 @@ use rstrans_cache::{CacheKey, TranslationCache};
 use rstrans_engine::error::EngineError;
 use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
 
-/// Convert an engine [`StoreKey`] into a cache [`CacheKey`], isolated per `provider_id`.
+/// Convert an engine [`StoreKey`] into a cache [`CacheKey`], isolated per provider fingerprint, mode, and glossary.
 pub(crate) fn to_cache_key(key: &StoreKey) -> CacheKey {
     CacheKey::new(
         &key.provider_id,
         &key.source_lang,
         &key.target_lang,
-        &key.glossary_hash,
+        key.mode.as_str(),
         &key.text,
     )
+    .with_provider_fingerprint(&key.provider_fingerprint)
+    .with_glossary_hash(&key.glossary_hash)
 }
 
 /// Thread-safe adapter wrapping [`TranslationCache`] for [`rstrans_engine::TranslationEngine`].
@@ -52,10 +54,8 @@ impl TranslationStore for CacheStoreAdapter {
             .map(|entry| (to_cache_key(&entry.key), entry.translation.clone()))
             .collect();
         Box::pin(async move {
-            let borrowed: Vec<(&CacheKey, &str)> =
-                pairs.iter().map(|(k, v)| (k, v.as_str())).collect();
             cache
-                .put_batch(&borrowed)
+                .put_batch_owned(pairs)
                 .await
                 .map_err(|err| EngineError::Store(err.to_string()))
         })

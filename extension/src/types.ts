@@ -289,7 +289,6 @@ export interface ViewportRequest {
   version?: number;
   visibleRanges: Range[];
   bufferLines?: number;
-  viewMode?: BrowseViewMode;
   maxLineWidth?: number;
 }
 

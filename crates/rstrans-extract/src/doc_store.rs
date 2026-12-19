@@ -27,8 +27,8 @@ struct DocumentEntry {
     version: i32,
     language_id: String,
     merge_adjacent: MergeLineComments,
-    text: String,
-    line_index: LineIndex,
+    text: Arc<str>,
+    line_index: Arc<LineIndex>,
     comments: Vec<CommentBlock>,
     strings: Vec<StringSpan>,
 }
@@ -158,8 +158,8 @@ impl DocStore {
 
     /// Synchronize a document snapshot, skipping parsing if it exceeds `max_file_size_bytes`.
     ///
-    /// If the exact `(uri, version, language_id)` is already cached, the existing
-    /// extraction is reused without re-parsing.
+    /// If the exact `(uri, version, language_id, merge_adjacent)` is already cached,
+    /// the existing extraction is reused without re-parsing. Older versions are ignored.
     pub fn sync(&self, params: DocSyncParams, max_file_size_bytes: usize) -> SyncOutcome {
         self.sync_with_options(params, max_file_size_bytes, MergeLineComments::Enabled)
     }
@@ -172,37 +172,48 @@ impl DocStore {
         merge_adjacent: MergeLineComments,
     ) -> SyncOutcome {
         if params.text.len() > max_file_size_bytes {
-            self.docs.remove(&params.uri);
+            self.docs.remove_if(&params.uri, |_, existing| {
+                params.version >= existing.version
+            });
             return SyncOutcome::SkippedTooLarge;
         }
 
-        if let Some(existing) = self.docs.get(&params.uri)
-            && existing.version == params.version
-            && existing.language_id == params.language_id
-            && existing.merge_adjacent == merge_adjacent
-        {
-            return SyncOutcome::Synced;
+        if let Some(existing) = self.docs.get(&params.uri) {
+            if params.version < existing.version {
+                return SyncOutcome::Synced;
+            }
+            if existing.version == params.version
+                && existing.language_id == params.language_id
+                && existing.merge_adjacent == merge_adjacent
+            {
+                return SyncOutcome::Synced;
+            }
         }
 
-        let line_index = LineIndex::new(&params.text);
-        let extracted = extract_spans(&params.uri, &params.language_id, &params.text, &line_index);
-        let comments = merge_comments_with_options(
-            extracted.comments,
-            &params.text,
-            &line_index,
-            merge_adjacent,
-        );
+        let text: Arc<str> = Arc::from(params.text);
+        let line_index = Arc::new(LineIndex::new(&text));
+        let extracted = extract_spans(&params.uri, &params.language_id, &text, &line_index);
+        let comments =
+            merge_comments_with_options(extracted.comments, &text, &line_index, merge_adjacent);
+        let version = params.version;
         let entry = Arc::new(DocumentEntry {
             uri: params.uri.clone(),
-            version: params.version,
+            version,
             language_id: params.language_id,
             merge_adjacent,
-            text: params.text,
+            text,
             line_index,
             comments,
             strings: extracted.strings,
         });
-        self.docs.insert(params.uri, entry);
+        self.docs
+            .entry(params.uri)
+            .and_modify(|current| {
+                if version >= current.version {
+                    *current = Arc::clone(&entry);
+                }
+            })
+            .or_insert(entry);
         SyncOutcome::Synced
     }
 
@@ -230,14 +241,17 @@ impl DocStore {
                 version: doc.version,
                 language_id: doc.language_id.clone(),
                 merge_adjacent,
-                text: doc.text.clone(),
-                line_index: doc.line_index.clone(),
+                text: Arc::clone(&doc.text),
+                line_index: Arc::clone(&doc.line_index),
                 comments,
                 strings: extracted.strings,
             });
-            // Only replace if no newer document version raced ahead during re-extraction.
+            // Only replace if no newer document version or merge mode raced ahead during re-extraction.
             self.docs.alter(&doc.uri, |_, current| {
-                if current.version == doc.version && current.language_id == doc.language_id {
+                if current.version == doc.version
+                    && current.language_id == doc.language_id
+                    && current.merge_adjacent != merge_adjacent
+                {
                     updated
                 } else {
                     current
@@ -510,6 +524,51 @@ mod tests {
             store.get_snapshot("file:///m.rs").unwrap().comments().len(),
             2,
             "reextract_all splits adjacent comments when disabled"
+        );
+    }
+
+    #[test]
+    fn ignores_stale_sync_versions_including_oversized() {
+        let store = DocStore::new();
+        store.sync(
+            sync_params("file:///v.rs", 2, "rust", "// version two\nfn f() {}\n"),
+            1024,
+        );
+        // Stale normal version must not overwrite v2.
+        store.sync(
+            sync_params("file:///v.rs", 1, "rust", "// version one\nfn f() {}\n"),
+            1024,
+        );
+        assert_eq!(
+            store.get_snapshot("file:///v.rs").unwrap().version(),
+            2,
+            "stale version 1 must not clobber version 2"
+        );
+        assert_eq!(
+            store.get_snapshot("file:///v.rs").unwrap().comments()[0].clean_text,
+            "version two",
+            "version 2 contents preserved"
+        );
+
+        // Stale oversized version must not evict v2.
+        let big = "x".repeat(2048);
+        let outcome = store.sync(sync_params("file:///v.rs", 1, "rust", &big), 1024);
+        assert_eq!(
+            outcome,
+            SyncOutcome::SkippedTooLarge,
+            "oversized doc still reports SkippedTooLarge"
+        );
+        assert!(
+            store.contains("file:///v.rs"),
+            "stale oversized version must not evict newer v2"
+        );
+
+        // Newer oversized version DOES evict v2.
+        let outcome_new = store.sync(sync_params("file:///v.rs", 3, "rust", &big), 1024);
+        assert_eq!(outcome_new, SyncOutcome::SkippedTooLarge, "v3 skipped");
+        assert!(
+            !store.contains("file:///v.rs"),
+            "newer oversized v3 evicts v2"
         );
     }
 }

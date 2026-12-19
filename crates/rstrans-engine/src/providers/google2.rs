@@ -11,7 +11,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider,
-    build_http_client_for_url, classify_http_error, detect_captcha_html, map_reqwest_error,
+    build_http_client_for_url, classify_http_error, is_captcha_response, map_reqwest_error,
     normalize_base_url,
 };
 
@@ -100,7 +100,7 @@ impl Google2Provider {
             return Err(classify_http_error(status, &headers, &body));
         }
 
-        if detect_captcha_html(&body) {
+        if is_captcha_response(&headers, &body) {
             return Err(EngineError::CaptchaDetected);
         }
 
@@ -155,8 +155,9 @@ impl TranslationProvider for Google2Provider {
                 .await;
             match first {
                 Ok(translations) => Ok(translations),
-                // Never retry 429, CAPTCHA, 403, 401, or cancellation.
-                Err(err) if !err.is_retryable() => Err(err),
+                // Never retry 429, CAPTCHA, 403, 401, cancellation, or Timeout (which would
+                // double worst-case stall while holding ProbeGuard and RateLimitPermit).
+                Err(err) if matches!(err, EngineError::Timeout) || !err.is_retryable() => Err(err),
                 Err(_) => {
                     tokio::select! {
                         biased;
@@ -192,28 +193,31 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
         return Ok(results);
     }
 
-    // Alternate nested shape: [[["t1", "t2", ...]]]
-    if let Some(inner) = outer.first().and_then(serde_json::Value::as_array)
+    // Alternate nested shape: [[["t1", "t2", ...]]] or [[["t1", "s1"], ["t2", "s2"], ...]]
+    if outer.len() == 1
+        && let Some(inner) = outer.first().and_then(serde_json::Value::as_array)
         && inner.len() == expected_len
-        && inner.iter().all(serde_json::Value::is_string)
     {
-        for val in inner {
-            results.push(val.as_str().unwrap_or_default().to_owned());
+        let mut nested_results = Vec::with_capacity(expected_len);
+        let mut ok = true;
+        for entry in inner {
+            if let Some(s) = extract_google2_entry(entry) {
+                nested_results.push(s.to_owned());
+            } else {
+                ok = false;
+                break;
+            }
         }
-        return Ok(results);
+        if ok {
+            return Ok(nested_results);
+        }
     }
 
     // Per-item array shape: [[["t1", ...], ["t2", ...]]]
     if outer.len() == expected_len {
         let mut ok = true;
         for entry in outer {
-            if let Some(s) = entry.as_str() {
-                results.push(s.to_owned());
-            } else if let Some(s) = entry
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(serde_json::Value::as_str)
-            {
+            if let Some(s) = extract_google2_entry(entry) {
                 results.push(s.to_owned());
             } else {
                 ok = false;
@@ -228,4 +232,15 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
     Err(EngineError::InvalidResponse(format!(
         "google2 response item count mismatch (expected {expected_len})"
     )))
+}
+
+fn extract_google2_entry(entry: &serde_json::Value) -> Option<&str> {
+    if let Some(s) = entry.as_str() {
+        Some(s)
+    } else {
+        entry
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str)
+    }
 }

@@ -22,31 +22,24 @@ static IDENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.:/\-]*$").expect("valid"));
 
 /// Strip outer string literal delimiters (quotes, backticks, triple quotes, and
-/// language prefixes such as Rust `r#"..."#` or Python `f"""..."""`).
+/// language prefixes such as Rust `r#"..."#`, C++ `R"(...)"`, or Python `f"""..."""`).
 pub fn strip_string_quotes(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "";
     }
 
-    // Rust raw strings: r"...", r#"..."#, br#"..."#
-    if let Some(rest) = trimmed
-        .strip_prefix("br")
-        .or_else(|| trimmed.strip_prefix('r'))
-    {
-        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-        let after_hashes = &rest[hashes..];
-        if let Some(inner) = after_hashes.strip_prefix('"') {
-            let suffix = &rest[..hashes];
-            if let Some(without_quote) = inner.strip_suffix(suffix)
-                && let Some(content) = without_quote.strip_suffix('"')
-            {
-                return content;
-            }
-        }
+    // C++ raw strings: R"delim(...)delim", u8R"(...)", LR"(...)", uR"(...)", UR"(...)"
+    if let Some((_, _, content)) = parse_cpp_raw_string(trimmed) {
+        return content;
     }
 
-    // Python/Rust short literal prefixes before quotes (b, f, u, rb, fr, etc.)
+    // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if let Some((_, _, content)) = parse_rust_raw_string(trimmed) {
+        return content;
+    }
+
+    // Python/Rust/C/Bash short literal prefixes before quotes (b, c, f, l, r, u, u8, $, rb, fr, etc.)
     let candidate = strip_literal_prefix(trimmed);
 
     for delim in ["\"\"\"", "'''", "\"", "'", "`"] {
@@ -63,19 +56,36 @@ pub fn strip_string_quotes(raw: &str) -> &str {
 
 /// Format a translated string back into its original literal delimiter style,
 /// escaping internal quotes, backslashes, and newlines as needed.
+///
+/// If the delimiter style cannot be parsed safely, returns `raw_text` unchanged
+/// instead of emitting bare unquoted text.
 pub fn format_string_replacement(raw_text: &str, translated: &str) -> String {
+    format_string_replacement_for_language(raw_text, translated, "")
+}
+
+/// Format a translated string using `language_id` for language-specific raw string rules
+/// (such as Go backtick literals, where backslashes are never escaped).
+pub fn format_string_replacement_for_language(
+    raw_text: &str,
+    translated: &str,
+    language_id: &str,
+) -> String {
     let lead_len = raw_text.len().saturating_sub(raw_text.trim_start().len());
     let trail_len = raw_text.len().saturating_sub(raw_text.trim_end().len());
     let leading = &raw_text[..lead_len];
     let trailing = &raw_text[raw_text.len().saturating_sub(trail_len)..];
     let trimmed = raw_text.trim();
 
-    let formatted = if let Some(raw_replaced) = format_rust_raw_string(trimmed, translated) {
+    let formatted = if let Some(cpp_raw) = format_cpp_raw_string(trimmed, translated) {
+        cpp_raw
+    } else if !is_python_language(language_id)
+        && let Some(raw_replaced) = format_rust_raw_string(trimmed, translated)
+    {
         raw_replaced
-    } else if let Some(delim_replaced) = format_delimited_string(trimmed, translated) {
+    } else if let Some(delim_replaced) = format_delimited_string(trimmed, translated, language_id) {
         delim_replaced
     } else {
-        translated.to_owned()
+        return raw_text.to_owned();
     };
 
     let mut out = String::with_capacity(leading.len() + formatted.len() + trailing.len());
@@ -85,20 +95,83 @@ pub fn format_string_replacement(raw_text: &str, translated: &str) -> String {
     out
 }
 
-fn format_rust_raw_string(trimmed: &str, translated: &str) -> Option<String> {
+fn parse_cpp_raw_string(trimmed: &str) -> Option<(&str, &str, &str)> {
+    let prefix_len = if trimmed.starts_with("u8R\"") {
+        2
+    } else if trimmed.starts_with("LR\"")
+        || trimmed.starts_with("uR\"")
+        || trimmed.starts_with("UR\"")
+    {
+        1
+    } else if trimmed.starts_with("R\"") {
+        0
+    } else {
+        return None;
+    };
+    let prefix_tag = &trimmed[..prefix_len];
+    let after_open = &trimmed[prefix_len + 2..];
+    let paren_idx = after_open.find('(')?;
+    let delim = &after_open[..paren_idx];
+    if delim.len() > 16
+        || delim
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'\\'))
+    {
+        return None;
+    }
+    let body_and_close = &after_open[paren_idx + 1..];
+    let suffix = format!("){delim}\"");
+    let content = body_and_close.strip_suffix(&suffix)?;
+    Some((prefix_tag, delim, content))
+}
+
+fn format_cpp_raw_string(trimmed: &str, translated: &str) -> Option<String> {
+    let (prefix_tag, orig_delim, _) = parse_cpp_raw_string(trimmed)?;
+    let mut delim = orig_delim.to_owned();
+    if translated.contains(&format!("){delim}\"")) {
+        let mut idx = 0_u32;
+        loop {
+            let candidate = format!("rs{idx}");
+            if !translated.contains(&format!("){candidate}\"")) {
+                delim = candidate;
+                break;
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+    Some(format!("{prefix_tag}R\"{delim}({translated}){delim}\""))
+}
+
+fn is_python_raw_triple_quote(after_hashes: &str) -> bool {
+    after_hashes.len() >= 6
+        && ((after_hashes.starts_with("\"\"\"") && after_hashes.ends_with("\"\"\""))
+            || (after_hashes.starts_with("'''") && after_hashes.ends_with("'''")))
+}
+
+fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
     let (prefix_tag, rest) = if let Some(after) = trimmed.strip_prefix("br") {
         ("br", after)
+    } else if let Some(after) = trimmed.strip_prefix("cr") {
+        ("cr", after)
     } else {
         let after = trimmed.strip_prefix('r')?;
         ("r", after)
     };
-    let mut hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     let after_hashes = &rest[hashes..];
+    // Leave Python raw triple-quoted strings (r"""...""" / r'''...''') to triple-quote handling.
+    if hashes == 0 && prefix_tag == "r" && is_python_raw_triple_quote(after_hashes) {
+        return None;
+    }
     let inner = after_hashes.strip_prefix('"')?;
     let suffix = &rest[..hashes];
     let without_suffix = inner.strip_suffix(suffix)?;
-    let _content = without_suffix.strip_suffix('"')?;
+    let content = without_suffix.strip_suffix('"')?;
+    Some((prefix_tag, hashes, content))
+}
 
+fn format_rust_raw_string(trimmed: &str, translated: &str) -> Option<String> {
+    let (prefix_tag, mut hashes, _) = parse_rust_raw_string(trimmed)?;
     while translated.contains(&format!("\"{}", "#".repeat(hashes))) {
         hashes += 1;
     }
@@ -106,12 +179,8 @@ fn format_rust_raw_string(trimmed: &str, translated: &str) -> Option<String> {
     Some(format!("{prefix_tag}{fence}\"{translated}\"{fence}"))
 }
 
-fn format_delimited_string(trimmed: &str, translated: &str) -> Option<String> {
-    let prefix_len = trimmed
-        .bytes()
-        .take(2)
-        .take_while(|b| matches!(b, b'b' | b'B' | b'f' | b'F' | b'r' | b'R' | b'u' | b'U'))
-        .count();
+fn format_delimited_string(trimmed: &str, translated: &str, language_id: &str) -> Option<String> {
+    let prefix_len = literal_prefix_len(trimmed);
     let prefix = &trimmed[..prefix_len];
     let candidate = &trimmed[prefix_len..];
     let is_raw = prefix.bytes().any(|b| matches!(b, b'r' | b'R'));
@@ -122,11 +191,18 @@ fn format_delimited_string(trimmed: &str, translated: &str) -> Option<String> {
             && candidate.ends_with(delim)
         {
             let quote = delim.chars().next()?;
-            let escaped = if is_raw && !translated.contains(delim) && !translated.ends_with(quote) {
-                translated.to_owned()
-            } else {
-                escape_triple_quoted(translated, delim, quote)
-            };
+            if is_raw {
+                let safe_raw = !translated.contains(delim)
+                    && !translated.ends_with(quote)
+                    && !has_odd_trailing_backslashes(translated);
+                if safe_raw {
+                    return Some(format!("{prefix}{delim}{translated}{delim}"));
+                }
+                let non_raw_prefix = drop_raw_prefix(prefix);
+                let escaped = escape_triple_quoted(translated, delim, quote);
+                return Some(format!("{non_raw_prefix}{delim}{escaped}{delim}"));
+            }
+            let escaped = escape_triple_quoted(translated, delim, quote);
             return Some(format!("{prefix}{delim}{escaped}{delim}"));
         }
     }
@@ -137,24 +213,54 @@ fn format_delimited_string(trimmed: &str, translated: &str) -> Option<String> {
             && candidate.ends_with(delim)
         {
             let quote = delim.chars().next()?;
+            if quote == '`' && prefix.is_empty() && is_go_language(language_id) {
+                if !translated.contains('`') {
+                    return Some(format!("`{translated}`"));
+                }
+                let escaped = escape_single_delimited(translated, '"', StringNewlineMode::Escape);
+                return Some(format!("\"{escaped}\""));
+            }
             let newline_mode = if quote == '`' {
                 StringNewlineMode::Preserve
             } else {
                 StringNewlineMode::Escape
             };
-            let escaped = if is_raw
-                && !translated.contains(quote)
-                && (newline_mode == StringNewlineMode::Preserve || !translated.contains('\n'))
-            {
-                translated.to_owned()
-            } else {
-                escape_single_delimited(translated, quote, newline_mode)
-            };
+            if is_raw {
+                let safe_raw = !translated.contains(quote)
+                    && (newline_mode == StringNewlineMode::Preserve
+                        || (!translated.contains('\n') && !translated.contains('\r')))
+                    && !has_odd_trailing_backslashes(translated);
+                if safe_raw {
+                    return Some(format!("{prefix}{delim}{translated}{delim}"));
+                }
+                let non_raw_prefix = drop_raw_prefix(prefix);
+                let escaped = escape_single_delimited(translated, quote, newline_mode);
+                return Some(format!("{non_raw_prefix}{delim}{escaped}{delim}"));
+            }
+            let escaped = escape_single_delimited(translated, quote, newline_mode);
             return Some(format!("{prefix}{delim}{escaped}{delim}"));
         }
     }
 
     None
+}
+
+fn is_go_language(language_id: &str) -> bool {
+    let trimmed = language_id.trim();
+    trimmed.eq_ignore_ascii_case("go") || trimmed.eq_ignore_ascii_case("golang")
+}
+
+fn is_python_language(language_id: &str) -> bool {
+    let trimmed = language_id.trim();
+    trimmed.eq_ignore_ascii_case("python") || trimmed.eq_ignore_ascii_case("py")
+}
+
+fn has_odd_trailing_backslashes(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn drop_raw_prefix(prefix: &str) -> String {
+    prefix.chars().filter(|&c| c != 'r' && c != 'R').collect()
 }
 
 fn escape_triple_quoted(text: &str, delim: &str, quote: char) -> String {
@@ -195,23 +301,52 @@ fn escape_single_delimited(text: &str, quote: char, newline_mode: StringNewlineM
     out
 }
 
-fn strip_literal_prefix(s: &str) -> &str {
-    let prefix_len = s
-        .bytes()
-        .take(2)
-        .take_while(|b| matches!(b, b'b' | b'B' | b'f' | b'F' | b'r' | b'R' | b'u' | b'U'))
-        .count();
-    let after = &s[prefix_len..];
-    if after.starts_with('"') || after.starts_with('\'') || after.starts_with('`') {
-        after
+fn literal_prefix_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let candidate_len = if bytes.len() >= 2
+        && ((bytes[0] == b'u' || bytes[0] == b'U') && bytes[1] == b'8'
+            || matches!(
+                bytes[..2],
+                [
+                    b'b' | b'B' | b'c' | b'C' | b'f' | b'F' | b'r' | b'R' | b'u' | b'U',
+                    b'b' | b'B' | b'f' | b'F' | b'r' | b'R' | b'u' | b'U',
+                ]
+            )) {
+        2
     } else {
-        s
+        usize::from(bytes.first().is_some_and(|b| {
+            matches!(
+                b,
+                b'b' | b'B'
+                    | b'c'
+                    | b'C'
+                    | b'f'
+                    | b'F'
+                    | b'l'
+                    | b'L'
+                    | b'r'
+                    | b'R'
+                    | b'u'
+                    | b'U'
+                    | b'$'
+            )
+        }))
+    };
+    let after = &s[candidate_len..];
+    if after.starts_with('"') || after.starts_with('\'') || after.starts_with('`') {
+        candidate_len
+    } else {
+        0
     }
+}
+
+fn strip_literal_prefix(s: &str) -> &str {
+    &s[literal_prefix_len(s)..]
 }
 
 /// Return `true` if a string literal contains natural-language text worth translating.
 ///
-/// Rejects empty strings, strings with fewer than two alphabetic/CJK characters,
+/// Rejects empty strings, ASCII strings with fewer than two alphabetic characters,
 /// URLs, file paths, hex literals, UUIDs, pure numbers/symbols, and single
 /// identifiers without spaces or CJK prose.
 pub fn is_meaningful_string(text: &str) -> bool {
@@ -236,12 +371,8 @@ pub fn is_meaningful_string(text: &str) -> bool {
         }
     }
 
-    if alpha_or_cjk < 2 {
+    if alpha_or_cjk == 0 || (!has_cjk && alpha_or_cjk < 2) {
         return false;
-    }
-
-    if has_cjk {
-        return true;
     }
 
     if !has_whitespace {
@@ -249,7 +380,6 @@ pub fn is_meaningful_string(text: &str) -> bool {
             || UUID_RE.is_match(content)
             || HEX_RE.is_match(content)
             || PATH_RE.is_match(content)
-            || IDENT_RE.is_match(content)
         {
             return false;
         }
@@ -260,7 +390,21 @@ pub fn is_meaningful_string(text: &str) -> bool {
         }
     }
 
+    if has_cjk {
+        return true;
+    }
+
+    if !has_whitespace && IDENT_RE.is_match(content) && !is_ellipsis_prose(content) {
+        return false;
+    }
+
     true
+}
+
+fn is_ellipsis_prose(content: &str) -> bool {
+    content
+        .strip_suffix("...")
+        .is_some_and(|stem| stem.chars().count() >= 2 && stem.chars().all(char::is_alphabetic))
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -379,6 +523,128 @@ mod tests {
             format_string_replacement("\"\"\"a\"\"\"", "end\\\""),
             "\"\"\"end\\\\\\\"\"\"\"",
             "triple-quoted string escapes trailing quote after escaped backslash"
+        );
+    }
+
+    #[test]
+    fn handles_python_raw_triple_quotes_and_trailing_backslash() {
+        assert_eq!(
+            strip_string_quotes("r\"\"\"doc text\"\"\""),
+            "doc text",
+            "python raw triple quotes stripped cleanly"
+        );
+        assert_eq!(
+            format_string_replacement("r\"\"\"line1\nline2\"\"\"", "行1\n行2"),
+            "r\"\"\"行1\n行2\"\"\"",
+            "python raw triple quotes preserved for multiline text"
+        );
+        assert_eq!(
+            format_string_replacement("r\"\"\"say \"hi\"\"\"\"", "说 \"你好\" 吧"),
+            "r\"\"\"说 \"你好\" 吧\"\"\"",
+            "python raw triple quotes keep python syntax on inner quote"
+        );
+        assert_eq!(
+            format_string_replacement("r\"\"\"say \"hi\"\"\"\"", "说 \"你好\""),
+            "\"\"\"说 \"你好\\\"\"\"\"",
+            "python raw triple quote drops r prefix and escapes trailing quote"
+        );
+        assert_eq!(
+            format_string_replacement("r\"\"\"foo\"\"\"", "abc\\"),
+            "\"\"\"abc\\\\\"\"\"",
+            "python raw triple quote drops r prefix on odd trailing backslash"
+        );
+        assert_eq!(
+            format_string_replacement("r'foo'", "abc\\"),
+            "'abc\\\\'",
+            "python raw single-quoted string drops r prefix on odd trailing backslash"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("r\"foo\"", "abc\\", "python"),
+            "\"abc\\\\\"",
+            "python raw double-quoted string drops r prefix on odd trailing backslash"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("r\"foo\"", "abc\\", "rust"),
+            "r\"abc\\\"",
+            "rust raw string keeps literal trailing backslash"
+        );
+    }
+
+    #[test]
+    fn handles_cpp_raw_c_prefixes_and_go_backticks() {
+        assert_eq!(
+            strip_string_quotes(r#"R"(hello world)""#),
+            "hello world",
+            "C++ raw string stripped"
+        );
+        assert_eq!(
+            format_string_replacement(r#"R"(hello world)""#, "你好世界"),
+            r#"R"(你好世界)""#,
+            "C++ raw string preserves delimiters"
+        );
+        assert_eq!(
+            format_string_replacement(r#"R"tag(hello)tag""#, "a)tag\"b"),
+            "R\"rs0(a)tag\"b)rs0\"",
+            "C++ raw string bumps colliding delimiter"
+        );
+        assert_eq!(
+            format_string_replacement(r#"L"hello world""#, "你好世界"),
+            r#"L"你好世界""#,
+            "wide string prefix and quotes preserved"
+        );
+        assert_eq!(
+            format_string_replacement(r#"u8"hello world""#, "你好世界"),
+            r#"u8"你好世界""#,
+            "u8 prefix and quotes preserved"
+        );
+        assert_eq!(
+            format_string_replacement(r#"c"hello world""#, "你好世界"),
+            r#"c"你好世界""#,
+            "Rust c-string prefix and quotes preserved"
+        );
+        assert_eq!(
+            format_string_replacement(r##"cr#"hello"#"##, "a\"#b"),
+            "cr##\"a\"#b\"##",
+            "Rust raw c-string bumps hash fence"
+        );
+        assert_eq!(
+            format_string_replacement("unquoted", "translated"),
+            "unquoted",
+            "unrecognized literal returns raw_text unchanged"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("`a\\nb`", "甲\\n乙", "go"),
+            "`甲\\n乙`",
+            "Go raw string keeps literal backslashes"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("`a`", "甲`乙", "go"),
+            "\"甲`乙\"",
+            "Go raw string containing backtick converts to double-quoted string"
+        );
+    }
+
+    #[test]
+    fn filters_cjk_paths_and_urls_while_keeping_ellipsis_and_single_cjk() {
+        assert!(
+            !is_meaningful_string("\"/Users/demo/文档/report.pdf\""),
+            "CJK path rejected"
+        );
+        assert!(
+            !is_meaningful_string("\"https://example.com/文档\""),
+            "CJK URL rejected"
+        );
+        assert!(
+            is_meaningful_string("\"Loading...\""),
+            "ellipsis status word accepted"
+        );
+        assert!(
+            is_meaningful_string("\"是\""),
+            "single-char CJK UI label accepted"
+        );
+        assert!(
+            !is_meaningful_string("\"a\""),
+            "single-char ASCII still rejected"
         );
     }
 }

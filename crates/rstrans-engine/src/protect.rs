@@ -14,14 +14,16 @@ static RE_FENCED_CODE: LazyLock<Regex> =
 static RE_INLINE_CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`[^`\n]+`").expect("valid inline code regex"));
 static RE_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"')\]]+"#).expect("valid URL regex"));
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'\]]+"#).expect("valid URL regex"));
 static RE_DOLLAR_BRACE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_.\-]*\}").expect("valid dollar-brace regex")
 });
 static RE_BRACE_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{[A-Za-z0-9_.:,\-]*\}").expect("valid brace placeholder regex"));
+// Exclude ' ' from printf flags so English prose like "Save 50% of time" or "100% done"
+// is never misclassified as a format specifier.
 static RE_PRINTF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"%(?:\d+\$)?[+\- #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[sdifuxXoeEgGvVp%]")
+    Regex::new(r"%(?:\d+\$)?[+\-#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[sdifuxXoeEgGvVp%]")
         .expect("valid printf regex")
 });
 static RE_NOTRANSLATE_SPAN: LazyLock<Regex> = LazyLock::new(|| {
@@ -76,11 +78,17 @@ enum Segment {
     Protected(usize),
 }
 
+#[derive(Clone, Copy)]
+enum TermMode<'a> {
+    Override(&'a str),
+    PreserveMatched,
+}
+
 /// Mask code blocks, inline code, URLs, format placeholders, and glossary terms in `text`.
 pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> ProtectedText {
     let mut segments = vec![Segment::Plain(text.to_owned())];
     let mut placeholders: Vec<Placeholder> = Vec::new();
-    let token_prefix = unique_token_prefix(text);
+    let token_prefix = unique_token_prefix(text, glossary);
 
     // 1. Fenced code blocks
     apply_regex_rule(
@@ -96,8 +104,8 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
         &RE_INLINE_CODE,
         &token_prefix,
     );
-    // 3. URLs
-    apply_regex_rule(&mut segments, &mut placeholders, &RE_URL, &token_prefix);
+    // 3. URLs (trim trailing prose punctuation and preserve balanced parentheses)
+    apply_url_rule(&mut segments, &mut placeholders, &token_prefix);
     // 4. Format placeholders (${var}, {0}/{name}/{}, %s/%d/%f/...)
     apply_regex_rule(
         &mut segments,
@@ -111,16 +119,28 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
         &RE_BRACE_PLACEHOLDER,
         &token_prefix,
     );
-    apply_regex_rule(&mut segments, &mut placeholders, &RE_PRINTF, &token_prefix);
+    apply_printf_rule(&mut segments, &mut placeholders, &token_prefix);
 
     // 5. Explicit glossary terms (source -> target replacement)
     if glossary.is_enabled() {
         for (src, dst) in glossary.terms() {
-            apply_term_rule(&mut segments, &mut placeholders, src, dst, &token_prefix);
+            apply_term_rule(
+                &mut segments,
+                &mut placeholders,
+                src,
+                TermMode::Override(dst),
+                &token_prefix,
+            );
         }
-        // 6. Do-not-translate terms
+        // 6. Do-not-translate terms (preserve matched source casing)
         for term in glossary.do_not_translate() {
-            apply_term_rule(&mut segments, &mut placeholders, term, term, &token_prefix);
+            apply_term_rule(
+                &mut segments,
+                &mut placeholders,
+                term,
+                TermMode::PreserveMatched,
+                &token_prefix,
+            );
         }
     }
 
@@ -171,12 +191,11 @@ pub fn restore(protected: &ProtectedText, translated: &str) -> RestoreResult {
 /// Escape raw text as HTML and map newlines to `<br>` tags (escape first so literal
 /// `<br>` in source code becomes `&lt;br&gt;` and round-trips losslessly).
 fn encode_html_fragment(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n");
-    let escaped = html_escape::encode_text(&normalized);
-    escaped.replace('\n', "<br>")
+    let escaped = html_escape::encode_text(raw);
+    escaped.replace("\r\n", "\r<br>").replace('\n', "<br>")
 }
 
-/// Restore `<br>` tags to `\n` and decode HTML entities strictly once.
+/// Restore `<br>` tags to `\n` (preserving `\r<br>` -> `\r\n`) and decode HTML entities strictly once.
 fn decode_html_fragment(raw: &str) -> String {
     let with_newlines = RE_BR_TAG.replace_all(raw, "\n");
     html_escape::decode_html_entities(&with_newlines).into_owned()
@@ -205,7 +224,20 @@ fn restore_html_spans(protected: &ProtectedText, translated: &str) -> RestoreRes
 
     let mut missing_tokens = Vec::new();
     for ph in &protected.placeholders {
-        if !text.contains(&ph.replacement) && !text.contains(&ph.original) {
+        let rep_lf = ph.replacement.replace("\r\n", "\n");
+        let orig_lf = ph.original.replace("\r\n", "\n");
+        // Restore exact CRLF line endings for protected spans whose source contained CRLF.
+        if ph.replacement.contains("\r\n")
+            && !text.contains(&ph.replacement)
+            && text.contains(&rep_lf)
+        {
+            text = text.replace(&rep_lf, &ph.replacement);
+        }
+        if !text.contains(&ph.replacement)
+            && !text.contains(&ph.original)
+            && !text.contains(&rep_lf)
+            && !text.contains(&orig_lf)
+        {
             missing_tokens.push(ph.original.clone());
         }
     }
@@ -236,14 +268,10 @@ fn restore_opaque_tokens(protected: &ProtectedText, translated: &str) -> Restore
             text = text.replace(&ph.token, &ph.replacement);
             continue;
         }
-        // Tolerate whitespace or case tweaks introduced by MT/LLM engines (e.g. "__ rst0 __").
-        let tolerant = build_tolerant_token_regex(&ph.token);
-        if let Some(re) = tolerant
-            && re.is_match(&text)
-        {
-            text = re
-                .replace_all(&text, regex::NoExpand(ph.replacement.as_str()))
-                .into_owned();
+        // Tolerate whitespace or case tweaks introduced by MT/LLM engines (e.g. "__ rst 0 __")
+        // without recompiling a regex per missing token.
+        if let Some(replaced) = replace_tolerant_token(&text, &ph.token, &ph.replacement) {
+            text = replaced;
             continue;
         }
         missing_tokens.push(ph.token.clone());
@@ -255,21 +283,199 @@ fn restore_opaque_tokens(protected: &ProtectedText, translated: &str) -> Restore
     }
 }
 
-fn build_tolerant_token_regex(token: &str) -> Option<Regex> {
-    let trimmed = token.trim_matches('_');
-    if trimmed.is_empty() {
+fn split_token_parts(token: &str) -> Option<(&str, &str)> {
+    let core = token.strip_prefix("__")?.strip_suffix("__")?;
+    let digit_start = core
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    let (prefix, digits) = core.split_at(digit_start);
+    if prefix.is_empty() || digits.is_empty() {
         return None;
     }
-    let pattern = format!(r"(?i)__\s*{}\s*__", regex::escape(trimmed));
-    Regex::new(&pattern).ok()
+    Some((prefix, digits))
 }
 
-fn unique_token_prefix(text: &str) -> String {
+fn replace_tolerant_token(text: &str, token: &str, replacement: &str) -> Option<String> {
+    let (prefix, digits) = split_token_parts(token)?;
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text.get(search_from..)?.find("__") {
+        let start = search_from + rel;
+        let mut cursor = start + 2;
+        cursor = skip_ws(text, cursor);
+        let Some(after_prefix) = match_ascii_ci(text, cursor, prefix) else {
+            search_from = start + 2;
+            continue;
+        };
+        cursor = skip_ws(text, after_prefix);
+        let Some(after_digits) = match_ascii_ci(text, cursor, digits) else {
+            search_from = start + 2;
+            continue;
+        };
+        cursor = skip_ws(text, after_digits);
+        if text.get(cursor..).is_some_and(|s| s.starts_with("__")) {
+            let end = cursor + 2;
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copied..start]);
+            buf.push_str(replacement);
+            last_copied = end;
+            search_from = end;
+        } else {
+            search_from = start + 2;
+        }
+    }
+
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last_copied..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn skip_ws(text: &str, mut cursor: usize) -> usize {
+    if let Some(rest) = text.get(cursor..) {
+        for ch in rest.chars() {
+            if ch.is_whitespace() {
+                cursor += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    cursor
+}
+
+fn match_ascii_ci(text: &str, cursor: usize, expected: &str) -> Option<usize> {
+    let end = cursor.checked_add(expected.len())?;
+    let slice = text.get(cursor..end)?;
+    slice.eq_ignore_ascii_case(expected).then_some(end)
+}
+
+fn unique_token_prefix(text: &str, glossary: &Glossary) -> String {
     let mut prefix = "__RST".to_owned();
-    while text.contains(&prefix) {
+    let contains_prefix = |p: &str| -> bool {
+        if text.contains(p) {
+            return true;
+        }
+        glossary.is_enabled() && glossary.terms().iter().any(|(_, dst)| dst.contains(p))
+    };
+    while contains_prefix(&prefix) {
         prefix.push('X');
     }
     prefix
+}
+
+fn apply_url_rule(
+    segments: &mut Vec<Segment>,
+    placeholders: &mut Vec<Placeholder>,
+    token_prefix: &str,
+) {
+    let old = std::mem::take(segments);
+    segments.reserve(old.len());
+
+    for seg in old {
+        match seg {
+            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
+            Segment::Plain(text) => {
+                let mut cursor = 0;
+                for mat in RE_URL.find_iter(&text) {
+                    let trimmed_len = trim_url_trailing_punct(mat.as_str());
+                    if trimmed_len == 0 {
+                        continue;
+                    }
+                    let mat_end = mat.start() + trimmed_len;
+                    if mat.start() > cursor {
+                        segments.push(Segment::Plain(text[cursor..mat.start()].to_owned()));
+                    }
+                    let original = text[mat.start()..mat_end].to_owned();
+                    let idx = placeholders.len();
+                    placeholders.push(Placeholder {
+                        token: format!("{token_prefix}{idx}__"),
+                        replacement: original.clone(),
+                        original,
+                    });
+                    segments.push(Segment::Protected(idx));
+                    cursor = mat_end;
+                }
+                if cursor < text.len() {
+                    segments.push(Segment::Plain(text[cursor..].to_owned()));
+                }
+            }
+        }
+    }
+}
+
+fn trim_url_trailing_punct(raw: &str) -> usize {
+    let mut end = raw.len();
+    loop {
+        let slice = &raw[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+        } else if last == ')' {
+            let opens = slice.chars().filter(|&c| c == '(').count();
+            let closes = slice.chars().filter(|&c| c == ')').count();
+            if closes > opens {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn apply_printf_rule(
+    segments: &mut Vec<Segment>,
+    placeholders: &mut Vec<Placeholder>,
+    token_prefix: &str,
+) {
+    let old = std::mem::take(segments);
+    segments.reserve(old.len());
+
+    for seg in old {
+        match seg {
+            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
+            Segment::Plain(text) => {
+                let mut cursor = 0;
+                for mat in RE_PRINTF.find_iter(&text) {
+                    // Reject bare specifiers immediately followed by ASCII letters (e.g. "%done"),
+                    // while allowing qualified format specifiers adjacent to units (e.g. "%.2fms").
+                    let is_bare_single = mat.as_str().len() == 2 && !mat.as_str().ends_with('%');
+                    if is_bare_single
+                        && text[mat.end()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch.is_ascii_alphabetic())
+                    {
+                        continue;
+                    }
+                    if mat.start() > cursor {
+                        segments.push(Segment::Plain(text[cursor..mat.start()].to_owned()));
+                    }
+                    let original = mat.as_str().to_owned();
+                    let idx = placeholders.len();
+                    placeholders.push(Placeholder {
+                        token: format!("{token_prefix}{idx}__"),
+                        replacement: original.clone(),
+                        original,
+                    });
+                    segments.push(Segment::Protected(idx));
+                    cursor = mat.end();
+                }
+                if cursor < text.len() {
+                    segments.push(Segment::Plain(text[cursor..].to_owned()));
+                }
+            }
+        }
+    }
 }
 
 fn apply_regex_rule(
@@ -312,7 +518,7 @@ fn apply_term_rule(
     segments: &mut Vec<Segment>,
     placeholders: &mut Vec<Placeholder>,
     term: &str,
-    replacement: &str,
+    mode: TermMode<'_>,
     token_prefix: &str,
 ) {
     let old = std::mem::take(segments);
@@ -328,11 +534,15 @@ fn apply_term_rule(
                         segments.push(Segment::Plain(text[cursor..start].to_owned()));
                     }
                     let matched = text[start..end].to_owned();
+                    let replacement = match mode {
+                        TermMode::Override(dst) => dst.to_owned(),
+                        TermMode::PreserveMatched => matched.clone(),
+                    };
                     let idx = placeholders.len();
                     placeholders.push(Placeholder {
                         token: format!("{token_prefix}{idx}__"),
                         original: matched,
-                        replacement: replacement.to_owned(),
+                        replacement,
                     });
                     segments.push(Segment::Protected(idx));
                     cursor = end;

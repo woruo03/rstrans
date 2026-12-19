@@ -14,7 +14,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, detect_captcha_html, map_reqwest_error,
+    classify_http_error, is_captcha_response, map_reqwest_error,
 };
 
 /// Default Edge Bing JWT auth endpoint.
@@ -25,6 +25,7 @@ pub const DEFAULT_TRANSLATE_URL: &str =
 
 const DEFAULT_JWT_TTL: Duration = Duration::from_secs(300);
 const JWT_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+const MIN_JWT_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 struct CachedJwt {
@@ -128,7 +129,7 @@ impl BingProvider {
             return Err(classify_http_error(status, &headers, &body));
         }
 
-        if detect_captcha_html(&body) {
+        if is_captcha_response(&headers, &body) {
             return Err(EngineError::CaptchaDetected);
         }
 
@@ -192,13 +193,16 @@ impl BingProvider {
         };
 
         if !status.is_success() {
+            if is_captcha_response(&headers, &body) {
+                return Err(EngineError::CaptchaDetected);
+            }
             if status == StatusCode::UNAUTHORIZED {
                 return Err(EngineError::Unauthorized401);
             }
             return Err(classify_http_error(status, &headers, &body));
         }
 
-        if detect_captcha_html(&body) {
+        if is_captcha_response(&headers, &body) {
             return Err(EngineError::CaptchaDetected);
         }
 
@@ -340,7 +344,17 @@ fn compute_jwt_ttl(token: &str) -> Duration {
         return DEFAULT_JWT_TTL;
     };
     let remaining = exp_secs.saturating_sub(now_secs);
-    Duration::from_secs(remaining).saturating_sub(JWT_EXPIRY_MARGIN)
+    let adjusted = Duration::from_secs(remaining).saturating_sub(JWT_EXPIRY_MARGIN);
+    if adjusted.is_zero() {
+        // Avoid /translate/auth stampede when exp is close or clocks are slightly skewed.
+        if remaining > 0 {
+            Duration::from_secs(remaining).min(MIN_JWT_TTL)
+        } else {
+            Duration::from_secs(1)
+        }
+    } else {
+        adjusted
+    }
 }
 
 /// Minimal RFC 4648 base64url decoder (no padding required).
