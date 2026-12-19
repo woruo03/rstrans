@@ -37,7 +37,7 @@ impl DaemonClient {
             .args(["--log-level", "info"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn rstrans-daemon");
 
@@ -790,7 +790,7 @@ fn daemon_exits_promptly_on_stdout_broken_pipe() {
         .args(["--log-level", "info"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn rstrans-daemon");
 

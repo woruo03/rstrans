@@ -10,7 +10,7 @@ use rstrans_extract::{DocStore, MergeLineComments};
 use rstrans_protocol::config::RuntimeConfig;
 use rstrans_protocol::rpc::{RequestId, RpcNotification, RpcResponse, methods};
 use rstrans_protocol::types::{DocSyncParams, StatusNotification};
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::logging::LogController;
@@ -60,7 +60,6 @@ pub(crate) struct DaemonState {
     pub(crate) in_flight: DashMap<RequestId, TrackedRequest>,
     pub(crate) tx_resp: mpsc::Sender<String>,
     pub(crate) log_controller: LogController,
-    pub(crate) shutdown: Arc<Notify>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -87,7 +86,6 @@ impl DaemonState {
             in_flight: DashMap::new(),
             tx_resp,
             log_controller,
-            shutdown: Arc::new(Notify::new()),
             shutdown_token: CancellationToken::new(),
         });
 

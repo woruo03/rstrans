@@ -16,7 +16,7 @@ use rstrans_protocol::config::{LogLevel, RuntimeConfig};
 use rstrans_protocol::error::{INVALID_REQUEST, PARSE_ERROR, ProtocolError};
 use rstrans_protocol::rpc::{IncomingMessage, RpcError, RpcResponse};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,7 @@ const LOG_CHANNEL_CAPACITY: usize = 512;
 /// Maximum time spent draining in-flight request tasks during graceful shutdown.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum ReadLineOutcome {
     Line(Vec<u8>),
     TooLong,
@@ -113,7 +114,6 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
     let writer_handle = tokio::spawn(stdout_writer_loop(
         rx_resp,
         rx_log,
-        Arc::clone(&state.shutdown),
         state.shutdown_token.clone(),
     ));
 
@@ -125,14 +125,14 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
     // Emit initial provider status snapshot on startup.
     state.emit_status(&state.engine.status_snapshot());
 
-    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut line_reader = BoundedLineReader::new(BufReader::new(tokio::io::stdin()));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut shutdown_requested = false;
 
     loop {
         tokio::select! {
             biased;
-            () = state.shutdown.notified() => {
+            () = state.shutdown_token.cancelled() => {
                 shutdown_requested = true;
                 break;
             }
@@ -141,7 +141,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
                     tracing::error!(error = %err, "request task panicked or was cancelled unexpectedly");
                 }
             }
-            line_res = read_bounded_line(&mut stdin, MAX_LINE_BYTES) => {
+            line_res = line_reader.next_line(MAX_LINE_BYTES) => {
                 match line_res {
                     Ok(ReadLineOutcome::Line(raw_bytes)) => {
                         let Ok(raw_text) = String::from_utf8(raw_bytes) else {
@@ -229,57 +229,75 @@ async fn shutdown_daemon(
     }
 }
 
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> std::io::Result<ReadLineOutcome> {
-    let mut buf = Vec::new();
-    let mut overflowed = false;
+/// Cancel-safe bounded NDJSON line reader that preserves partial-line state across
+/// `tokio::select!` cancellations.
+struct BoundedLineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
 
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if overflowed {
-                return Ok(ReadLineOutcome::TooLong);
-            }
-            if buf.is_empty() {
-                return Ok(ReadLineOutcome::Eof);
-            }
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            return Ok(ReadLineOutcome::Line(buf));
+impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+            overflowed: false,
         }
+    }
 
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            if !overflowed {
-                if pos <= max_bytes.saturating_sub(buf.len()) {
-                    buf.extend_from_slice(&available[..pos]);
+    async fn next_line(&mut self, max_bytes: usize) -> std::io::Result<ReadLineOutcome> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.overflowed {
+                    self.overflowed = false;
+                    self.buf.clear();
+                    return Ok(ReadLineOutcome::TooLong);
+                }
+                if self.buf.is_empty() {
+                    return Ok(ReadLineOutcome::Eof);
+                }
+                let mut line = std::mem::take(&mut self.buf);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(ReadLineOutcome::Line(line));
+            }
+
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                if !self.overflowed {
+                    if pos <= max_bytes.saturating_sub(self.buf.len()) {
+                        self.buf.extend_from_slice(&available[..pos]);
+                    } else {
+                        self.overflowed = true;
+                        self.buf.clear();
+                    }
+                }
+                self.reader.consume(pos + 1);
+                if self.overflowed {
+                    self.overflowed = false;
+                    self.buf.clear();
+                    return Ok(ReadLineOutcome::TooLong);
+                }
+                let mut line = std::mem::take(&mut self.buf);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(ReadLineOutcome::Line(line));
+            }
+
+            let len = available.len();
+            if !self.overflowed {
+                if len <= max_bytes.saturating_sub(self.buf.len()) {
+                    self.buf.extend_from_slice(available);
                 } else {
-                    overflowed = true;
-                    buf.clear();
+                    self.overflowed = true;
+                    self.buf.clear();
                 }
             }
-            reader.consume(pos + 1);
-            if overflowed {
-                return Ok(ReadLineOutcome::TooLong);
-            }
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            return Ok(ReadLineOutcome::Line(buf));
+            self.reader.consume(len);
         }
-
-        let len = available.len();
-        if !overflowed {
-            if len <= max_bytes.saturating_sub(buf.len()) {
-                buf.extend_from_slice(available);
-            } else {
-                overflowed = true;
-                buf.clear();
-            }
-        }
-        reader.consume(len);
     }
 }
 
@@ -306,7 +324,7 @@ fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) 
                 drop(guard);
                 state_clone.send_response_async(&response).await;
                 if is_shutdown {
-                    state_clone.shutdown.notify_waiters();
+                    state_clone.shutdown_token.cancel();
                 }
             });
         }
@@ -324,7 +342,6 @@ fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) 
 async fn stdout_writer_loop(
     mut rx_resp: mpsc::Receiver<String>,
     mut rx_log: mpsc::Receiver<String>,
-    shutdown: Arc<Notify>,
     shutdown_token: CancellationToken,
 ) {
     let mut stdout = tokio::io::stdout();
@@ -354,9 +371,87 @@ async fn stdout_writer_loop(
         line.push('\n');
         if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
             shutdown_token.cancel();
-            shutdown.notify_waiters();
             break;
         }
     }
     let _ = stdout.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, BufReader, duplex};
+    use tokio::sync::oneshot;
+
+    use super::{BoundedLineReader, ReadLineOutcome};
+
+    #[tokio::test]
+    async fn bounded_line_reader_preserves_partial_line_across_select_cancellation() {
+        let (mut writer_half, server) = duplex(64);
+        let mut reader = BoundedLineReader::new(BufReader::new(server));
+
+        let (wake_tx, wake_rx) = oneshot::channel::<()>();
+        drop(wake_tx);
+        writer_half
+            .write_all(br#"{"jsonrpc":"2.0","id":1,"#)
+            .await
+            .expect("write partial frame");
+        writer_half.flush().await.expect("flush partial frame");
+
+        // Trigger the competing select branch while the partial frame is already buffered.
+        let mut wake_rx = wake_rx;
+        let cancelled = tokio::select! {
+            biased;
+            () = async {
+                let _ = (&mut wake_rx).await;
+            } => true,
+            _ = reader.next_line(1024) => false,
+        };
+        assert!(cancelled, "competing branch should fire");
+
+        // Wait until next_line consumes the first chunk before cancelling it via select.
+        let (tick_tx, tick_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = tick_tx.send(());
+        });
+        let interrupted = tokio::select! {
+            _ = tick_rx => true,
+            res = reader.next_line(1024) => {
+                panic!("partial line must not complete yet: {res:?}");
+            }
+        };
+        assert!(interrupted, "select should interrupt pending next_line");
+
+        writer_half
+            .write_all(br#""method":"system/ping"}"#)
+            .await
+            .expect("write remainder");
+        writer_half.write_all(b"\n").await.expect("write newline");
+        writer_half.flush().await.expect("flush remainder");
+
+        let outcome = reader.next_line(1024).await.expect("read complete line");
+        assert_eq!(
+            outcome,
+            ReadLineOutcome::Line(br#"{"jsonrpc":"2.0","id":1,"method":"system/ping"}"#.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_recovers_after_too_long_line() {
+        let input = b"0123456789abcdef\nshort\r\n";
+        let mut reader = BoundedLineReader::new(BufReader::new(&input[..]));
+
+        assert_eq!(
+            reader.next_line(8).await.expect("read oversized line"),
+            ReadLineOutcome::TooLong
+        );
+        assert_eq!(
+            reader.next_line(8).await.expect("read following line"),
+            ReadLineOutcome::Line(b"short".to_vec())
+        );
+        assert_eq!(
+            reader.next_line(8).await.expect("read eof"),
+            ReadLineOutcome::Eof
+        );
+    }
 }
