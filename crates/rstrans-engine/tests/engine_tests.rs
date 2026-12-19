@@ -1,0 +1,1059 @@
+//! Offline integration and `wiremock` tests covering all 6 anti-429 layers,
+//! 4 providers, glossary/placeholder protection, language detection, and naming.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rstrans_engine::{
+    BatchTranslateRequest, BoxFuture, CircuitBreaker, Clock, EngineError, Glossary, NoopStore,
+    ProtectionStyle, ProviderEnabled, SkipTargetLang, StoreEntry, StoreKey, TranslationEngine,
+    TranslationStore, TripReason, detect_language, generate_candidates, is_target_language,
+    parse_retry_after, protect, resolve_bidirectional_target, restore,
+};
+use rstrans_protocol::config::{
+    CircuitBreakerConfig, GlossaryConfig, NamingStyle, ProviderConfig, ProviderType,
+    RateLimitConfig, RuntimeConfig,
+};
+use rstrans_protocol::types::CircuitBreakerStateKind;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Deterministic injectable clock for testing cooldowns and `Retry-After` without sleeping.
+#[derive(Debug, Clone)]
+struct MockClock {
+    now: Arc<Mutex<Instant>>,
+}
+
+impl MockClock {
+    fn new() -> Self {
+        Self {
+            now: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
+    fn advance(&self, duration: Duration) {
+        let mut guard = self.now.lock().expect("mock clock mutex");
+        *guard += duration;
+    }
+}
+
+impl Clock for MockClock {
+    fn now(&self) -> Instant {
+        *self.now.lock().expect("mock clock mutex")
+    }
+}
+
+/// In-memory `TranslationStore` used for cache-before-circuit and persistence assertions.
+#[derive(Debug, Default)]
+struct InMemoryTestStore {
+    map: Mutex<HashMap<String, String>>,
+}
+
+impl InMemoryTestStore {
+    fn insert(&self, key: &StoreKey, translation: &str) {
+        self.map
+            .lock()
+            .expect("store mutex")
+            .insert(key.blake3_hex(), translation.to_owned());
+    }
+
+    fn len(&self) -> usize {
+        self.map.lock().expect("store mutex").len()
+    }
+}
+
+impl TranslationStore for InMemoryTestStore {
+    fn get_batch<'a>(
+        &'a self,
+        keys: &'a [StoreKey],
+    ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
+        let hits: Vec<Option<String>> = {
+            let map = self.map.lock().expect("store mutex");
+            keys.iter()
+                .map(|k| map.get(&k.blake3_hex()).cloned())
+                .collect()
+        };
+        Box::pin(async move { Ok(hits) })
+    }
+
+    fn put_batch<'a>(
+        &'a self,
+        entries: &'a [StoreEntry],
+    ) -> BoxFuture<'a, Result<(), EngineError>> {
+        {
+            let mut map = self.map.lock().expect("store mutex");
+            for entry in entries {
+                map.insert(entry.key.blake3_hex(), entry.translation.clone());
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn fast_rl() -> RateLimitConfig {
+    RateLimitConfig {
+        max_concurrency: 4,
+        requests_per_sec: 100.0,
+        burst: 20,
+    }
+}
+
+fn deterministic_cb() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        base_cooldown_secs: 30,
+        captcha_base_cooldown_secs: 60,
+        max_cooldown_secs: 300,
+        failure_threshold: 3,
+        jitter_ratio: 0.0,
+    }
+}
+
+fn google2_cfg(id: &str, base_url: &str) -> ProviderConfig {
+    ProviderConfig {
+        id: id.to_owned(),
+        r#type: ProviderType::Google2,
+        enabled: true,
+        mirror: None,
+        base_url: Some(base_url.to_owned()),
+        model: None,
+        api_key_secret: None,
+        api_key_env: None,
+        api_key: None,
+        rate_limit: Some(fast_rl()),
+        batch: None,
+        timeout_ms: Some(5_000),
+    }
+}
+
+fn bing_cfg(id: &str, base_url: &str) -> ProviderConfig {
+    ProviderConfig {
+        id: id.to_owned(),
+        r#type: ProviderType::Bing,
+        enabled: true,
+        mirror: None,
+        base_url: Some(base_url.to_owned()),
+        model: None,
+        api_key_secret: None,
+        api_key_env: None,
+        api_key: None,
+        rate_limit: Some(fast_rl()),
+        batch: None,
+        timeout_ms: Some(5_000),
+    }
+}
+
+fn openai_cfg(id: &str, base_url: &str, api_key: Option<&str>) -> ProviderConfig {
+    ProviderConfig {
+        id: id.to_owned(),
+        r#type: ProviderType::OpenaiCompatible,
+        enabled: true,
+        mirror: None,
+        base_url: Some(base_url.to_owned()),
+        model: Some("test-model".to_owned()),
+        api_key_secret: None,
+        api_key_env: None,
+        api_key: api_key.map(str::to_owned),
+        rate_limit: Some(fast_rl()),
+        batch: None,
+        timeout_ms: Some(5_000),
+    }
+}
+
+fn base_config(providers: Vec<ProviderConfig>) -> RuntimeConfig {
+    RuntimeConfig {
+        providers,
+        circuit_breaker: deterministic_cb(),
+        glossary: GlossaryConfig {
+            enabled: false,
+            ..GlossaryConfig::default()
+        },
+        ..RuntimeConfig::default()
+    }
+}
+
+// 1. HTTP 429 trips Open immediately with 0 local retries (exact 1 request).
+#[tokio::test]
+async fn test_429_trips_open_immediately_with_zero_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("Too Many Requests"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let clock = Arc::new(MockClock::new());
+    let engine = TranslationEngine::with_clock(
+        base_config(vec![google2_cfg("google2", &server.uri())]),
+        Arc::new(NoopStore),
+        clock,
+    )
+    .unwrap();
+
+    let err = engine
+        .translate_single(
+            "hello world",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, EngineError::AllProvidersRateLimited { .. }),
+        "expected AllProvidersRateLimited, got {err:?}"
+    );
+    let statuses = engine.provider_statuses();
+    assert_eq!(statuses.len(), 1, "expected 1 provider status");
+    assert_eq!(
+        statuses[0].state,
+        CircuitBreakerStateKind::Open,
+        "expected breaker to trip Open on first 429"
+    );
+
+    // Second call must fail fast without hitting the mock server again.
+    let err2 = engine
+        .translate_single(
+            "another sentence",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, EngineError::AllProvidersRateLimited { .. }),
+        "expected fail-fast AllProvidersRateLimited, got {err2:?}"
+    );
+}
+
+// 2. HTTP 200 Google CAPTCHA / "unusual traffic" HTML trips Open with captcha_base_cooldown_secs.
+#[tokio::test]
+async fn test_http_200_captcha_html_trips_open_with_captcha_cooldown() {
+    let server = MockServer::start().await;
+    let captcha_html = r"<html><head><title>Sorry...</title></head><body>Our systems have detected unusual traffic from your computer network. <form action='/sorry/index'></form></body></html>";
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(captcha_html))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let clock = Arc::new(MockClock::new());
+    let mut cfg = base_config(vec![google2_cfg("google2", &server.uri())]);
+    cfg.circuit_breaker.base_cooldown_secs = 30;
+    cfg.circuit_breaker.captcha_base_cooldown_secs = 60;
+    cfg.circuit_breaker.jitter_ratio = 0.0;
+
+    let engine =
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock))
+            .unwrap();
+
+    let err = engine
+        .translate_single(
+            "hello world",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            EngineError::AllProvidersRateLimited {
+                next_retry_after_secs: 60
+            }
+        ),
+        "expected 60s captcha cooldown, got {err:?}"
+    );
+
+    clock.advance(Duration::from_secs(59));
+    let status = engine.provider_statuses();
+    assert_eq!(
+        status[0].state,
+        CircuitBreakerStateKind::Open,
+        "should still be Open after 59s"
+    );
+    assert_eq!(
+        status[0].retry_after_secs,
+        Some(1),
+        "should report 1s remaining at 59s"
+    );
+}
+
+// 3. Retry-After header overrides shorter computed backoff and clamps to max_cooldown_secs.
+#[tokio::test]
+async fn test_retry_after_overrides_backoff_and_clamps() {
+    assert_eq!(
+        parse_retry_after("120"),
+        Some(Duration::from_secs(120)),
+        "should parse integer seconds"
+    );
+    assert_eq!(parse_retry_after("-5"), None, "should ignore negative");
+    assert_eq!(parse_retry_after("0"), None, "should ignore zero");
+    assert_eq!(parse_retry_after("invalid"), None, "should ignore invalid");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "120"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let clock = Arc::new(MockClock::new());
+    let mut cfg = base_config(vec![google2_cfg("google2", &server.uri())]);
+    cfg.circuit_breaker.base_cooldown_secs = 30;
+    cfg.circuit_breaker.max_cooldown_secs = 300;
+    cfg.circuit_breaker.jitter_ratio = 0.0;
+
+    let engine =
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock))
+            .unwrap();
+    let _ = engine
+        .translate_single(
+            "hello",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        engine.provider_statuses()[0].retry_after_secs,
+        Some(120),
+        "Retry-After 120s should override 30s base backoff"
+    );
+
+    // Verify clamping against max_cooldown_secs.
+    let cb = CircuitBreaker::with_clock(deterministic_cb(), clock);
+    cb.record_failure(TripReason::RateLimited429, Some(Duration::from_secs(999)));
+    assert_eq!(
+        cb.retry_after_secs(),
+        Some(300),
+        "Retry-After 999s must clamp to max_cooldown_secs 300s"
+    );
+}
+
+// 4. HalfOpen allows strictly 1 probe under concurrent load.
+#[tokio::test]
+async fn test_half_open_single_probe_gate() {
+    let clock = Arc::new(MockClock::new());
+    let cb = Arc::new(CircuitBreaker::with_clock(
+        deterministic_cb(),
+        Arc::<MockClock>::clone(&clock),
+    ));
+    cb.record_failure(TripReason::RateLimited429, None);
+    assert_eq!(
+        cb.state_kind(),
+        CircuitBreakerStateKind::Open,
+        "must be Open after 429"
+    );
+
+    clock.advance(Duration::from_secs(31));
+
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let cb = Arc::clone(&cb);
+        let acq = Arc::clone(&acquired);
+        let rej = Arc::clone(&rejected);
+        let bar = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            match cb.acquire() {
+                Ok(permit) => {
+                    acq.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    permit.record_success(&cb);
+                }
+                Err(_) => {
+                    rej.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    assert_eq!(
+        acquired.load(Ordering::SeqCst),
+        1,
+        "exactly one concurrent caller may acquire the HalfOpen probe"
+    );
+    assert_eq!(
+        rejected.load(Ordering::SeqCst),
+        15,
+        "all other 15 concurrent callers must fail fast"
+    );
+    assert_eq!(
+        cb.state_kind(),
+        CircuitBreakerStateKind::Closed,
+        "breaker must close after probe succeeds"
+    );
+}
+
+// 5. Dropping/cancelling ProbeGuard releases HalfOpen probe slot (no deadlock).
+#[test]
+fn test_probe_guard_drop_releases_slot_no_deadlock() {
+    let clock = Arc::new(MockClock::new());
+    let cb = CircuitBreaker::with_clock(deterministic_cb(), Arc::<MockClock>::clone(&clock));
+    cb.record_failure(TripReason::RateLimited429, None);
+    clock.advance(Duration::from_secs(31));
+
+    let first_permit = cb.acquire().expect("first probe should acquire");
+    assert!(
+        cb.acquire().is_err(),
+        "second caller must be rejected while probe is in flight"
+    );
+
+    // Simulate cancellation/panic drop without calling record_success/record_failure.
+    drop(first_permit);
+
+    assert_eq!(
+        cb.state_kind(),
+        CircuitBreakerStateKind::HalfOpen,
+        "dropping unresolved ProbeGuard keeps breaker HalfOpen"
+    );
+    let second_permit = cb
+        .acquire()
+        .expect("probe slot must be released after ProbeGuard drop");
+    second_permit.record_success(&cb);
+    assert_eq!(
+        cb.state_kind(),
+        CircuitBreakerStateKind::Closed,
+        "second probe succeeding should close the breaker"
+    );
+}
+
+// 6. Cache hit succeeds even when ALL providers are Open.
+#[tokio::test]
+async fn test_cache_hit_succeeds_when_all_providers_open() {
+    let server = MockServer::start().await;
+    // Expect 1 initial 429; after breaker trips, cached call must hit 0 times.
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(InMemoryTestStore::default());
+    let glossary = Glossary::from_config(&GlossaryConfig {
+        enabled: false,
+        ..GlossaryConfig::default()
+    });
+    let key = StoreKey {
+        text: "cached sentence".to_owned(),
+        source_lang: "en".to_owned(),
+        target_lang: "zh-CN".to_owned(),
+        glossary_hash: glossary.hash().to_owned(),
+    };
+    store.insert(&key, "已缓存的句子");
+
+    let clock = Arc::new(MockClock::new());
+    let engine = TranslationEngine::with_clock(
+        base_config(vec![google2_cfg("google2", &server.uri())]),
+        store,
+        clock,
+    )
+    .unwrap();
+
+    // Trip the only provider Open.
+    let err = engine
+        .translate_single(
+            "uncached text",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::AllProvidersRateLimited { .. }),
+        "uncached request must trip breaker, got {err:?}"
+    );
+    assert_eq!(
+        engine.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Open,
+        "provider must be Open"
+    );
+
+    // Now request the cached item — must succeed from cache!
+    let item = engine
+        .translate_single(
+            "cached sentence",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("cache hit must succeed even when all providers are Open");
+    assert!(item.from_cache, "item should be marked from_cache");
+    assert_eq!(item.text, "已缓存的句子", "cached text mismatch");
+}
+
+// 7. Dynamic ordered providers: single open fails, [google2, bing] fails over, [bing, google2] calls bing first.
+#[tokio::test]
+async fn test_dynamic_ordered_providers_failover_and_reorder() {
+    let google_srv = MockServer::start().await;
+    let bing_srv = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&google_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate/auth"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("mock-jwt"))
+        .mount(&bing_srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "translations": [{ "text": "来自Bing" }] }])),
+        )
+        .mount(&bing_srv)
+        .await;
+
+    let clock = Arc::new(MockClock::new());
+
+    // [google2] alone fails with AllProvidersRateLimited.
+    let engine = TranslationEngine::with_clock(
+        base_config(vec![google2_cfg("google2", &google_srv.uri())]),
+        Arc::new(NoopStore),
+        clock,
+    )
+    .unwrap();
+
+    let err = engine
+        .translate_single(
+            "hello",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::AllProvidersRateLimited { .. }),
+        "single rate-limited provider must return AllProvidersRateLimited"
+    );
+
+    // [google2, bing] fails over to bing.
+    engine
+        .update_config(base_config(vec![
+            google2_cfg("google2", &google_srv.uri()),
+            bing_cfg("bing", &bing_srv.uri()),
+        ]))
+        .unwrap();
+
+    let res = engine
+        .translate_single(
+            "hello failover",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("should fail over to bing");
+    assert_eq!(res.provider_id, "bing", "expected failover to bing");
+    assert_eq!(res.text, "来自Bing", "expected bing translation");
+
+    // Reorder to [bing, google2] with a fresh google mock expecting 0 requests.
+    let untouched_google = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["来自Google"]])))
+        .expect(0)
+        .mount(&untouched_google)
+        .await;
+
+    engine
+        .update_config(base_config(vec![
+            bing_cfg("bing", &bing_srv.uri()),
+            google2_cfg("google2", &untouched_google.uri()),
+        ]))
+        .unwrap();
+
+    let res2 = engine
+        .translate_single(
+            "hello reorder",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reordered [bing, google2] should call bing first");
+    assert_eq!(res2.provider_id, "bing", "bing must be called first");
+}
+
+// 8. Bing 401 refreshes JWT once without tripping breaker; 401 after refresh trips breaker.
+#[tokio::test]
+async fn test_bing_401_refreshes_jwt_once_then_trips_on_second_401() {
+    let bing_srv = MockServer::start().await;
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_clone = Arc::clone(&auth_hits);
+
+    Mock::given(method("GET"))
+        .and(path("/translate/auth"))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = auth_hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string(format!("jwt-{n}"))
+        })
+        .mount(&bing_srv)
+        .await;
+
+    // First token jwt-0 returns 401; refreshed token jwt-1 succeeds!
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(header("authorization", "Bearer jwt-0"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&bing_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(header("authorization", "Bearer jwt-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "translations": [{ "text": "刷新成功" }] }])),
+        )
+        .mount(&bing_srv)
+        .await;
+
+    let clock = Arc::new(MockClock::new());
+    let engine = TranslationEngine::with_clock(
+        base_config(vec![bing_cfg("bing", &bing_srv.uri())]),
+        Arc::new(NoopStore),
+        Arc::<MockClock>::clone(&clock),
+    )
+    .unwrap();
+
+    let ok = engine
+        .translate_single(
+            "token test",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("bing should refresh JWT once and succeed");
+    assert_eq!(ok.text, "刷新成功", "expected refreshed translation");
+    assert_eq!(
+        auth_hits.load(Ordering::SeqCst),
+        2,
+        "auth endpoint should be called exactly twice (initial + 1 refresh)"
+    );
+    assert_eq!(
+        engine.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Closed,
+        "breaker must remain Closed after successful 401 JWT refresh"
+    );
+
+    // Persistent 401 after refresh MUST trip breaker Open.
+    let bad_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/translate/auth"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("always-bad-jwt"))
+        .mount(&bad_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(2)
+        .mount(&bad_srv)
+        .await;
+
+    let engine2 = TranslationEngine::with_clock(
+        base_config(vec![bing_cfg("bing", &bad_srv.uri())]),
+        Arc::new(NoopStore),
+        clock,
+    )
+    .unwrap();
+    let err = engine2
+        .translate_single(
+            "still unauthorized",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::AllProvidersRateLimited { .. }),
+        "persistent 401 after refresh must trip breaker, got {err:?}"
+    );
+    assert_eq!(
+        engine2.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Open,
+        "breaker must trip Open on 401 after refresh"
+    );
+}
+
+// 9. Code placeholders, URLs, format specifiers, and glossary DNT survive intact.
+#[test]
+fn test_protect_and_restore_both_styles() {
+    let mut terms = BTreeMap::new();
+    terms.insert("rate limiter".to_owned(), "限流器".to_owned());
+    let glossary = Glossary::from_config(&GlossaryConfig {
+        enabled: true,
+        use_builtin_tech_terms: true,
+        do_not_translate: vec!["MyCustomSDK".to_owned()],
+        terms,
+    });
+
+    let source = "Use `tokio::spawn` with %s and {count} via ${HOME} or https://example.com/api for the rate limiter in MyCustomSDK and borrow checker:\n```rust\nlet x = 1;\n```";
+
+    // OpaqueToken style (google1 / openaiCompatible).
+    let masked_opaque = protect(source, ProtectionStyle::OpaqueToken, &glossary);
+    assert!(
+        masked_opaque.masked.contains("__RST0__"),
+        "expected opaque token placeholder"
+    );
+    assert!(
+        !masked_opaque.masked.contains("https://example.com/api"),
+        "URL should be masked"
+    );
+    let restored_opaque = restore(&masked_opaque, &masked_opaque.masked);
+    assert!(
+        restored_opaque.missing_tokens.is_empty(),
+        "no opaque tokens should be missing: {:?}",
+        restored_opaque.missing_tokens
+    );
+    assert!(
+        restored_opaque.text.contains("`tokio::spawn`"),
+        "inline code missing"
+    );
+    assert!(
+        restored_opaque.text.contains("https://example.com/api"),
+        "URL missing"
+    );
+    assert!(restored_opaque.text.contains("%s"), "printf token missing");
+    assert!(
+        restored_opaque.text.contains("{count}"),
+        "brace placeholder missing"
+    );
+    assert!(
+        restored_opaque.text.contains("${HOME}"),
+        "dollar-brace placeholder missing"
+    );
+    assert!(
+        restored_opaque.text.contains("MyCustomSDK"),
+        "custom DNT missing"
+    );
+    assert!(
+        restored_opaque.text.contains("borrow checker"),
+        "builtin DNT missing"
+    );
+    assert!(
+        restored_opaque.text.contains("限流器"),
+        "glossary term replacement missing"
+    );
+    assert!(
+        restored_opaque.text.contains("```rust\nlet x = 1;\n```"),
+        "fenced code block missing"
+    );
+
+    // HtmlSpan style (google2 / bing).
+    let masked_html = protect(source, ProtectionStyle::HtmlSpan, &glossary);
+    assert!(
+        masked_html
+            .masked
+            .contains(r#"<span class="notranslate" translate="no">"#),
+        "expected HTML notranslate span"
+    );
+    let restored_html = restore(&masked_html, &masked_html.masked);
+    assert!(
+        restored_html.missing_tokens.is_empty(),
+        "no HTML protected spans should be missing: {:?}",
+        restored_html.missing_tokens
+    );
+    assert!(
+        restored_html.text.contains("`tokio::spawn`"),
+        "inline code missing in HTML restore"
+    );
+    assert!(
+        restored_html.text.contains("限流器"),
+        "glossary term missing in HTML restore"
+    );
+
+    // Missing token detection.
+    let dropped = restore(&masked_opaque, "translation dropped everything");
+    assert!(
+        !dropped.missing_tokens.is_empty(),
+        "missing tokens must be reported"
+    );
+}
+
+// 10. Variable naming strips articles/stop-words and generates all 5 styles deduplicated.
+#[test]
+fn test_naming_strips_stop_words_and_generates_styles() {
+    let styles = NamingStyle::default_styles();
+    let candidates = generate_candidates("the getUserID of the HTTP server!", &styles);
+    let names: Vec<(&NamingStyle, &str)> = candidates
+        .iter()
+        .map(|c| (&c.style, c.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (&NamingStyle::CamelCase, "getUserIdHttpServer"),
+            (&NamingStyle::PascalCase, "GetUserIdHttpServer"),
+            (&NamingStyle::SnakeCase, "get_user_id_http_server"),
+            (&NamingStyle::ScreamingSnakeCase, "GET_USER_ID_HTTP_SERVER"),
+            (&NamingStyle::KebabCase, "get-user-id-http-server"),
+        ],
+        "unexpected multi-word naming candidates"
+    );
+
+    // Single word deduplicates identical camel/snake/kebab results.
+    let single = generate_candidates("the user", &styles);
+    assert_eq!(
+        single.len(),
+        3,
+        "single word should deduplicate to user / User / USER, got {single:?}"
+    );
+}
+
+// 11. OpenAI batch JSON parsing + mismatch fallback + glossary prompt injection.
+#[tokio::test]
+async fn test_openai_batch_json_fallback_and_glossary_prompt() {
+    let srv = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saw_glossary = Arc::new(Mutex::new(false));
+    let calls_clone = Arc::clone(&calls);
+    let saw_glossary_clone = Arc::clone(&saw_glossary);
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = req.body_json().unwrap();
+            let sys = body["messages"][0]["content"].as_str().unwrap_or_default();
+            if sys.contains("rate limiter") && sys.contains("限流器") {
+                *saw_glossary_clone.lock().unwrap() = true;
+            }
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Deliberate length mismatch on batch call to trigger single-item fallback.
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{ "message": { "content": r#"{"translations":["only-one"]}"# } }]
+                }))
+            } else {
+                let user_text = body["messages"][1]["content"].as_str().unwrap_or("[]");
+                let items: Vec<String> = serde_json::from_str(user_text).unwrap_or_default();
+                let resp_content =
+                    json!({ "translations": [format!("译:{}", items[0])] }).to_string();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{ "message": { "content": resp_content } }]
+                }))
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let mut terms = BTreeMap::new();
+    terms.insert("rate limiter".to_owned(), "限流器".to_owned());
+    let cfg = RuntimeConfig {
+        providers: vec![openai_cfg("openai", &srv.uri(), Some("sk-test"))],
+        circuit_breaker: deterministic_cb(),
+        glossary: GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: true,
+            do_not_translate: Vec::new(),
+            terms,
+        },
+        ..RuntimeConfig::default()
+    };
+
+    let engine = TranslationEngine::new(cfg, Arc::new(NoopStore)).unwrap();
+    let res = engine
+        .translate_batch(
+            BatchTranslateRequest {
+                items: vec!["rate limiter".to_owned(), "cache hit".to_owned()],
+                source_lang: Some("en".to_owned()),
+                target_lang: Some("zh-CN".to_owned()),
+                skip_target_lang: SkipTargetLang::Enabled,
+                mode: rstrans_engine::TranslateMode::Standard,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("batch fallback should succeed");
+
+    assert_eq!(res.items.len(), 2, "expected 2 translated items");
+    assert!(
+        *saw_glossary.lock().unwrap(),
+        "openai system prompt must inject matched glossary terms"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "expected 1 mismatched batch call + 2 single-item fallback calls"
+    );
+    assert!(
+        res.items[0].text.starts_with("译:"),
+        "expected fallback translation prefix, got {:?}",
+        res.items[0].text
+    );
+
+    // Ensure non-localhost OpenAI without api_key reports clear Config error.
+    let missing_key_cfg = openai_cfg("deepseek", "https://api.deepseek.com/v1", None);
+    let err = rstrans_engine::build_provider(&missing_key_cfg, &RuntimeConfig::default().network)
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Config(_)),
+        "expected Config error for missing key on non-localhost, got {err:?}"
+    );
+}
+
+// 12. Language detection (zh-CN skip + bidirectional zh-CN <-> en reversal).
+#[test]
+fn test_language_detection_and_bidirectional_target() {
+    assert_eq!(
+        detect_language("这是一个测试注释"),
+        "zh",
+        "should detect Chinese"
+    );
+    assert_eq!(
+        detect_language("これはテストです"),
+        "ja",
+        "should detect Japanese"
+    );
+    assert_eq!(
+        detect_language("이것은 테스트입니다"),
+        "ko",
+        "should detect Korean"
+    );
+    assert_eq!(
+        detect_language("This is a Rust comment"),
+        "en",
+        "should detect English"
+    );
+    assert!(
+        is_target_language("这是一段中文注释", "zh-CN"),
+        "zh-CN text should be skipped when target is zh-CN"
+    );
+    assert!(
+        !is_target_language("This is an English comment", "zh-CN"),
+        "English text should not be skipped when target is zh-CN"
+    );
+    assert_eq!(
+        resolve_bidirectional_target("这是一段中文注释", "zh-CN", "en"),
+        "en",
+        "Chinese input should flip target to English"
+    );
+    assert_eq!(
+        resolve_bidirectional_target("Translate this sentence", "zh-CN", "en"),
+        "zh-CN",
+        "English input should keep target zh-CN"
+    );
+}
+
+// Extra: Google1 GET query parsing + SingleFlight dedup + update_config selective breaker reset.
+#[tokio::test]
+async fn test_google1_single_flight_and_selective_config_reset() {
+    let g1_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/translate_a/single"))
+        .and(query_param("client", "gtx"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(40))
+                .set_body_json(json!([[["你好", "hello"], ["世界", "world"]]])),
+        )
+        .expect(1)
+        .mount(&g1_srv)
+        .await;
+
+    let store = Arc::new(InMemoryTestStore::default());
+    let g1_cfg = ProviderConfig {
+        id: "google1".to_owned(),
+        r#type: ProviderType::Google1,
+        enabled: true,
+        mirror: None,
+        base_url: Some(g1_srv.uri()),
+        model: None,
+        api_key_secret: None,
+        api_key_env: None,
+        api_key: None,
+        rate_limit: Some(fast_rl()),
+        batch: None,
+        timeout_ms: Some(5_000),
+    };
+
+    let clock = Arc::new(MockClock::new());
+    let engine = TranslationEngine::with_clock(
+        base_config(vec![g1_cfg.clone()]),
+        Arc::<InMemoryTestStore>::clone(&store),
+        clock,
+    )
+    .unwrap();
+
+    // Launch 5 identical concurrent requests — SingleFlight must coalesce into 1 HTTP call.
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let eng = engine.clone();
+        handles.push(tokio::spawn(async move {
+            eng.translate_single(
+                "hello world",
+                Some("en"),
+                Some("zh-CN"),
+                SkipTargetLang::Enabled,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    for h in handles {
+        let item = h.await.unwrap();
+        assert_eq!(item.text, "你好世界", "google1 should join segments");
+    }
+    assert_eq!(store.len(), 1, "translated entry must be cached");
+
+    // Trip breaker, then update config with unchanged URL (no reset) vs changed URL (reset!).
+    let cb_status = ProviderEnabled::from(true);
+    assert!(cb_status.as_flag(), "enabled flag round-trip");
+
+    let mut unchanged = base_config(vec![g1_cfg.clone()]);
+    unchanged.languages.target = "ja".to_owned();
+    let resets = engine.update_config(unchanged).unwrap();
+    assert!(resets.is_empty(), "unchanged provider must not reset");
+
+    let mut changed_cfg = g1_cfg;
+    changed_cfg.base_url = Some("http://127.0.0.1:9".to_owned());
+    let resets2 = engine
+        .update_config(base_config(vec![changed_cfg]))
+        .unwrap();
+    assert_eq!(
+        resets2,
+        vec!["google1".to_owned()],
+        "changed base_url must reset provider breaker"
+    );
+}
