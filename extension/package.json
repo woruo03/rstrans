@@ -1,0 +1,663 @@
+{
+  "name": "rstrans",
+  "displayName": "RsTrans",
+  "description": "由 Rust 守护进程驱动的高性能代码翻译工具（悬停翻译、注释浏览模式、变量名生成、Markdown 双语预览与侧边栏快译）",
+  "version": "0.1.0",
+  "publisher": "rstrans",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "rstrans.toggleHover",
+        "title": "RsTrans: 切换悬停翻译",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "rstrans.toggleBrowse",
+        "title": "RsTrans: 切换注释浏览模式",
+        "icon": "$(book)"
+      },
+      {
+        "command": "rstrans.toggleBrowseViewMode",
+        "title": "RsTrans: 切换注释浏览视图（并排 / 替换）",
+        "icon": "$(layout-sidebar-right)"
+      },
+      {
+        "command": "rstrans.translateAndReplace",
+        "title": "RsTrans: 翻译并替换"
+      },
+      {
+        "command": "rstrans.replaceFromHover",
+        "title": "RsTrans: 从悬停一键替换"
+      },
+      {
+        "command": "rstrans.toVariableName",
+        "title": "RsTrans: 翻译为变量名"
+      },
+      {
+        "command": "rstrans.openMarkdownPreview",
+        "title": "RsTrans: 打开 Markdown 翻译预览",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "rstrans.openSettings",
+        "title": "RsTrans: 打开设置",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "rstrans.manageProviders",
+        "title": "RsTrans: 管理翻译 Provider",
+        "icon": "$(list-ordered)"
+      },
+      {
+        "command": "rstrans.testProviders",
+        "title": "RsTrans: 测试翻译 Provider 连通性",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "rstrans.setApiKey",
+        "title": "RsTrans: 设置 API Key (SecretStorage)",
+        "icon": "$(key)"
+      },
+      {
+        "command": "rstrans.clearApiKey",
+        "title": "RsTrans: 清除 API Key (SecretStorage)",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "rstrans.resetCircuitBreakers",
+        "title": "RsTrans: 重置熔断器",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "rstrans.clearCache",
+        "title": "RsTrans: 清除翻译缓存",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "rstrans.clearHistory",
+        "title": "RsTrans: 清空翻译历史",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "rstrans.restartDaemon",
+        "title": "RsTrans: 重启守护进程",
+        "icon": "$(sync)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "rstrans.toggleHover",
+        "key": "alt+shift+h"
+      },
+      {
+        "command": "rstrans.toggleBrowse",
+        "key": "alt+shift+b",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "rstrans.toggleBrowseViewMode",
+        "key": "alt+shift+v",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "rstrans.translateAndReplace",
+        "key": "alt+shift+r",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "rstrans.toVariableName",
+        "key": "alt+shift+n",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "rstrans.toggleBrowse",
+          "when": "!rstrans.browseModeActive && editorTextFocus",
+          "group": "navigation@90"
+        },
+        {
+          "command": "rstrans.toggleBrowse",
+          "when": "rstrans.browseModeActive",
+          "group": "navigation@90"
+        },
+        {
+          "command": "rstrans.toggleBrowseViewMode",
+          "when": "rstrans.browseModeActive",
+          "group": "navigation@91"
+        },
+        {
+          "command": "rstrans.openMarkdownPreview",
+          "when": "editorLangId == markdown",
+          "group": "navigation@92"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "rstrans.translateAndReplace",
+          "when": "editorTextFocus",
+          "group": "rstrans@1"
+        },
+        {
+          "command": "rstrans.toVariableName",
+          "when": "editorTextFocus",
+          "group": "rstrans@2"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rstrans",
+          "title": "RsTrans",
+          "icon": "media/rstrans-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "rstrans": [
+        {
+          "id": "rstrans.sidebarView",
+          "type": "webview",
+          "name": "快译与历史"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "RsTrans",
+      "properties": {
+        "rstrans.providers": {
+          "type": "array",
+          "order": 1,
+          "default": [
+            {
+              "id": "google2",
+              "type": "google2",
+              "enabled": true
+            }
+          ],
+          "description": "按优先级排序的翻译 Provider 列表。系统严格按此顺序路由和降级；默认仅包含一个 google2。",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "type"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Provider 实例唯一标识（例如 google2、deepseek）。"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "google2",
+                  "google1",
+                  "bing",
+                  "openaiCompatible"
+                ],
+                "description": "后端协议类型。"
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true,
+                "description": "是否启用此 Provider 参与路由。"
+              },
+              "mirror": {
+                "type": "string",
+                "description": "可选：Web 翻译服务的镜像域名覆盖。"
+              },
+              "baseUrl": {
+                "type": "string",
+                "description": "可选：自定义或 OpenAI 兼容接口的 Base URL。"
+              },
+              "model": {
+                "type": "string",
+                "description": "可选：LLM Provider 使用的模型名称。"
+              },
+              "apiKeySecret": {
+                "type": "string",
+                "description": "可选：保存在 VS Code SecretStorage 中的 API Key 名称（通过 \"RsTrans: 设置 API Key\" 配置，避免在 settings.json 中写入明文密钥）。"
+              },
+              "apiKeyEnv": {
+                "type": "string",
+                "description": "可选：用于读取 API Key 的环境变量名。"
+              },
+              "rateLimit": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "可选：此 Provider 的令牌桶限流参数覆盖。",
+                "properties": {
+                  "maxConcurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 2,
+                    "description": "最大并发 HTTP 请求数。"
+                  },
+                  "requestsPerSec": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 4,
+                    "description": "每秒补充的请求令牌数。"
+                  },
+                  "burst": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 8,
+                    "description": "最大突发令牌容量。"
+                  }
+                }
+              },
+              "batch": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "可选：此 Provider 的批处理阈值覆盖。",
+                "properties": {
+                  "maxItems": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 20,
+                    "description": "单次批量请求最多合并的条目数。"
+                  },
+                  "maxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 4000,
+                    "description": "单次批量请求最大总字符数。"
+                  }
+                }
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 500,
+                "description": "可选：此 Provider 的请求超时时间（毫秒）。"
+              }
+            }
+          }
+        },
+        "rstrans.languages.source": {
+          "type": "string",
+          "order": 10,
+          "default": "auto",
+          "description": "源语言代码（默认为 \"auto\" 自动检测）。"
+        },
+        "rstrans.languages.target": {
+          "type": "string",
+          "order": 11,
+          "default": "zh-CN",
+          "description": "主目标语言代码（例如 \"zh-CN\"、\"en\"、\"ja\"）。"
+        },
+        "rstrans.languages.secondary": {
+          "type": "string",
+          "order": 12,
+          "default": "en",
+          "description": "双向替换时使用的副目标语言代码。"
+        },
+        "rstrans.languages.skipIfTargetLang": {
+          "type": "boolean",
+          "order": 13,
+          "default": true,
+          "description": "当源文本已属于目标语言时跳过翻译。"
+        },
+        "rstrans.network.proxy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "order": 20,
+          "default": null,
+          "description": "可选：HTTP 或 SOCKS 代理地址（例如 http://127.0.0.1:7890）。"
+        },
+        "rstrans.network.timeoutMs": {
+          "type": "integer",
+          "order": 21,
+          "minimum": 500,
+          "default": 15000,
+          "description": "默认 HTTP 请求超时时间（毫秒）。"
+        },
+        "rstrans.circuitBreaker.baseCooldownSecs": {
+          "type": "integer",
+          "order": 30,
+          "minimum": 1,
+          "default": 30,
+          "description": "普通故障触发熔断后的基础冷却时长（秒）。"
+        },
+        "rstrans.circuitBreaker.captchaBaseCooldownSecs": {
+          "type": "integer",
+          "order": 31,
+          "minimum": 1,
+          "default": 60,
+          "description": "触发验证码或 429 限流后的基础冷却时长（秒）。"
+        },
+        "rstrans.circuitBreaker.maxCooldownSecs": {
+          "type": "integer",
+          "order": 32,
+          "minimum": 1,
+          "default": 300,
+          "description": "指数退避冷却时间上限（秒）。"
+        },
+        "rstrans.circuitBreaker.failureThreshold": {
+          "type": "integer",
+          "order": 33,
+          "minimum": 1,
+          "default": 3,
+          "description": "连续失败多少次后开启熔断器。"
+        },
+        "rstrans.circuitBreaker.jitterRatio": {
+          "type": "number",
+          "order": 34,
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.1,
+          "description": "冷却时长随机抖动比例（0.0 - 1.0）。"
+        },
+        "rstrans.cache.enabled": {
+          "type": "boolean",
+          "order": 40,
+          "default": true,
+          "description": "是否启用内存与磁盘翻译缓存。"
+        },
+        "rstrans.cache.maxMemoryEntries": {
+          "type": "integer",
+          "order": 41,
+          "minimum": 100,
+          "default": 5000,
+          "description": "内存 LRU 缓存最大条目数。"
+        },
+        "rstrans.cache.maxDiskEntries": {
+          "type": "integer",
+          "order": 42,
+          "minimum": 100,
+          "default": 100000,
+          "description": "SQLite 磁盘缓存最大保留条目数。"
+        },
+        "rstrans.cache.ttlDays": {
+          "type": "integer",
+          "order": 43,
+          "minimum": 1,
+          "default": 30,
+          "description": "缓存条目过期时间（天）。"
+        },
+        "rstrans.extract.maxFileSizeBytes": {
+          "type": "integer",
+          "order": 50,
+          "minimum": 1024,
+          "default": 2097152,
+          "description": "允许同步及 tree-sitter 解析的最大文件字节数（默认 2 MiB）。"
+        },
+        "rstrans.extract.mergeAdjacentLineComments": {
+          "type": "boolean",
+          "order": 51,
+          "default": true,
+          "description": "是否将相邻的单行注释合并为一个逻辑注释块。"
+        },
+        "rstrans.extract.filterTrivialStrings": {
+          "type": "boolean",
+          "order": 52,
+          "default": true,
+          "description": "是否过滤 URL、路径、标识符等无意义字符串字面量。"
+        },
+        "rstrans.hover.enabled": {
+          "type": "boolean",
+          "order": 60,
+          "default": false,
+          "description": "是否启用悬停自动翻译（默认关闭；关闭时不产生任何 UI 或请求）。"
+        },
+        "rstrans.hover.debounceMs": {
+          "type": "integer",
+          "order": 61,
+          "minimum": 0,
+          "default": 100,
+          "description": "悬停翻译防抖延迟（毫秒，0 表示不增加额外延迟）。"
+        },
+        "rstrans.hover.contentMode": {
+          "type": "string",
+          "order": 62,
+          "enum": [
+            "replace",
+            "appendBelow"
+          ],
+          "enumDescriptions": [
+            "仅显示译文（默认）",
+            "先显示原文，并在下方追加译文"
+          ],
+          "default": "replace",
+          "description": "注释/字符串/选区悬停翻译的显示模式。"
+        },
+        "rstrans.hover.translateComments": {
+          "type": "boolean",
+          "order": 63,
+          "default": true,
+          "description": "是否在悬停时翻译注释。"
+        },
+        "rstrans.hover.translateStrings": {
+          "type": "boolean",
+          "order": 64,
+          "default": true,
+          "description": "是否在悬停时翻译字符串字面量。"
+        },
+        "rstrans.hover.translateLsp": {
+          "type": "boolean",
+          "order": 65,
+          "default": true,
+          "description": "是否在悬停时翻译其他 LSP 返回的文档说明（译文显示在原 LSP 悬停下方）。"
+        },
+        "rstrans.hover.translateDiagnostics": {
+          "type": "boolean",
+          "order": 66,
+          "default": true,
+          "description": "是否在悬停时翻译诊断信息。"
+        },
+        "rstrans.hover.showReplaceAction": {
+          "type": "boolean",
+          "order": 67,
+          "default": true,
+          "description": "是否在悬停弹窗中显示“一键替换”操作链接。"
+        },
+        "rstrans.browse.defaultViewMode": {
+          "type": "string",
+          "order": 70,
+          "enum": [
+            "sideBySide",
+            "replace"
+          ],
+          "enumDescriptions": [
+            "在原注释右侧并排显示译文",
+            "原位替换显示译文（光标进入时自动还原原文）"
+          ],
+          "default": "sideBySide",
+          "description": "注释浏览模式的默认视图。"
+        },
+        "rstrans.browse.viewportBufferLines": {
+          "type": "integer",
+          "order": 71,
+          "minimum": 0,
+          "default": 15,
+          "description": "可视区域上下预扫描的缓冲行数。"
+        },
+        "rstrans.browse.scrollDebounceMs": {
+          "type": "integer",
+          "order": 72,
+          "minimum": 0,
+          "default": 300,
+          "description": "滚动触发视口翻译的防抖延迟（毫秒）。"
+        },
+        "rstrans.browse.maxLineWidth": {
+          "type": "integer",
+          "order": 73,
+          "minimum": 20,
+          "default": 80,
+          "description": "浏览模式折行渲染的目标列宽。"
+        },
+        "rstrans.browse.autoRevealOnCursor": {
+          "type": "boolean",
+          "order": 74,
+          "default": true,
+          "description": "在替换视图模式下，光标或选区进入注释块时自动还原显示原文。"
+        },
+        "rstrans.browse.rememberPerWorkspace": {
+          "type": "boolean",
+          "order": 75,
+          "default": false,
+          "description": "是否持久化记忆已开启注释浏览模式的文件 URI（写入 settings.json）。"
+        },
+        "rstrans.browse.rememberedUris": {
+          "type": "array",
+          "order": 76,
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "已记忆自动开启注释浏览模式的文件 URI 列表。"
+        },
+        "rstrans.editAssist.bidirectionalReplace": {
+          "type": "boolean",
+          "order": 80,
+          "default": true,
+          "description": "翻译并替换时自动在目标语言与副目标语言之间双向切换。"
+        },
+        "rstrans.editAssist.preserveCommentPrefix": {
+          "type": "boolean",
+          "order": 81,
+          "default": true,
+          "description": "替换注释时保留原有注释符号与缩进。"
+        },
+        "rstrans.editAssist.varNameStyles": {
+          "type": "array",
+          "order": 82,
+          "default": [
+            "camelCase",
+            "PascalCase",
+            "snake_case",
+            "SCREAMING_SNAKE_CASE",
+            "kebab-case"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "camelCase",
+              "PascalCase",
+              "snake_case",
+              "SCREAMING_SNAKE_CASE",
+              "kebab-case"
+            ]
+          },
+          "description": "生成变量名候选时使用的命名风格列表。"
+        },
+        "rstrans.markdown.defaultViewMode": {
+          "type": "string",
+          "order": 90,
+          "enum": [
+            "bilingual",
+            "replace"
+          ],
+          "enumDescriptions": [
+            "原文与译文双语对照",
+            "仅显示译文"
+          ],
+          "default": "bilingual",
+          "description": "Markdown 翻译预览的默认视图模式。"
+        },
+        "rstrans.markdown.editDebounceMs": {
+          "type": "integer",
+          "order": 91,
+          "minimum": 0,
+          "default": 400,
+          "description": "Markdown 编辑后触发增量重新渲染的防抖延迟（毫秒）。"
+        },
+        "rstrans.markdown.syncScroll": {
+          "type": "boolean",
+          "order": 92,
+          "default": true,
+          "description": "是否启用 Markdown 编辑器与翻译预览的双向滚动同步。"
+        },
+        "rstrans.glossary.enabled": {
+          "type": "boolean",
+          "order": 100,
+          "default": true,
+          "description": "是否启用术语表保护与固定译法替换。"
+        },
+        "rstrans.glossary.useBuiltinTechTerms": {
+          "type": "boolean",
+          "order": 101,
+          "default": true,
+          "description": "是否加载内置技术术语词典。"
+        },
+        "rstrans.glossary.doNotTranslate": {
+          "type": "array",
+          "order": 102,
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "翻译时必须原样保留的专有名词或术语列表。"
+        },
+        "rstrans.glossary.terms": {
+          "type": "object",
+          "order": 103,
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "自定义术语映射表（键为原文，值为固定译文）。"
+        },
+        "rstrans.sidebar.historyEnabled": {
+          "type": "boolean",
+          "order": 110,
+          "default": true,
+          "description": "是否在本地 SQLite 中记录侧边栏快译历史。"
+        },
+        "rstrans.sidebar.maxHistoryEntries": {
+          "type": "integer",
+          "order": 111,
+          "minimum": 1,
+          "default": 200,
+          "description": "本地最多保留的翻译历史记录条数。"
+        },
+        "rstrans.logging.level": {
+          "type": "string",
+          "order": 120,
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug",
+            "trace"
+          ],
+          "default": "info",
+          "description": "RsTrans 守护进程与输出面板日志级别。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "tsc -p tsconfig.test.json && node --test dist-test/test/helpers.test.js",
+    "test:e2e": "node test/e2e-daemon.mjs",
+    "test": "pnpm run test:unit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^2.24.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}

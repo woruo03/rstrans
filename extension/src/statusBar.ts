@@ -1,0 +1,130 @@
+import * as vscode from 'vscode';
+import { formatStatusBar } from './helpers';
+import type { StatusNotification } from './types';
+
+export class StatusBarController implements vscode.Disposable {
+  private readonly item: vscode.StatusBarItem;
+  private hoverEnabled = false;
+  private browseActive = false;
+  private daemonConnected = false;
+  private primaryProviderId = 'google2';
+  private status: StatusNotification | null = null;
+  private cooldownEndsAtMs: number | null = null;
+  private countdownTimer: NodeJS.Timeout | null = null;
+
+  constructor() {
+    this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
+    this.item.show();
+    this.render();
+  }
+
+  setHoverEnabled(enabled: boolean): void {
+    this.hoverEnabled = enabled;
+    this.render();
+  }
+
+  setBrowseActive(active: boolean): void {
+    this.browseActive = active;
+    this.render();
+  }
+
+  setDaemonConnected(connected: boolean): void {
+    this.daemonConnected = connected;
+    if (!connected) {
+      this.stopTimer();
+      this.cooldownEndsAtMs = null;
+    }
+    this.render();
+  }
+
+  setPrimaryProviderId(id: string): void {
+    this.primaryProviderId = id;
+    this.render();
+  }
+
+  updateStatus(status: StatusNotification): void {
+    this.status = status;
+
+    let minRetrySecs: number | null = null;
+    if (typeof status.nextRetryAfterSecs === 'number' && status.nextRetryAfterSecs > 0) {
+      minRetrySecs = status.nextRetryAfterSecs;
+    } else {
+      for (const p of status.providers) {
+        if (p.enabled && p.state === 'open' && typeof p.retryAfterSecs === 'number' && p.retryAfterSecs > 0) {
+          minRetrySecs = minRetrySecs === null ? p.retryAfterSecs : Math.min(minRetrySecs, p.retryAfterSecs);
+        }
+      }
+    }
+
+    if (minRetrySecs !== null) {
+      this.cooldownEndsAtMs = Date.now() + minRetrySecs * 1000;
+      this.startTimer();
+    } else {
+      this.cooldownEndsAtMs = null;
+      this.stopTimer();
+    }
+
+    this.render();
+  }
+
+  getRemainingCooldownSecs(): number | null {
+    if (this.cooldownEndsAtMs === null) {
+      return null;
+    }
+    const diff = Math.ceil((this.cooldownEndsAtMs - Date.now()) / 1000);
+    return diff > 0 ? diff : 0;
+  }
+
+  isAllCooling(): boolean {
+    if (!this.status?.allCooling) {
+      return false;
+    }
+    const remaining = this.getRemainingCooldownSecs();
+    return remaining === null || remaining > 0;
+  }
+
+  private startTimer(): void {
+    if (this.countdownTimer !== null) {
+      return;
+    }
+    this.countdownTimer = setInterval(() => {
+      const remaining = this.getRemainingCooldownSecs();
+      if (remaining === null || remaining <= 0) {
+        this.cooldownEndsAtMs = null;
+        this.stopTimer();
+      }
+      this.render();
+    }, 1000);
+  }
+
+  private stopTimer(): void {
+    if (this.countdownTimer !== null) {
+      clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
+    }
+  }
+
+  private render(): void {
+    const remaining = this.getRemainingCooldownSecs();
+    const display = formatStatusBar({
+      hoverEnabled: this.hoverEnabled,
+      browseActive: this.browseActive,
+      status: this.status,
+      primaryProviderId: this.primaryProviderId,
+      remainingCooldownSecs: remaining !== null && remaining > 0 ? remaining : null,
+      daemonConnected: this.daemonConnected,
+    });
+
+    this.item.text = display.text;
+    this.item.tooltip = display.tooltip;
+    this.item.command = display.command;
+    this.item.backgroundColor = display.isCooling
+      ? new vscode.ThemeColor('statusBarItem.warningBackground')
+      : undefined;
+  }
+
+  dispose(): void {
+    this.stopTimer();
+    this.item.dispose();
+  }
+}
