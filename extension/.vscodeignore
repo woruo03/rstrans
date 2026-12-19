@@ -9,5 +9,6 @@ tsconfig.json
 tsconfig.test.json
 esbuild.mjs
 pnpm-lock.yaml
+pnpm-workspace.yaml
 **/*.map
 **/*.ts

@@ -7,8 +7,9 @@ import {
 import type { DocSyncManager } from './docSync';
 import { sanitizeNonceBytes, ScrollSyncLock } from './helpers';
 import type { Logger } from './logger';
-import type { RpcClient } from './rpcClient';
+import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
+  RpcErrorCodes,
   RpcMethods,
   type MarkdownRenderRequest,
   type MarkdownRenderResponse,
@@ -254,6 +255,9 @@ export class MarkdownPreviewManager implements vscode.Disposable {
         payload: res,
       });
     } catch (err) {
+      if (err instanceof JsonRpcError && err.code === RpcErrorCodes.REQUEST_CANCELLED) {
+        return;
+      }
       this.logger.warn('markdown', `Markdown render failed: ${String(err)}`);
       void this.panel?.webview.postMessage({
         type: 'status',

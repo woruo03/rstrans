@@ -1037,23 +1037,73 @@ async fn test_google1_single_flight_and_selective_config_reset() {
     }
     assert_eq!(store.len(), 1, "translated entry must be cached");
 
-    // Trip breaker, then update config with unchanged URL (no reset) vs changed URL (reset!).
+    // Verify the initial 5 concurrent requests coalesced into 1 HTTP call before tripping breaker.
+    assert_selective_breaker_reset(&g1_srv, &engine, g1_cfg).await;
+}
+
+async fn assert_selective_breaker_reset(
+    g1_srv: &MockServer,
+    engine: &TranslationEngine,
+    g1_cfg: ProviderConfig,
+) {
+    g1_srv.verify().await;
+    g1_srv.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/translate_a/single"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(g1_srv)
+        .await;
+
+    let trip_err = engine
+        .translate_single(
+            "trigger rate limit",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Enabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("429 should trip breaker open");
+    assert!(
+        matches!(trip_err, EngineError::AllProvidersRateLimited { .. }),
+        "expected AllProvidersRateLimited, got {trip_err:?}"
+    );
+    assert_eq!(
+        engine.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Open,
+        "google1 breaker must be Open after 429"
+    );
+
+    // Update config with unchanged URL (must keep breaker Open) vs changed URL (must reset to Closed).
     let cb_status = ProviderEnabled::from(true);
     assert!(cb_status.as_flag(), "enabled flag round-trip");
 
     let mut unchanged = base_config(vec![g1_cfg.clone()]);
-    unchanged.languages.target = "ja".to_owned();
-    let resets = engine.update_config(unchanged).unwrap();
+    "ja".clone_into(&mut unchanged.languages.target);
+    let resets = engine
+        .update_config(unchanged)
+        .expect("unchanged update_config ok");
     assert!(resets.is_empty(), "unchanged provider must not reset");
+    assert_eq!(
+        engine.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Open,
+        "google1 breaker must stay Open when URL is unchanged"
+    );
 
     let mut changed_cfg = g1_cfg;
     changed_cfg.base_url = Some("http://127.0.0.1:9".to_owned());
     let resets2 = engine
         .update_config(base_config(vec![changed_cfg]))
-        .unwrap();
+        .expect("changed update_config ok");
     assert_eq!(
         resets2,
         vec!["google1".to_owned()],
         "changed base_url must reset provider breaker"
+    );
+    assert_eq!(
+        engine.provider_statuses()[0].state,
+        CircuitBreakerStateKind::Closed,
+        "google1 breaker must be Closed after base_url change"
     );
 }

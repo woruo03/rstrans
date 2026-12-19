@@ -6,6 +6,7 @@ import { NdjsonLineBuffer } from './helpers';
 import type { Logger } from './logger';
 import {
   JSONRPC_VERSION,
+  RpcErrorCodes,
   RpcMethods,
   type LogLevel,
   type LogNotification,
@@ -294,9 +295,21 @@ export class RpcClient implements vscode.Disposable {
       id,
       promise,
       cancel: () => {
-        if (this.pending.delete(id)) {
-          this.notify(RpcMethods.CANCEL_REQUEST, { id });
+        const pending = this.pending.get(id);
+        if (!pending) {
+          return;
         }
+        this.pending.delete(id);
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+        }
+        this.notify(RpcMethods.CANCEL_REQUEST, { id });
+        pending.reject(
+          new JsonRpcError({
+            code: RpcErrorCodes.REQUEST_CANCELLED,
+            message: 'request cancelled',
+          }),
+        );
       },
     };
   }
