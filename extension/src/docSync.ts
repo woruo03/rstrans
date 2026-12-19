@@ -1,0 +1,133 @@
+import * as vscode from 'vscode';
+import { getMaxFileSizeBytes } from './config';
+import { isSupportedDocumentScheme } from './helpers';
+import type { Logger } from './logger';
+import type { RpcClient } from './rpcClient';
+import { RpcMethods, type DocCloseParams, type DocSyncParams } from './types';
+
+const CHANGE_DEBOUNCE_MS = 150;
+
+export class DocSyncManager implements vscode.Disposable {
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
+  private readonly syncedVersions = new Map<string, number>();
+
+  constructor(
+    private readonly rpc: RpcClient,
+    private readonly logger: Logger,
+  ) {
+    this.disposables.push(
+      vscode.workspace.onDidOpenTextDocument((doc) => {
+        this.syncDocument(doc, true);
+      }),
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        this.scheduleSync(event.document);
+      }),
+      vscode.workspace.onDidCloseTextDocument((doc) => {
+        this.closeDocument(doc);
+      }),
+    );
+  }
+
+  resyncAllOpenDocuments(): void {
+    this.syncedVersions.clear();
+    for (const doc of vscode.workspace.textDocuments) {
+      this.syncDocument(doc, true);
+    }
+  }
+
+  ensureSynced(doc: vscode.TextDocument): boolean {
+    if (!this.shouldSync(doc)) {
+      return false;
+    }
+    const key = doc.uri.toString();
+    if (this.syncedVersions.get(key) === doc.version) {
+      return true;
+    }
+    return this.syncDocument(doc, true);
+  }
+
+  private shouldSync(doc: vscode.TextDocument): boolean {
+    if (!isSupportedDocumentScheme(doc.uri.scheme)) {
+      return false;
+    }
+    const text = doc.getText();
+    const maxBytes = getMaxFileSizeBytes();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      this.logger.debug(
+        'docSync',
+        `Skipping ${doc.uri.toString()} (exceeds maxFileSizeBytes=${maxBytes})`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private scheduleSync(doc: vscode.TextDocument): void {
+    if (!isSupportedDocumentScheme(doc.uri.scheme)) {
+      return;
+    }
+    const key = doc.uri.toString();
+    const existing = this.debounceTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(key);
+      this.syncDocument(doc, false);
+    }, CHANGE_DEBOUNCE_MS);
+    this.debounceTimers.set(key, timer);
+  }
+
+  private syncDocument(doc: vscode.TextDocument, force: boolean): boolean {
+    if (!this.rpc.isConnected() || !isSupportedDocumentScheme(doc.uri.scheme)) {
+      return false;
+    }
+    const text = doc.getText();
+    const maxBytes = getMaxFileSizeBytes();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return false;
+    }
+    const key = doc.uri.toString();
+    if (!force && this.syncedVersions.get(key) === doc.version) {
+      return true;
+    }
+
+    const params: DocSyncParams = {
+      uri: key,
+      version: doc.version,
+      languageId: doc.languageId,
+      text,
+    };
+    this.rpc.notify(RpcMethods.DOC_SYNC, params);
+    this.syncedVersions.set(key, doc.version);
+    return true;
+  }
+
+  private closeDocument(doc: vscode.TextDocument): void {
+    const key = doc.uri.toString();
+    const timer = this.debounceTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.debounceTimers.delete(key);
+    }
+    if (!this.syncedVersions.delete(key)) {
+      return;
+    }
+    if (this.rpc.isConnected()) {
+      const params: DocCloseParams = { uri: key };
+      this.rpc.notify(RpcMethods.DOC_CLOSE, params);
+    }
+  }
+
+  dispose(): void {
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    for (const d of this.disposables) {
+      d.dispose();
+    }
+    this.disposables.length = 0;
+  }
+}
