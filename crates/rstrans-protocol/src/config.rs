@@ -128,17 +128,17 @@ impl fmt::Debug for ProviderConfig {
 
 impl Default for ProviderConfig {
     fn default() -> Self {
-        Self::default_google2()
+        Self::default_google()
     }
 }
 
 impl ProviderConfig {
-    /// Return the default built-in `google2` provider configuration.
+    /// Return the default built-in `google` provider configuration.
     #[must_use]
-    pub fn default_google2() -> Self {
+    pub fn default_google() -> Self {
         Self {
-            id: "google2".to_owned(),
-            r#type: ProviderType::Google2,
+            id: "google".to_owned(),
+            r#type: ProviderType::Google,
             enabled: true,
             mirror: None,
             base_url: None,
@@ -282,6 +282,8 @@ pub enum HoverDisplayMode {
     Replace,
     /// Show the original text followed by the translation below it.
     AppendBelow,
+    /// Show the translation above the original text.
+    PrependAbove,
 }
 
 /// Hover translation feature settings.
@@ -329,26 +331,23 @@ impl Default for HoverConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrowseConfig {
+    /// Whether global below-line comment contrast is enabled.
+    pub enabled: bool,
     /// Extra lines above and below the visible range to prefetch.
     pub viewport_buffer_lines: u32,
     /// Scroll debounce delay in milliseconds.
     pub scroll_debounce_ms: u64,
     /// Target column width for wrapped comment lines.
     pub max_line_width: usize,
-    /// Persist active browse URIs per workspace.
-    pub remember_per_workspace: bool,
-    /// URIs remembered for automatic browse activation.
-    pub remembered_uris: Vec<String>,
 }
 
 impl Default for BrowseConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             viewport_buffer_lines: 15,
             scroll_debounce_ms: 300,
             max_line_width: 80,
-            remember_per_workspace: false,
-            remembered_uris: Vec::new(),
         }
     }
 }
@@ -515,7 +514,7 @@ pub struct LoggingConfig {
 }
 
 fn default_providers() -> Vec<ProviderConfig> {
-    vec![ProviderConfig::default_google2()]
+    vec![ProviderConfig::default_google()]
 }
 
 /// Complete runtime configuration synchronized to the daemon.

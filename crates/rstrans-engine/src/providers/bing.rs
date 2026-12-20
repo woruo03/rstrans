@@ -5,6 +5,7 @@
 //! Custom non-Bing `baseUrl` / `mirror` proxies can still use the legacy Edge JWT protocol
 //! via [`BingProvider::with_urls`].
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,13 +42,22 @@ static RE_BING_ABUSE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid bing abuse helper regex")
 });
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedJwt {
     token: String,
     expires_at: Instant,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for CachedJwt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedJwt")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 struct CachedWebAuth {
     origin: String,
     ig: String,
@@ -55,6 +65,19 @@ struct CachedWebAuth {
     key: String,
     token: String,
     expires_at: Instant,
+}
+
+impl fmt::Debug for CachedWebAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedWebAuth")
+            .field("origin", &self.origin)
+            .field("ig", &self.ig)
+            .field("iid", &self.iid)
+            .field("key", &"[REDACTED]")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -139,7 +162,11 @@ impl BingProvider {
         auth_cache: &Mutex<Option<CachedWebAuth>>,
         cancel: &CancellationToken,
     ) -> Result<CachedWebAuth, EngineError> {
-        let mut guard = auth_cache.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Cancelled),
+            g = auth_cache.lock() => g,
+        };
         if let Some(cached) = guard.as_ref()
             && Instant::now() < cached.expires_at
         {
@@ -157,7 +184,11 @@ impl BingProvider {
         stale_token: &str,
         cancel: &CancellationToken,
     ) -> Result<CachedWebAuth, EngineError> {
-        let mut guard = auth_cache.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Cancelled),
+            g = auth_cache.lock() => g,
+        };
         if let Some(cached) = guard.as_ref()
             && cached.token != stale_token
             && Instant::now() < cached.expires_at
@@ -258,7 +289,11 @@ impl BingProvider {
         jwt_cache: &Mutex<Option<CachedJwt>>,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let mut guard = jwt_cache.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Cancelled),
+            g = jwt_cache.lock() => g,
+        };
         if let Some(cached) = guard.as_ref()
             && Instant::now() < cached.expires_at
         {
@@ -277,7 +312,11 @@ impl BingProvider {
         stale_token: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let mut guard = jwt_cache.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Cancelled),
+            g = jwt_cache.lock() => g,
+        };
         if let Some(cached) = guard.as_ref()
             && cached.token != stale_token
             && Instant::now() < cached.expires_at
@@ -722,4 +761,44 @@ fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
         push_form_component(&mut out, v);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_auth_debug_redacts_secrets() {
+        let jwt = CachedJwt {
+            token: "eyJhbGciOiJIUzI1NiJ9.super_secret_jwt_payload".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let jwt_dbg = format!("{jwt:?}");
+        assert!(
+            jwt_dbg.contains("[REDACTED]"),
+            "CachedJwt Debug should contain [REDACTED]: {jwt_dbg}"
+        );
+        assert!(
+            !jwt_dbg.contains("super_secret_jwt_payload"),
+            "CachedJwt Debug must not leak token: {jwt_dbg}"
+        );
+
+        let web = CachedWebAuth {
+            origin: "https://www.bing.com".to_owned(),
+            ig: "IG12345".to_owned(),
+            iid: "translator.5028".to_owned(),
+            token: "secret_bing_web_token".to_owned(),
+            key: "secret_bing_web_key".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let web_dbg = format!("{web:?}");
+        assert!(
+            web_dbg.contains("[REDACTED]"),
+            "CachedWebAuth Debug should contain [REDACTED]: {web_dbg}"
+        );
+        assert!(
+            !web_dbg.contains("secret_bing_web_token") && !web_dbg.contains("secret_bing_web_key"),
+            "CachedWebAuth Debug must not leak token or key: {web_dbg}"
+        );
+    }
 }

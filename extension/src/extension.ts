@@ -3,7 +3,7 @@ import { BrowseModeController } from './browseMode';
 import {
   getHoverEnabled,
   getLogLevel,
-  getTargetLanguage,
+  getRawProviders,
   getTargetLanguageLabel,
   getWorkspaceRoots,
   readRuntimeConfig,
@@ -11,6 +11,7 @@ import {
   updateHoverEnabled,
   updateTargetLanguage,
 } from './config';
+import { CooldownTracker } from './cooldownTracker';
 import { DocSyncManager } from './docSync';
 import { replaceFromHover, toVariableName, translateAndReplace } from './editAssist';
 import { HoverReplaceStore } from './helpers';
@@ -24,11 +25,12 @@ import {
 import { Logger } from './logger';
 import { MarkdownPreviewManager } from './markdownPreview';
 import { PlaceholderCodeLensProvider } from './placeholderCodeLens';
-import { manageProviders, testProviders } from './providerManager';
+import { manageProviders } from './providerManager';
+import { ProvidersTreeViewProvider, type ProviderTreeItemNode } from './providersTreeView';
 import { RpcClient } from './rpcClient';
+import { SecretCache } from './secretCache';
 import { clearApiKeyInteractive, setApiKeyInteractive } from './secrets';
-import { SidebarViewProvider } from './sidebarView';
-import { StatusBarController } from './statusBar';
+import { SettingsTreeViewProvider } from './settingsTreeView';
 import {
   RpcMethods,
   type ConfigUpdateParams,
@@ -37,39 +39,27 @@ import {
 
 let activeRpc: RpcClient | undefined;
 
-interface ControlCenterItem extends vscode.QuickPickItem {
-  command?: string;
-}
-
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const logger = new Logger(getLogLevel());
-  const statusBar = new StatusBarController();
+  const cooldown = new CooldownTracker();
   const hoverReplaceStore = new HoverReplaceStore();
-
-  statusBar.setHoverEnabled(getHoverEnabled());
-  statusBar.setTargetLanguage(getTargetLanguage());
+  const secretCache = new SecretCache(context.secrets);
 
   let docSync!: DocSyncManager;
   let browseMode!: BrowseModeController;
   let markdownPreview!: MarkdownPreviewManager;
-  let sidebarView!: SidebarViewProvider;
+  let providersTreeView!: ProvidersTreeViewProvider;
+  let settingsTreeView!: SettingsTreeViewProvider;
+
+  let syncTimer: ReturnType<typeof setTimeout> | undefined;
 
   const syncConfig = async (): Promise<void> => {
-    const config = await readRuntimeConfig(context.secrets);
-    logger.setLevel(config.logging.level);
-    statusBar.setHoverEnabled(config.hover.enabled);
-    statusBar.setTargetLanguage(config.languages.target);
-    const firstEnabled = config.providers.find((p) => p.enabled) ?? config.providers[0];
-    if (firstEnabled) {
-      statusBar.setPrimaryProviderId(firstEnabled.id);
+    if (syncTimer !== undefined) {
+      clearTimeout(syncTimer);
+      syncTimer = undefined;
     }
-    sidebarView?.updateStatus({
-      providerId: firstEnabled?.id,
-      connected: rpc.isConnected(),
-      sourceLang: config.languages.source,
-      targetLang: config.languages.target,
-      secondaryLang: config.languages.secondary,
-    });
+    const config = await readRuntimeConfig(secretCache);
+    logger.setLevel(config.logging.level);
 
     if (!rpc.isConnected()) {
       return;
@@ -85,16 +75,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         params,
         10_000,
       );
-      if (res.activeProviders.length > 0) {
-        statusBar.setPrimaryProviderId(res.activeProviders[0]);
-        sidebarView?.updateStatus({
-          providerId: res.activeProviders[0],
-          connected: true,
-          sourceLang: config.languages.source,
-          targetLang: config.languages.target,
-          secondaryLang: config.languages.secondary,
-        });
-      }
       logger.debug(
         'config',
         `Config synced (activeProviders=${res.activeProviders.join(',')})`,
@@ -104,28 +84,35 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
+  const scheduleSyncConfig = (): void => {
+    if (syncTimer !== undefined) {
+      clearTimeout(syncTimer);
+    }
+    syncTimer = setTimeout(() => {
+      syncTimer = undefined;
+      void syncConfig();
+    }, 80);
+  };
+
   const rpc = new RpcClient({
     extensionPath: context.extensionPath,
     cacheDir: context.globalStorageUri.fsPath,
     logLevel: getLogLevel(),
     logger,
     onStatus: (status) => {
-      statusBar.updateStatus(status);
+      cooldown.updateStatus(status);
       browseMode?.handleStatusNotification(status);
-      sidebarView?.updateStatus({
-        providerId: status.activeProviderId,
-        allCooling: status.allCooling,
-        connected: rpc.isConnected(),
-      });
+      providersTreeView?.updateStatusNotification(status);
     },
     onConnectionChange: (connected) => {
-      statusBar.setDaemonConnected(connected);
-      sidebarView?.updateStatus({ connected });
+      cooldown.setDaemonConnected(connected);
+      providersTreeView?.setDaemonConnected(connected);
     },
     onRestart: async () => {
       await syncConfig();
       docSync?.resyncAllOpenDocuments();
       browseMode?.rescanActiveEditors();
+      void providersTreeView?.runConnectivityTest({ silent: true });
     },
   });
   activeRpc = rpc;
@@ -139,29 +126,60 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   browseMode = new BrowseModeController(
     rpc,
     docSync,
-    statusBar,
+    cooldown,
     placeholderCodeLens,
     logger,
     context.asAbsolutePath('media/loading.svg'),
-    context.workspaceState,
   );
-  statusBar.setOnCooldownExpired(() => {
+  cooldown.setOnCooldownExpired(() => {
     browseMode.resumePausedAfterCooldown();
   });
   markdownPreview = new MarkdownPreviewManager(rpc, docSync, logger);
-  sidebarView = new SidebarViewProvider(rpc, logger);
+  providersTreeView = new ProvidersTreeViewProvider(
+    rpc,
+    context.secrets,
+    secretCache,
+    logger,
+    syncConfig,
+  );
+  settingsTreeView = new SettingsTreeViewProvider();
+
+  browseMode.setOnGlobalStateChanged(() => {
+    settingsTreeView.refresh();
+  });
 
   const hoverProvider = new RsTransHoverProvider(rpc, docSync, hoverReplaceStore, logger);
 
+  const providersTree = vscode.window.createTreeView(ProvidersTreeViewProvider.viewId, {
+    treeDataProvider: providersTreeView,
+    showCollapseAll: true,
+  });
+  providersTreeView.setTreeView(providersTree);
+
+  const settingsTree = vscode.window.createTreeView(SettingsTreeViewProvider.viewId, {
+    treeDataProvider: settingsTreeView,
+    showCollapseAll: true,
+  });
+
   context.subscriptions.push(
     logger,
-    statusBar,
+    cooldown,
+    secretCache,
+    new vscode.Disposable(() => {
+      if (syncTimer !== undefined) {
+        clearTimeout(syncTimer);
+        syncTimer = undefined;
+      }
+    }),
     rpc,
     docSync,
     placeholderCodeLens,
     browseMode,
     markdownPreview,
-    sidebarView,
+    providersTreeView,
+    settingsTreeView,
+    providersTree,
+    settingsTree,
     vscode.languages.registerCodeLensProvider(
       [{ scheme: 'file' }, { scheme: 'untitled' }],
       placeholderCodeLens,
@@ -171,17 +189,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       [{ scheme: 'file' }, { scheme: 'untitled' }],
       hoverProvider,
     ),
-    vscode.window.registerWebviewViewProvider(SidebarViewProvider.viewId, sidebarView, {
-      webviewOptions: { retainContextWhenHidden: true },
-    }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (!event.affectsConfiguration('rstrans')) {
         return;
       }
+      let providersRefreshed = false;
       if (event.affectsConfiguration('rstrans.uiLanguage')) {
-        statusBar.refresh();
-        sidebarView.refreshLocale();
         markdownPreview.refreshLocale();
+        providersTreeView.refresh();
+        providersRefreshed = true;
+        settingsTreeView.refresh();
         const daemonSections = [
           'rstrans.providers',
           'rstrans.languages',
@@ -194,12 +211,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           'rstrans.editAssist',
           'rstrans.markdown',
           'rstrans.glossary',
-          'rstrans.sidebar',
           'rstrans.logging',
         ];
         if (!daemonSections.some((section) => event.affectsConfiguration(section))) {
           return;
         }
+      } else {
+        settingsTreeView.refresh();
+      }
+      if (event.affectsConfiguration('rstrans.hover')) {
+        hoverProvider.refreshConfig();
       }
       if (event.affectsConfiguration('rstrans.browse')) {
         browseMode.refreshConfig();
@@ -210,111 +231,128 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (event.affectsConfiguration('rstrans.extract.maxFileSizeBytes')) {
         docSync.resyncAllOpenDocuments();
       }
-      void syncConfig();
+      if (!providersRefreshed && event.affectsConfiguration('rstrans.providers')) {
+        providersTreeView.refresh();
+      }
+      scheduleSyncConfig();
     }),
     context.secrets.onDidChange(() => {
-      void syncConfig();
+      void syncConfig().then(() => {
+        providersTreeView.clearTestResult();
+        void providersTreeView.runConnectivityTest({ silent: true });
+      });
     }),
   );
 
-  // Register all commands
+  // Register commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('rstrans.openControlCenter', async () => {
-      const msg = getMessages().controlCenter;
-      const hoverOn = getHoverEnabled();
-      const browseOn = browseMode.isActiveForActiveEditor();
-      const targetCode = getTargetLanguage();
-      const targetLabel = getTargetLanguageLabel(targetCode);
-      const activeDisplay = statusBar.getActiveProviderDisplay();
-      const uiLangLabel = getUiLanguageDisplayLabel();
-
-      const items: ControlCenterItem[] = [];
-      if (statusBar.isAllCooling()) {
-        const secs = statusBar.getRemainingCooldownSecs() ?? 0;
-        items.push({
-          label: msg.resetBreakersCooling(secs),
-          description: msg.resetBreakersCoolingDesc,
-          command: 'rstrans.resetCircuitBreakers',
-        });
-      }
-
-      items.push(
-        { label: msg.sectionToggles, kind: vscode.QuickPickItemKind.Separator },
-        {
-          label: msg.browseLabel,
-          description: browseOn ? msg.stateOn : msg.stateOff,
-          detail: 'Alt+Shift+Z',
-          command: 'rstrans.toggleBrowse',
-        },
-        {
-          label: msg.hoverLabel,
-          description: hoverOn ? msg.stateOn : msg.stateOff,
-          detail: 'Alt+Shift+H',
-          command: 'rstrans.toggleHover',
-        },
-        {
-          label: msg.switchTargetLang,
-          description: `${targetLabel} (${targetCode})`,
-          command: 'rstrans.changeTargetLanguage',
-        },
-        {
-          label: msg.switchUiLang,
-          description: uiLangLabel,
-          command: 'rstrans.changeUiLanguage',
-        },
-        { label: msg.sectionProviders, kind: vscode.QuickPickItemKind.Separator },
-        {
-          label: msg.manageProviders,
-          description: msg.currentPrefix(activeDisplay),
-          command: 'rstrans.manageProviders',
-        },
-        {
-          label: msg.testProviders,
-          command: 'rstrans.testProviders',
-        },
-        {
-          label: msg.resetBreakers,
-          command: 'rstrans.resetCircuitBreakers',
-        },
-        { label: msg.sectionEditPreview, kind: vscode.QuickPickItemKind.Separator },
-        {
-          label: msg.toVariableName,
-          description: 'Alt+Shift+N',
-          command: 'rstrans.toVariableName',
-        },
-        {
-          label: msg.markdownPreview,
-          command: 'rstrans.openMarkdownPreview',
-        },
-        { label: msg.sectionMaintenance, kind: vscode.QuickPickItemKind.Separator },
-        {
-          label: msg.clearCache,
-          command: 'rstrans.clearCache',
-        },
-        {
-          label: msg.restartDaemon,
-          command: 'rstrans.restartDaemon',
-        },
-        {
-          label: msg.openSettings,
-          command: 'rstrans.openSettings',
-        },
-      );
-
-      const picked = await vscode.window.showQuickPick(items, {
-        title: msg.title,
-        placeHolder: msg.placeHolder(targetLabel, activeDisplay),
-      });
-      if (picked?.command) {
-        await vscode.commands.executeCommand(picked.command);
-      }
+    vscode.commands.registerCommand('rstrans.showLogs', () => {
+      logger.show(false);
+    }),
+    vscode.commands.registerCommand('rstrans.providers.add', async () => {
+      await providersTreeView.addProviderInteractive();
+    }),
+    vscode.commands.registerCommand(
+      'rstrans.providers.enable',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.toggleProvider(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.disable',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.toggleProvider(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.moveUp',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.moveProviderItem(node, 'up');
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.moveDown',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.moveProviderItem(node, 'down');
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.configureKey',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.configureApiKey(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.editModel',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.editModel(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.editBaseUrl',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.editBaseUrl(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      'rstrans.providers.remove',
+      async (node: ProviderTreeItemNode | string) => {
+        if (node) {
+          await providersTreeView.removeProviderItem(node);
+        }
+      },
+    ),
+    vscode.commands.registerCommand('rstrans.settings.toggleHoverDiagnostics', async () => {
+      await settingsTreeView.toggleHoverDiagnostics();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.toggleHoverComments', async () => {
+      await settingsTreeView.toggleHoverComments();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.toggleHoverStrings', async () => {
+      await settingsTreeView.toggleHoverStrings();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.toggleSkipTargetLang', async () => {
+      await settingsTreeView.toggleSkipTargetLang();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.toggleMergeComments', async () => {
+      await settingsTreeView.toggleMergeComments();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.toggleGlossary', async () => {
+      await settingsTreeView.toggleGlossary();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.pickSecondaryLang', async () => {
+      await settingsTreeView.pickSecondaryLanguage();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.pickHoverMode', async () => {
+      await settingsTreeView.cycleHoverContentMode();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.pickMarkdownMode', async () => {
+      await settingsTreeView.cycleMarkdownViewMode();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.cycleUiLanguage', async () => {
+      await settingsTreeView.cycleUiLanguage();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.editProxy', async () => {
+      await settingsTreeView.editProxy();
     }),
     vscode.commands.registerCommand('rstrans.changeTargetLanguage', async () => {
       const target = await selectTargetLanguageInteractive();
       if (target) {
         await updateTargetLanguage(target);
-        statusBar.setTargetLanguage(target);
-        sidebarView.updateStatus({ targetLang: target });
         await syncConfig();
         browseMode.rescanActiveEditors();
         vscode.window.setStatusBarMessage(
@@ -327,9 +365,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const picked = await selectUiLanguageInteractive();
       if (picked) {
         await updateUiLanguageSetting(picked);
-        statusBar.refresh();
-        sidebarView.refreshLocale();
-        markdownPreview.refreshLocale();
         vscode.window.setStatusBarMessage(
           getMessages().uiLangPicker.switched(getUiLanguageDisplayLabel(picked)),
           2500,
@@ -339,7 +374,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('rstrans.toggleHover', async () => {
       const next = !getHoverEnabled();
       await updateHoverEnabled(next);
-      statusBar.setHoverEnabled(next);
       if (next && vscode.window.activeTextEditor) {
         docSync.ensureSynced(vscode.window.activeTextEditor.document);
       }
@@ -370,13 +404,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await markdownPreview.open();
     }),
     vscode.commands.registerCommand('rstrans.openSettings', async () => {
-      await vscode.commands.executeCommand('workbench.action.openSettings', 'rstrans');
+      await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:woruo03.rstrans');
     }),
     vscode.commands.registerCommand('rstrans.manageProviders', async () => {
       await manageProviders(context.secrets, rpc, syncConfig);
     }),
     vscode.commands.registerCommand('rstrans.testProviders', async () => {
-      await testProviders(rpc);
+      await providersTreeView.runConnectivityTest({ silent: false });
     }),
     vscode.commands.registerCommand('rstrans.setApiKey', async () => {
       await setApiKeyInteractive(context.secrets, syncConfig);
@@ -394,6 +428,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await rpc.request(RpcMethods.PROVIDER_RESET_BREAKERS, {}, 10_000);
         vscode.window.setStatusBarMessage(msg.breakersReset, 2500);
         browseMode.rescanActiveEditors();
+        void providersTreeView.runConnectivityTest({ silent: true });
       } catch (err) {
         vscode.window.showErrorMessage(
           msg.breakersResetFailed(err instanceof Error ? err.message : String(err)),
@@ -415,22 +450,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
       }
     }),
-    vscode.commands.registerCommand('rstrans.clearHistory', async () => {
-      const msg = getMessages().notifications;
-      if (!rpc.isConnected()) {
-        vscode.window.showWarningMessage(msg.daemonNotReady);
-        return;
-      }
-      try {
-        await rpc.request(RpcMethods.HISTORY_CLEAR, {}, 10_000);
-        await sidebarView.refreshHistory();
-        vscode.window.showInformationMessage(msg.historyCleared);
-      } catch (err) {
-        vscode.window.showErrorMessage(
-          msg.historyClearFailed(err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }),
     vscode.commands.registerCommand('rstrans.restartDaemon', async () => {
       try {
         await rpc.restart();
@@ -443,12 +462,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
-  // Start the Rust daemon and push initial config
+  // Preload configured API key secrets in parallel to avoid keychain IPC stalls
+  const initialSecretKeys = getRawProviders()
+    .map((p) => p.apiKeySecret)
+    .filter((k): k is string => Boolean(k));
+  await secretCache.preload(initialSecretKeys);
+
+  // Start the Rust daemon, push initial config, and run silent connectivity check
   try {
     await rpc.start();
     await syncConfig();
     docSync.resyncAllOpenDocuments();
     browseMode.rescanActiveEditors();
+    void providersTreeView.runConnectivityTest({ silent: true });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error('extension', `Failed to start rstrans-daemon: ${msg}`);

@@ -69,11 +69,11 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_default_has_single_google2_provider() {
+    fn runtime_config_default_has_single_google_provider() {
         let cfg = RuntimeConfig::default();
         assert_eq!(cfg.providers.len(), 1);
-        assert_eq!(cfg.providers[0].id, "google2");
-        assert_eq!(cfg.providers[0].r#type, ProviderType::Google2);
+        assert_eq!(cfg.providers[0].id, "google");
+        assert_eq!(cfg.providers[0].r#type, ProviderType::Google);
         assert!(cfg.providers[0].enabled);
         assert_eq!(cfg.languages.source, "auto");
         assert_eq!(cfg.languages.target, "en");
@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn provider_config_debug_redacts_api_key() {
-        let mut cfg = ProviderConfig::default_google2();
+        let mut cfg = ProviderConfig::default_google();
         cfg.api_key = Some("sk-super-secret-value".to_owned());
         let formatted = format!("{cfg:?}");
         assert!(!formatted.contains("sk-super-secret-value"));
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn optional_config_and_hover_fields_are_omitted_when_none() {
-        let provider = serde_json::to_value(ProviderConfig::default_google2())
+        let provider = serde_json::to_value(ProviderConfig::default_google())
             .expect("serialize ProviderConfig");
         let obj = provider.as_object().expect("provider object");
         for key in [
@@ -421,7 +421,7 @@ mod tests {
     fn provider_config_requires_id_and_type() {
         assert!(
             serde_json::from_str::<ProviderConfig>("{}").is_err(),
-            "empty object must not default to google2"
+            "empty object must not default to google"
         );
         assert!(
             serde_json::from_str::<ProviderConfig>(r#"{"id":"x"}"#).is_err(),
@@ -460,7 +460,7 @@ mod tests {
         assert!(base.validate().is_ok(), "default config must validate");
 
         let mut dup = base.clone();
-        dup.providers.push(ProviderConfig::default_google2());
+        dup.providers.push(ProviderConfig::default_google());
         assert!(
             matches!(dup.validate(), Err(ProtocolError::InvalidConfig(_))),
             "duplicate provider id rejected"
@@ -556,5 +556,52 @@ mod tests {
             bad_misc.validate().is_err(),
             "max_history_entries=0 rejected"
         );
+    }
+
+    #[test]
+    fn parse_line_direct_extraction_handles_missing_params_and_bad_types() {
+        let notif = IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","method":"rstrans/ping"}"#)
+            .expect("notification without params should parse");
+        match notif {
+            IncomingMessage::Notification(n) => {
+                assert_eq!(n.method, "rstrans/ping", "method preserved");
+                assert!(n.params.is_null(), "missing params defaults to Value::Null");
+            }
+            IncomingMessage::Request(_) => panic!("expected Notification"),
+        }
+
+        let str_req = IncomingMessage::parse_line(
+            r#"{"jsonrpc":"2.0","id":"req-1","method":"rstrans/ping","params":{"ok":true}}"#,
+        )
+        .expect("string-id request should parse");
+        match str_req {
+            IncomingMessage::Request(r) => {
+                assert_eq!(r.id, RequestId::String("req-1".to_owned()), "string id preserved");
+                assert_eq!(r.params["ok"], serde_json::json!(true), "params preserved");
+            }
+            IncomingMessage::Notification(_) => panic!("expected Request"),
+        }
+
+        assert!(
+            IncomingMessage::parse_line(r#"{"jsonrpc":2,"method":"m"}"#).is_err(),
+            "non-string jsonrpc must be rejected"
+        );
+        assert!(
+            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","method":123}"#).is_err(),
+            "non-string method must be rejected"
+        );
+        assert!(
+            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","id":[1],"method":"m"}"#).is_err(),
+            "array id must be rejected"
+        );
+    }
+
+    #[test]
+    fn hover_display_mode_supports_prepend_above_and_rejects_original_only() {
+        let prepend: HoverDisplayMode = serde_json::from_str(r#""prependAbove""#).unwrap();
+        assert_eq!(prepend, HoverDisplayMode::PrependAbove);
+        assert_eq!(serde_json::to_string(&prepend).unwrap(), r#""prependAbove""#);
+
+        assert!(serde_json::from_str::<HoverDisplayMode>(r#""originalOnly""#).is_err());
     }
 }

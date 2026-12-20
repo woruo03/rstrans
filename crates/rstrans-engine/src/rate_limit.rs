@@ -183,5 +183,7 @@ impl RateLimiter {
 }
 
 fn lock_bucket(mutex: &Mutex<GcraState>) -> std::sync::MutexGuard<'_, GcraState> {
-    mutex.lock().expect("rate limiter lock poisoned")
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

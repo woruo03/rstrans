@@ -17,12 +17,6 @@ use crate::providers::{
 /// Default base URL for Google Translate v2.
 pub const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
 
-/// Public Website Translator API key embedded in Google's `translate_a/element.js`.
-///
-/// `translate-pa.googleapis.com/v1/translateHtml` rejects unregistered callers with HTTP 403
-/// unless `X-Goog-Api-Key` is provided. Users may still override this via `apiKey` / `apiKeyEnv`.
-pub const DEFAULT_PUBLIC_API_KEY: &str = "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520";
-
 /// Google Translate mobile/web `v1/translateHtml` backend.
 pub struct Google2Provider {
     id: String,
@@ -55,7 +49,11 @@ impl Google2Provider {
         let resolved_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty())
-            .unwrap_or_else(|| DEFAULT_PUBLIC_API_KEY.to_owned());
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "provider '{id}' (google2) requires an explicit API key via apiKey or apiKeyEnv"
+                ))
+            })?;
         Ok(Self {
             id,
             endpoint,

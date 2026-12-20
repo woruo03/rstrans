@@ -36,29 +36,28 @@
   "contributes": {
     "commands": [
       {
-        "command": "rstrans.openControlCenter",
-        "title": "%command.openControlCenter.title%",
-        "icon": "$(globe)"
-      },
-      {
         "command": "rstrans.changeTargetLanguage",
         "title": "%command.changeTargetLanguage.title%",
-        "icon": "$(globe)"
+        "icon": "$(globe)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.changeUiLanguage",
         "title": "%command.changeUiLanguage.title%",
-        "icon": "$(globe)"
+        "icon": "$(globe)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.toggleHover",
         "title": "%command.toggleHover.title%",
-        "icon": "$(comment)"
+        "icon": "$(comment)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.toggleBrowse",
         "title": "%command.toggleBrowse.title%",
-        "icon": "$(split-vertical)"
+        "icon": "$(split-vertical)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.enableBrowse",
@@ -66,7 +65,8 @@
         "icon": {
           "light": "media/browse-off-light.svg",
           "dark": "media/browse-off-dark.svg"
-        }
+        },
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.disableBrowse",
@@ -74,11 +74,13 @@
         "icon": {
           "light": "media/browse-on-light.svg",
           "dark": "media/browse-on-dark.svg"
-        }
+        },
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.translateAndReplace",
-        "title": "%command.translateAndReplace.title%"
+        "title": "%command.translateAndReplace.title%",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.replaceFromHover",
@@ -86,57 +88,157 @@
       },
       {
         "command": "rstrans.toVariableName",
-        "title": "%command.toVariableName.title%"
+        "title": "%command.toVariableName.title%",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.openMarkdownPreview",
         "title": "%command.openMarkdownPreview.title%",
-        "icon": "$(open-preview)"
+        "icon": "$(open-preview)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.openSettings",
         "title": "%command.openSettings.title%",
-        "icon": "$(gear)"
+        "icon": "$(gear)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.manageProviders",
         "title": "%command.manageProviders.title%",
-        "icon": "$(list-ordered)"
+        "icon": "$(list-ordered)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.testProviders",
         "title": "%command.testProviders.title%",
-        "icon": "$(plug)"
+        "icon": "$(plug)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.setApiKey",
         "title": "%command.setApiKey.title%",
-        "icon": "$(key)"
+        "icon": "$(key)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.clearApiKey",
         "title": "%command.clearApiKey.title%",
-        "icon": "$(trash)"
+        "icon": "$(trash)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.resetCircuitBreakers",
         "title": "%command.resetCircuitBreakers.title%",
-        "icon": "$(debug-restart)"
+        "icon": "$(debug-restart)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.clearCache",
         "title": "%command.clearCache.title%",
-        "icon": "$(clear-all)"
-      },
-      {
-        "command": "rstrans.clearHistory",
-        "title": "%command.clearHistory.title%",
-        "icon": "$(trash)"
+        "icon": "$(clear-all)",
+        "category": "RsTrans"
       },
       {
         "command": "rstrans.restartDaemon",
         "title": "%command.restartDaemon.title%",
-        "icon": "$(sync)"
+        "icon": "$(sync)",
+        "category": "RsTrans"
+      },
+      {
+        "command": "rstrans.showLogs",
+        "title": "%command.showLogs.title%",
+        "category": "RsTrans",
+        "icon": "$(output)"
+      },
+      {
+        "command": "rstrans.providers.add",
+        "title": "%command.providers.add.title%",
+        "icon": "$(add)"
+      },
+      {
+        "command": "rstrans.providers.moveUp",
+        "title": "%command.providers.moveUp.title%",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "rstrans.providers.moveDown",
+        "title": "%command.providers.moveDown.title%",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "rstrans.providers.configureKey",
+        "title": "%command.providers.configureKey.title%",
+        "icon": "$(key)"
+      },
+      {
+        "command": "rstrans.providers.remove",
+        "title": "%command.providers.remove.title%",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "rstrans.settings.toggleSkipTargetLang",
+        "title": "%command.settings.toggleSkipTargetLang.title%"
+      },
+      {
+        "command": "rstrans.settings.toggleMergeComments",
+        "title": "%command.settings.toggleMergeComments.title%"
+      },
+      {
+        "command": "rstrans.settings.pickSecondaryLang",
+        "title": "%command.settings.pickSecondaryLang.title%"
+      },
+      {
+        "command": "rstrans.settings.pickHoverMode",
+        "title": "%command.settings.pickHoverMode.title%"
+      },
+      {
+        "command": "rstrans.providers.enable",
+        "title": "%command.providers.enable.title%",
+        "icon": "$(play)"
+      },
+      {
+        "command": "rstrans.providers.disable",
+        "title": "%command.providers.disable.title%",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "rstrans.providers.editModel",
+        "title": "%command.providers.editModel.title%",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "rstrans.providers.editBaseUrl",
+        "title": "%command.providers.editBaseUrl.title%",
+        "icon": "$(link)"
+      },
+      {
+        "command": "rstrans.settings.toggleHoverDiagnostics",
+        "title": "%command.settings.toggleHoverDiagnostics.title%"
+      },
+      {
+        "command": "rstrans.settings.toggleHoverComments",
+        "title": "%command.settings.toggleHoverComments.title%"
+      },
+      {
+        "command": "rstrans.settings.toggleHoverStrings",
+        "title": "%command.settings.toggleHoverStrings.title%"
+      },
+      {
+        "command": "rstrans.settings.toggleGlossary",
+        "title": "%command.settings.toggleGlossary.title%"
+      },
+      {
+        "command": "rstrans.settings.pickMarkdownMode",
+        "title": "%command.settings.pickMarkdownMode.title%"
+      },
+      {
+        "command": "rstrans.settings.editProxy",
+        "title": "%command.settings.editProxy.title%"
+      },
+      {
+        "command": "rstrans.settings.cycleUiLanguage",
+        "title": "%command.settings.cycleUiLanguage.title%"
       }
     ],
     "keybindings": [
@@ -167,6 +269,82 @@
       "commandPalette": [
         {
           "command": "rstrans.replaceFromHover",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.enable",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.disable",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.moveUp",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.moveDown",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.configureKey",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.editModel",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.editBaseUrl",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.providers.remove",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleHoverDiagnostics",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleHoverComments",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleHoverStrings",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleSkipTargetLang",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleMergeComments",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.toggleGlossary",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.pickSecondaryLang",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.pickHoverMode",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.pickMarkdownMode",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.editProxy",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.cycleUiLanguage",
           "when": "false"
         }
       ],
@@ -211,6 +389,75 @@
           "command": "rstrans.changeTargetLanguage",
           "group": "3_config@1"
         }
+      ],
+      "view/title": [
+        {
+          "command": "rstrans.testProviders",
+          "when": "view == rstrans.providersView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rstrans.resetCircuitBreakers",
+          "when": "view == rstrans.providersView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rstrans.providers.add",
+          "when": "view == rstrans.providersView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rstrans.openSettings",
+          "when": "view == rstrans.settingsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rstrans.clearCache",
+          "when": "view == rstrans.settingsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rstrans.restartDaemon",
+          "when": "view == rstrans.settingsView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rstrans.showLogs",
+          "when": "view == rstrans.settingsView",
+          "group": "navigation@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "rstrans.providers.configureKey",
+          "when": "view == rstrans.providersView && viewItem =~ /keyable/",
+          "group": "inline@1"
+        },
+        {
+          "command": "rstrans.providers.remove",
+          "when": "view == rstrans.providersView && viewItem =~ /^provider\\./",
+          "group": "inline@2"
+        },
+        {
+          "command": "rstrans.providers.disable",
+          "when": "view == rstrans.providersView && viewItem =~ /^provider\\.enabled/",
+          "group": "inline@3"
+        },
+        {
+          "command": "rstrans.providers.enable",
+          "when": "view == rstrans.providersView && viewItem =~ /^provider\\.disabled/",
+          "group": "inline@3"
+        },
+        {
+          "command": "rstrans.providers.moveUp",
+          "when": "view == rstrans.providersView && viewItem =~ /canUp/",
+          "group": "inline@4"
+        },
+        {
+          "command": "rstrans.providers.moveDown",
+          "when": "view == rstrans.providersView && viewItem =~ /canDown/",
+          "group": "inline@5"
+        }
       ]
     },
     "viewsContainers": {
@@ -225,15 +472,21 @@
     "views": {
       "rstrans": [
         {
-          "id": "rstrans.sidebarView",
-          "type": "webview",
-          "name": "%view.sidebar.name%"
+          "id": "rstrans.providersView",
+          "type": "tree",
+          "name": "%view.providers.name%"
+        },
+        {
+          "id": "rstrans.settingsView",
+          "type": "tree",
+          "name": "%view.settings.name%"
         }
       ]
     },
     "configuration": [
       {
-        "title": "%config.title%",
+        "title": "%config.group.general.title%",
+        "order": 1,
         "properties": {
           "rstrans.uiLanguage": {
             "type": "string",
@@ -274,14 +527,20 @@
             "order": 5,
             "default": true,
             "description": "%config.languages.skipIfTargetLang.description%"
-          },
+          }
+        }
+      },
+      {
+        "title": "%config.group.providers.title%",
+        "order": 2,
+        "properties": {
           "rstrans.providers": {
             "type": "array",
-            "order": 6,
+            "order": 1,
             "default": [
               {
-                "id": "google2",
-                "type": "google2",
+                "id": "google",
+                "type": "google",
                 "enabled": true
               }
             ],
@@ -302,8 +561,8 @@
                 "type": {
                   "type": "string",
                   "enum": [
-                    "google2",
                     "google",
+                    "google2",
                     "bing",
                     "openaiCompatible"
                   ],
@@ -391,57 +650,118 @@
               "string",
               "null"
             ],
-            "order": 7,
+            "order": 2,
             "default": null,
             "description": "%config.network.proxy.description%"
           },
+          "rstrans.network.timeoutMs": {
+            "type": "integer",
+            "order": 3,
+            "minimum": 500,
+            "default": 15000,
+            "description": "%config.network.timeoutMs.description%"
+          }
+        }
+      },
+      {
+        "title": "%config.group.browseHover.title%",
+        "order": 3,
+        "properties": {
+          "rstrans.browse.enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "%config.browse.enabled.description%",
+            "order": 1
+          },
+          "rstrans.browse.viewportBufferLines": {
+            "type": "integer",
+            "order": 2,
+            "minimum": 0,
+            "default": 15,
+            "description": "%config.browse.viewportBufferLines.description%"
+          },
+          "rstrans.browse.scrollDebounceMs": {
+            "type": "integer",
+            "order": 3,
+            "minimum": 0,
+            "default": 300,
+            "description": "%config.browse.scrollDebounceMs.description%"
+          },
+          "rstrans.browse.maxLineWidth": {
+            "type": "integer",
+            "order": 4,
+            "minimum": 20,
+            "default": 80,
+            "description": "%config.browse.maxLineWidth.description%"
+          },
           "rstrans.hover.enabled": {
             "type": "boolean",
-            "order": 8,
+            "order": 5,
             "default": false,
             "description": "%config.hover.enabled.description%"
           },
           "rstrans.hover.contentMode": {
             "type": "string",
-            "order": 9,
+            "order": 6,
             "enum": [
               "replace",
-              "appendBelow"
+              "appendBelow",
+              "prependAbove"
             ],
             "enumDescriptions": [
               "%config.hover.contentMode.enum.replace%",
-              "%config.hover.contentMode.enum.appendBelow%"
+              "%config.hover.contentMode.enum.appendBelow%",
+              "%config.hover.contentMode.enum.prependAbove%"
             ],
             "default": "replace",
             "description": "%config.hover.contentMode.description%"
           },
+          "rstrans.hover.debounceMs": {
+            "type": "integer",
+            "order": 7,
+            "minimum": 0,
+            "default": 100,
+            "description": "%config.hover.debounceMs.description%"
+          },
           "rstrans.hover.translateComments": {
             "type": "boolean",
-            "order": 10,
+            "order": 8,
             "default": true,
             "description": "%config.hover.translateComments.description%"
           },
           "rstrans.hover.translateStrings": {
             "type": "boolean",
-            "order": 11,
+            "order": 9,
             "default": true,
             "description": "%config.hover.translateStrings.description%"
           },
           "rstrans.hover.translateLsp": {
             "type": "boolean",
-            "order": 12,
+            "order": 10,
             "default": true,
             "description": "%config.hover.translateLsp.description%"
           },
           "rstrans.hover.translateDiagnostics": {
             "type": "boolean",
-            "order": 13,
+            "order": 11,
             "default": true,
             "description": "%config.hover.translateDiagnostics.description%"
           },
+          "rstrans.hover.showReplaceAction": {
+            "type": "boolean",
+            "order": 12,
+            "default": true,
+            "description": "%config.hover.showReplaceAction.description%"
+          }
+        }
+      },
+      {
+        "title": "%config.group.editor.title%",
+        "order": 4,
+        "properties": {
           "rstrans.markdown.defaultViewMode": {
             "type": "string",
-            "order": 14,
+            "order": 1,
             "enum": [
               "bilingual",
               "replace"
@@ -453,173 +773,34 @@
             "default": "bilingual",
             "description": "%config.markdown.defaultViewMode.description%"
           },
-          "rstrans.cache.enabled": {
-            "type": "boolean",
-            "order": 15,
-            "default": true,
-            "description": "%config.cache.enabled.description%"
-          },
-          "rstrans.glossary.doNotTranslate": {
-            "type": "array",
-            "order": 16,
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "description": "%config.glossary.doNotTranslate.description%"
-          },
-          "rstrans.glossary.terms": {
-            "type": "object",
-            "order": 17,
-            "default": {},
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "%config.glossary.terms.description%"
-          }
-        }
-      },
-      {
-        "title": "%config.advanced.title%",
-        "properties": {
-          "rstrans.network.timeoutMs": {
-            "type": "integer",
-            "order": 1,
-            "minimum": 500,
-            "default": 15000,
-            "description": "%config.network.timeoutMs.description%"
-          },
-          "rstrans.circuitBreaker.baseCooldownSecs": {
+          "rstrans.markdown.editDebounceMs": {
             "type": "integer",
             "order": 2,
-            "minimum": 1,
-            "default": 30,
-            "description": "%config.circuitBreaker.baseCooldownSecs.description%"
+            "minimum": 0,
+            "default": 400,
+            "description": "%config.markdown.editDebounceMs.description%"
           },
-          "rstrans.circuitBreaker.captchaBaseCooldownSecs": {
-            "type": "integer",
+          "rstrans.markdown.syncScroll": {
+            "type": "boolean",
             "order": 3,
-            "minimum": 1,
-            "default": 60,
-            "description": "%config.circuitBreaker.captchaBaseCooldownSecs.description%"
-          },
-          "rstrans.circuitBreaker.maxCooldownSecs": {
-            "type": "integer",
-            "order": 4,
-            "minimum": 1,
-            "default": 300,
-            "description": "%config.circuitBreaker.maxCooldownSecs.description%"
-          },
-          "rstrans.circuitBreaker.failureThreshold": {
-            "type": "integer",
-            "order": 5,
-            "minimum": 1,
-            "default": 3,
-            "description": "%config.circuitBreaker.failureThreshold.description%"
-          },
-          "rstrans.circuitBreaker.jitterRatio": {
-            "type": "number",
-            "order": 6,
-            "minimum": 0,
-            "maximum": 0.5,
-            "default": 0.1,
-            "description": "%config.circuitBreaker.jitterRatio.description%"
-          },
-          "rstrans.cache.maxMemoryEntries": {
-            "type": "integer",
-            "order": 7,
-            "minimum": 100,
-            "default": 5000,
-            "description": "%config.cache.maxMemoryEntries.description%"
-          },
-          "rstrans.cache.maxDiskEntries": {
-            "type": "integer",
-            "order": 8,
-            "minimum": 100,
-            "default": 100000,
-            "description": "%config.cache.maxDiskEntries.description%"
-          },
-          "rstrans.cache.ttlDays": {
-            "type": "integer",
-            "order": 9,
-            "minimum": 1,
-            "default": 30,
-            "description": "%config.cache.ttlDays.description%"
-          },
-          "rstrans.extract.maxFileSizeBytes": {
-            "type": "integer",
-            "order": 10,
-            "minimum": 1024,
-            "default": 2097152,
-            "description": "%config.extract.maxFileSizeBytes.description%"
-          },
-          "rstrans.extract.mergeAdjacentLineComments": {
-            "type": "boolean",
-            "order": 11,
             "default": true,
-            "description": "%config.extract.mergeAdjacentLineComments.description%"
-          },
-          "rstrans.extract.filterTrivialStrings": {
-            "type": "boolean",
-            "order": 12,
-            "default": true,
-            "description": "%config.extract.filterTrivialStrings.description%"
-          },
-          "rstrans.hover.debounceMs": {
-            "type": "integer",
-            "order": 13,
-            "minimum": 0,
-            "default": 100,
-            "description": "%config.hover.debounceMs.description%"
-          },
-          "rstrans.hover.showReplaceAction": {
-            "type": "boolean",
-            "order": 14,
-            "default": true,
-            "description": "%config.hover.showReplaceAction.description%"
-          },
-          "rstrans.browse.viewportBufferLines": {
-            "type": "integer",
-            "order": 15,
-            "minimum": 0,
-            "default": 15,
-            "description": "%config.browse.viewportBufferLines.description%"
-          },
-          "rstrans.browse.scrollDebounceMs": {
-            "type": "integer",
-            "order": 16,
-            "minimum": 0,
-            "default": 300,
-            "description": "%config.browse.scrollDebounceMs.description%"
-          },
-          "rstrans.browse.maxLineWidth": {
-            "type": "integer",
-            "order": 17,
-            "minimum": 20,
-            "default": 80,
-            "description": "%config.browse.maxLineWidth.description%"
-          },
-          "rstrans.browse.rememberPerWorkspace": {
-            "type": "boolean",
-            "order": 18,
-            "default": false,
-            "description": "%config.browse.rememberPerWorkspace.description%"
+            "description": "%config.markdown.syncScroll.description%"
           },
           "rstrans.editAssist.bidirectionalReplace": {
             "type": "boolean",
-            "order": 19,
+            "order": 4,
             "default": true,
             "description": "%config.editAssist.bidirectionalReplace.description%"
           },
           "rstrans.editAssist.preserveCommentPrefix": {
             "type": "boolean",
-            "order": 20,
+            "order": 5,
             "default": true,
             "description": "%config.editAssist.preserveCommentPrefix.description%"
           },
           "rstrans.editAssist.varNameStyles": {
             "type": "array",
-            "order": 21,
+            "order": 6,
             "minItems": 1,
             "uniqueItems": true,
             "default": [
@@ -640,48 +821,128 @@
               ]
             },
             "description": "%config.editAssist.varNameStyles.description%"
-          },
-          "rstrans.markdown.editDebounceMs": {
-            "type": "integer",
-            "order": 22,
-            "minimum": 0,
-            "default": 400,
-            "description": "%config.markdown.editDebounceMs.description%"
-          },
-          "rstrans.markdown.syncScroll": {
-            "type": "boolean",
-            "order": 23,
-            "default": true,
-            "description": "%config.markdown.syncScroll.description%"
-          },
+          }
+        }
+      },
+      {
+        "title": "%config.group.advanced.title%",
+        "order": 5,
+        "properties": {
           "rstrans.glossary.enabled": {
             "type": "boolean",
-            "order": 24,
+            "order": 1,
             "default": true,
             "description": "%config.glossary.enabled.description%"
           },
           "rstrans.glossary.useBuiltinTechTerms": {
             "type": "boolean",
-            "order": 25,
+            "order": 2,
             "default": true,
             "description": "%config.glossary.useBuiltinTechTerms.description%"
           },
-          "rstrans.sidebar.historyEnabled": {
-            "type": "boolean",
-            "order": 26,
-            "default": true,
-            "description": "%config.sidebar.historyEnabled.description%"
+          "rstrans.glossary.doNotTranslate": {
+            "type": "array",
+            "order": 3,
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "description": "%config.glossary.doNotTranslate.description%"
           },
-          "rstrans.sidebar.maxHistoryEntries": {
+          "rstrans.glossary.terms": {
+            "type": "object",
+            "order": 4,
+            "default": {},
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "%config.glossary.terms.description%"
+          },
+          "rstrans.extract.maxFileSizeBytes": {
             "type": "integer",
-            "order": 27,
+            "order": 5,
+            "minimum": 1024,
+            "default": 2097152,
+            "description": "%config.extract.maxFileSizeBytes.description%"
+          },
+          "rstrans.extract.mergeAdjacentLineComments": {
+            "type": "boolean",
+            "order": 6,
+            "default": true,
+            "description": "%config.extract.mergeAdjacentLineComments.description%"
+          },
+          "rstrans.extract.filterTrivialStrings": {
+            "type": "boolean",
+            "order": 7,
+            "default": true,
+            "description": "%config.extract.filterTrivialStrings.description%"
+          },
+          "rstrans.cache.enabled": {
+            "type": "boolean",
+            "order": 8,
+            "default": true,
+            "description": "%config.cache.enabled.description%"
+          },
+          "rstrans.cache.maxMemoryEntries": {
+            "type": "integer",
+            "order": 9,
+            "minimum": 100,
+            "default": 5000,
+            "description": "%config.cache.maxMemoryEntries.description%"
+          },
+          "rstrans.cache.maxDiskEntries": {
+            "type": "integer",
+            "order": 10,
+            "minimum": 100,
+            "default": 100000,
+            "description": "%config.cache.maxDiskEntries.description%"
+          },
+          "rstrans.cache.ttlDays": {
+            "type": "integer",
+            "order": 11,
             "minimum": 1,
-            "default": 200,
-            "description": "%config.sidebar.maxHistoryEntries.description%"
+            "default": 30,
+            "description": "%config.cache.ttlDays.description%"
+          },
+          "rstrans.circuitBreaker.baseCooldownSecs": {
+            "type": "integer",
+            "order": 12,
+            "minimum": 1,
+            "default": 30,
+            "description": "%config.circuitBreaker.baseCooldownSecs.description%"
+          },
+          "rstrans.circuitBreaker.captchaBaseCooldownSecs": {
+            "type": "integer",
+            "order": 13,
+            "minimum": 1,
+            "default": 60,
+            "description": "%config.circuitBreaker.captchaBaseCooldownSecs.description%"
+          },
+          "rstrans.circuitBreaker.maxCooldownSecs": {
+            "type": "integer",
+            "order": 14,
+            "minimum": 1,
+            "default": 300,
+            "description": "%config.circuitBreaker.maxCooldownSecs.description%"
+          },
+          "rstrans.circuitBreaker.failureThreshold": {
+            "type": "integer",
+            "order": 15,
+            "minimum": 1,
+            "default": 3,
+            "description": "%config.circuitBreaker.failureThreshold.description%"
+          },
+          "rstrans.circuitBreaker.jitterRatio": {
+            "type": "number",
+            "order": 16,
+            "minimum": 0,
+            "maximum": 0.5,
+            "default": 0.1,
+            "description": "%config.circuitBreaker.jitterRatio.description%"
           },
           "rstrans.logging.level": {
             "type": "string",
-            "order": 28,
+            "order": 17,
             "enum": [
               "error",
               "warn",

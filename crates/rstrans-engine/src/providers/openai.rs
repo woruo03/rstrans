@@ -180,14 +180,25 @@ fn build_request_body(
 }
 
 fn is_reasoning_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    let bare = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    matches!(
-        bare,
-        "o1" | "o3" | "o4" | "gpt-5" | "deepseek-reasoner" | "qwq"
-    ) || ["o1-", "o3-", "o4-", "gpt-5-", "qwq-"]
-        .iter()
-        .any(|prefix| bare.starts_with(prefix))
+    let trimmed = model.trim();
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    const EXACT: [&str; 7] = [
+        "o1",
+        "o3",
+        "o4",
+        "gpt-5",
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "qwq",
+    ];
+    if EXACT.iter().any(|name| bare.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    const PREFIXES: [&str; 6] = ["o1-", "o3-", "o4-", "gpt-5-", "deepseek-r1-", "qwq-"];
+    PREFIXES.iter().any(|prefix| {
+        bare.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn is_unsupported_param_400(body: &str) -> bool {
@@ -373,5 +384,35 @@ fn strip_code_fence(raw: &str) -> &str {
         after_lang.strip_suffix("```").map_or(after_lang, str::trim)
     } else {
         trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_reasoning_model_matches_case_insensitively_including_deepseek_r1() {
+        for model in [
+            "o1",
+            "O3-mini",
+            "openai/o4-mini",
+            "GPT-5-turbo",
+            "deepseek-reasoner",
+            "deepseek/deepseek-r1",
+            "DeepSeek-R1-Distill-Qwen-32B",
+            "QwQ-32B",
+        ] {
+            assert!(
+                is_reasoning_model(model),
+                "expected reasoning model match for {model:?}"
+            );
+        }
+        for model in ["deepseek-chat", "gpt-4o-mini", "claude-3-7-sonnet", ""] {
+            assert!(
+                !is_reasoning_model(model),
+                "expected non-reasoning model for {model:?}"
+            );
+        }
     }
 }

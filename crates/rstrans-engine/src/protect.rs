@@ -207,7 +207,14 @@ pub fn restore(protected: &ProtectedText, translated: &str) -> RestoreResult {
 /// `<br>` in source code becomes `&lt;br&gt;` and round-trips losslessly).
 fn encode_html_fragment(raw: &str) -> String {
     let escaped = html_escape::encode_text(raw);
-    escaped.replace("\r\n", "\r<br>").replace('\n', "<br>")
+    if !escaped.contains('\n') {
+        return escaped.into_owned();
+    }
+    if escaped.contains("\r\n") {
+        escaped.replace("\r\n", "\r<br>").replace('\n', "<br>")
+    } else {
+        escaped.replace('\n', "<br>")
+    }
 }
 
 /// Restore `<br>` tags to `\n` (preserving `\r<br>` -> `\r\n`) and decode HTML entities strictly once.
@@ -309,8 +316,10 @@ fn restore_opaque_tokens(protected: &ProtectedText, translated: &str) -> Restore
 fn split_token_parts(token: &str) -> Option<(&str, &str)> {
     let core = token.strip_prefix("__")?.strip_suffix("__")?;
     let digit_start = core
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_digit())
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let (prefix, digits) = core.split_at(digit_start);
     if prefix.is_empty() || digits.is_empty() {
         return None;
@@ -542,4 +551,57 @@ fn apply_term_rule(
         };
         Some((start, end, replacement))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_token_parts_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            split_token_parts("__RST12__"),
+            Some(("RST", "12")),
+            "standard ASCII token splits into prefix and digits"
+        );
+        assert_eq!(
+            split_token_parts("__令牌42__"),
+            Some(("令牌", "42")),
+            "multi-byte UTF-8 prefix before digits must split on char boundary"
+        );
+        assert_eq!(
+            split_token_parts("__🚀9__"),
+            Some(("🚀", "9")),
+            "4-byte emoji prefix before digits must split on char boundary"
+        );
+        assert_eq!(
+            split_token_parts("__123__"),
+            None,
+            "token without prefix returns None"
+        );
+        assert_eq!(
+            split_token_parts("__RST__"),
+            None,
+            "token without digits returns None"
+        );
+    }
+
+    #[test]
+    fn encode_html_fragment_handles_fast_path_lf_and_crlf() {
+        assert_eq!(
+            encode_html_fragment("hello <world> & friends"),
+            "hello &lt;world&gt; &amp; friends",
+            "single-line fast path escapes HTML entities without adding <br>"
+        );
+        assert_eq!(
+            encode_html_fragment("a\nb"),
+            "a<br>b",
+            "LF newline maps to <br>"
+        );
+        assert_eq!(
+            encode_html_fragment("a\r\nb\nc"),
+            "a\r<br>b<br>c",
+            "CRLF preserves carriage return marker before <br>"
+        );
+    }
 }

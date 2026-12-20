@@ -2,9 +2,19 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   addProvider,
+  formatMarkdownHardBreaks,
   formatProviderDisplayName,
   formatShortProviderName,
-  formatStatusBar,
+  computeBelowLineIndentPadding,
+  computeVisualIndent,
+  extractCommentLinePrefix,
+  formatBelowLineCommentText,
+  cycleHoverDisplayMode,
+  cycleMarkdownViewMode,
+  cycleUiLanguageSetting,
+  normalizeHoverDisplayMode,
+  providerRequiresApiKey,
+  resolveProviderHealthState,
   generateUniqueProviderId,
   HoverReplaceStore,
   isSupportedDocumentScheme,
@@ -19,12 +29,14 @@ import {
   shouldLogLevel,
   toggleProviderEnabled,
 } from '../src/helpers';
+import { SecretCache, type SecretStorageLike } from '../src/secretCache';
 import {
+  buildMarkdownWebviewStrings,
   getShortTargetLanguageLabelForLocale,
   normalizeUiLanguageSetting,
   resolveUiLocale,
 } from '../src/i18nCore';
-import type { ProviderConfig, StatusNotification } from '../src/types';
+import type { ProviderConfig } from '../src/types';
 import { createNonce, escapeHtml, serializeForInlineScript } from '../src/webviewUtils';
 
 describe('NdjsonLineBuffer', () => {
@@ -62,15 +74,15 @@ describe('NdjsonLineBuffer', () => {
 });
 
 describe('Provider transforms and sanitization', () => {
-  it('defaults to a single google2 entry when raw setting is empty or invalid', () => {
+  it('defaults to a single google entry when raw setting is empty or invalid', () => {
     assert.deepEqual(sanitizeProviders(undefined), [
-      { id: 'google2', type: 'google2', enabled: true },
+      { id: 'google', type: 'google', enabled: true },
     ]);
     assert.deepEqual(sanitizeProviders([]), [
-      { id: 'google2', type: 'google2', enabled: true },
+      { id: 'google', type: 'google', enabled: true },
     ]);
     assert.deepEqual(sanitizeProviders([{ id: '', type: 'bing' }, { id: 'x', type: 'invalid' }]), [
-      { id: 'google2', type: 'google2', enabled: true },
+      { id: 'google', type: 'google', enabled: true },
     ]);
   });
 
@@ -268,273 +280,6 @@ describe('i18nCore locale resolution and short target labels', () => {
   });
 });
 
-describe('Status bar formatting', () => {
-  it('shows spinner when daemon is disconnected', () => {
-    const displayZh = formatStatusBar({
-      locale: 'zh-CN',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: '中',
-      hoverEnabled: true,
-      browseActive: false,
-      status: null,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
-      daemonConnected: false,
-    });
-    assert.equal(displayZh.text, '$(sync~spin) RsTrans');
-    assert.equal(displayZh.isCooling, false);
-    assert.equal(displayZh.command, 'rstrans.openControlCenter');
-    assert.match(displayZh.tooltipMarkdown, /守护进程连接中/);
-    assert.match(displayZh.tooltipMarkdown, /悬停 开/);
-
-    const displayEn = formatStatusBar({
-      locale: 'en',
-      targetLang: 'en',
-      targetLangLabel: 'English',
-      targetLangShort: 'EN',
-      hoverEnabled: true,
-      browseActive: false,
-      status: null,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
-      daemonConnected: false,
-    });
-    assert.equal(displayEn.text, '$(sync~spin) RsTrans');
-    assert.match(displayEn.tooltipMarkdown, /Connecting daemon/);
-    assert.match(displayEn.tooltipMarkdown, /Hover On/);
-  });
-
-  it('shows compact cooldown text and reset link when all cooling', () => {
-    const status: StatusNotification = {
-      providers: [
-        {
-          id: 'google2',
-          type: 'google2',
-          enabled: true,
-          state: 'open',
-          retryAfterSecs: 42,
-          consecutiveFailures: 3,
-          consecutiveTrips: 1,
-          lastError: 'HTTP 429',
-        },
-      ],
-      allCooling: true,
-      nextRetryAfterSecs: 42,
-      activeProviderId: 'google2',
-    };
-    const displayZh = formatStatusBar({
-      locale: 'zh-CN',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: '中',
-      hoverEnabled: true,
-      browseActive: true,
-      status,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: 42,
-      daemonConnected: true,
-    });
-    assert.equal(displayZh.text, '$(warning) 冷却 42s');
-    assert.equal(displayZh.isCooling, true);
-    assert.equal(displayZh.command, 'rstrans.openControlCenter');
-    assert.match(displayZh.tooltipMarkdown, /HTTP 429/);
-    assert.match(displayZh.tooltipMarkdown, /\*\*Google2\*\*/);
-    assert.doesNotMatch(displayZh.tooltipMarkdown, /google2 \[google2\]/);
-    assert.match(displayZh.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
-    assert.match(displayZh.tooltipMarkdown, /悬停 开/);
-    assert.match(displayZh.tooltipMarkdown, /下行对照 开/);
-
-    const displayEn = formatStatusBar({
-      locale: 'en',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: 'ZH',
-      hoverEnabled: true,
-      browseActive: true,
-      status,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: 42,
-      daemonConnected: true,
-    });
-    assert.equal(displayEn.text, '$(warning) Cooling 42s');
-    assert.equal(displayEn.isCooling, true);
-    assert.match(displayEn.tooltipMarkdown, /All enabled providers are cooling, retrying in ~42s/);
-    assert.match(displayEn.tooltipMarkdown, /Below-line On/);
-    assert.match(displayEn.tooltipMarkdown, /Reset Breakers/);
-  });
-
-  it('shows compact healthy text with short target lang and provider', () => {
-    const status: StatusNotification = {
-      providers: [
-        {
-          id: 'google2',
-          type: 'google2',
-          enabled: true,
-          state: 'closed',
-          consecutiveFailures: 0,
-          consecutiveTrips: 0,
-        },
-        {
-          id: 'google',
-          type: 'google',
-          enabled: false,
-          state: 'closed',
-          consecutiveFailures: 0,
-          consecutiveTrips: 0,
-        },
-      ],
-      allCooling: false,
-      activeProviderId: 'google2',
-    };
-    const displayZh = formatStatusBar({
-      locale: 'zh-CN',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: '中',
-      hoverEnabled: false,
-      browseActive: false,
-      status,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
-      daemonConnected: true,
-    });
-    assert.equal(displayZh.text, '$(globe) 中 · G2');
-    assert.equal(displayZh.isCooling, false);
-    assert.equal(displayZh.command, 'rstrans.openControlCenter');
-    assert.match(displayZh.tooltipMarkdown, /\*\*RsTrans\*\* · 简体中文/);
-    assert.match(displayZh.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · 正常/);
-    assert.match(displayZh.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · 已禁用/);
-    assert.doesNotMatch(displayZh.tooltipMarkdown, /\[google2\]/);
-    assert.doesNotMatch(displayZh.tooltipMarkdown, /`\(google2\)`/);
-    assert.doesNotMatch(displayZh.tooltipMarkdown, /`\(google\)`/);
-    assert.doesNotMatch(displayZh.tooltipMarkdown, /command:rstrans\.resetCircuitBreakers/);
-
-    const displayEn = formatStatusBar({
-      locale: 'en',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: 'ZH',
-      hoverEnabled: false,
-      browseActive: false,
-      status,
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
-      daemonConnected: true,
-    });
-    assert.equal(displayEn.text, '$(globe) ZH · G2');
-    assert.match(displayEn.tooltipMarkdown, /\$\(pass-filled\) \*\*Google2\*\* · Healthy/);
-    assert.match(displayEn.tooltipMarkdown, /\$\(circle-slash\) \*\*Google\*\* · Disabled/);
-  });
-
-  it('shows warning with short provider when active provider is cooling in partial cooldown', () => {
-    const display = formatStatusBar({
-      locale: 'zh-CN',
-      targetLang: 'zh-CN',
-      targetLangLabel: '简体中文',
-      targetLangShort: '中',
-      hoverEnabled: false,
-      browseActive: false,
-      status: {
-        providers: [
-          {
-            id: 'deepseek',
-            type: 'openaiCompatible',
-            enabled: true,
-            state: 'open',
-            retryAfterSecs: 18,
-            consecutiveFailures: 3,
-            consecutiveTrips: 1,
-          },
-          {
-            id: 'google2',
-            type: 'google2',
-            enabled: true,
-            state: 'closed',
-            consecutiveFailures: 0,
-            consecutiveTrips: 0,
-          },
-        ],
-        allCooling: false,
-        activeProviderId: 'deepseek',
-      },
-      primaryProviderId: 'deepseek',
-      remainingCooldownSecs: 18,
-      daemonConnected: true,
-    });
-    assert.equal(display.text, '$(warning) DS 18s');
-    assert.equal(display.isCooling, true);
-    assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /\*\*deepseek\*\* `\(openaiCompatible\)` · 冷却 18s/);
-  });
-
-  it('clears cooling state once remainingCooldownSecs reaches null after expiry', () => {
-    const display = formatStatusBar({
-      locale: 'en',
-      targetLang: 'en',
-      targetLangLabel: 'English',
-      targetLangShort: 'EN',
-      hoverEnabled: false,
-      browseActive: true,
-      status: {
-        providers: [
-          {
-            id: 'google2',
-            type: 'google2',
-            enabled: true,
-            state: 'halfOpen',
-            consecutiveFailures: 0,
-            consecutiveTrips: 1,
-          },
-        ],
-        allCooling: false,
-        activeProviderId: 'google2',
-      },
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: null,
-      daemonConnected: true,
-    });
-    assert.equal(display.isCooling, false);
-    assert.equal(display.text, '$(globe) EN · G2');
-    assert.equal(display.command, 'rstrans.openControlCenter');
-    assert.match(display.tooltipMarkdown, /\$\(sync\) \*\*Google2\*\* · Probing/);
-  });
-
-  it('escapes Markdown command-link injection in provider errors and ids', () => {
-    const display = formatStatusBar({
-      locale: 'en',
-      targetLang: 'en',
-      targetLangLabel: 'English',
-      targetLangShort: 'EN',
-      hoverEnabled: false,
-      browseActive: false,
-      status: {
-        providers: [
-          {
-            id: 'custom[id](command:workbench.action.terminal.new)',
-            type: 'openaiCompatible',
-            enabled: true,
-            state: 'open',
-            retryAfterSecs: 10,
-            consecutiveFailures: 3,
-            consecutiveTrips: 1,
-            lastError: '[pwn](command:workbench.action.terminal.new)',
-          },
-        ],
-        allCooling: true,
-        nextRetryAfterSecs: 10,
-        activeProviderId: 'custom[id](command:workbench.action.terminal.new)',
-      },
-      primaryProviderId: 'google2',
-      remainingCooldownSecs: 10,
-      daemonConnected: true,
-    });
-    assert.doesNotMatch(display.tooltipMarkdown, /\[pwn\]\(command:/);
-    assert.doesNotMatch(display.tooltipMarkdown, /\[id\]\(command:/);
-    assert.match(display.tooltipMarkdown, /\\\[pwn\\\]\\\(command:workbench\.action\.terminal\.new\\\)/);
-  });
-});
-
 describe('webviewUtils', () => {
   it('generates alphanumeric unique cryptographic nonces', () => {
     const n1 = createNonce();
@@ -568,5 +313,320 @@ describe('Misc pure helpers', () => {
     assert.equal(isSupportedDocumentScheme('git'), false);
     assert.equal(makeHoverLockKey('file:///x.ts', 3, 7), 'file:///x.ts:3:7');
     assert.equal(sanitizeNonceBytes('abc+123/XYZ=='), 'abc123XYZ');
+  });
+});
+
+describe('addProvider secret deduplication', () => {
+  it('rewrites default apiKeySecret when deduplicating provider IDs and preserves custom secret names', () => {
+    const initial: ProviderConfig[] = [
+      {
+        id: 'deepseek',
+        type: 'openaiCompatible',
+        enabled: true,
+        apiKeySecret: 'rstrans.deepseek',
+      },
+    ];
+    const withDefaultSecret = addProvider(initial, {
+      id: 'deepseek',
+      type: 'openaiCompatible',
+      enabled: true,
+      apiKeySecret: 'rstrans.deepseek',
+    });
+    assert.equal(withDefaultSecret[1].id, 'deepseek-2');
+    assert.equal(withDefaultSecret[1].apiKeySecret, 'rstrans.deepseek-2');
+
+    const withCustomSecret = addProvider(withDefaultSecret, {
+      id: 'deepseek',
+      type: 'openaiCompatible',
+      enabled: true,
+      apiKeySecret: 'my.shared.key',
+    });
+    assert.equal(withCustomSecret[2].id, 'deepseek-3');
+    assert.equal(withCustomSecret[2].apiKeySecret, 'my.shared.key');
+  });
+});
+
+describe('formatMarkdownHardBreaks', () => {
+  it('adds hard breaks for prose lines while preserving paragraphs and fenced code blocks', () => {
+    const input = [
+      '@param x input value',
+      '@return translated output',
+      '',
+      '```ts',
+      'const a = 1;',
+      'const b = 2;',
+      '```',
+      '~~~sh',
+      'echo hi',
+      'echo bye',
+      '~~~',
+    ].join('\r\n');
+    const expected = [
+      '@param x input value  ',
+      '@return translated output',
+      '',
+      '```ts',
+      'const a = 1;',
+      'const b = 2;',
+      '```',
+      '~~~sh',
+      'echo hi',
+      'echo bye',
+      '~~~',
+    ].join('\n');
+    assert.equal(formatMarkdownHardBreaks(input), expected);
+  });
+});
+
+describe('Webview i18n string bundles', () => {
+  it('provides non-empty markdown webview strings for both en and zh-CN', () => {
+    for (const locale of ['en', 'zh-CN'] as const) {
+      const md = buildMarkdownWebviewStrings(locale);
+      for (const [k, v] of Object.entries(md)) {
+        assert.equal(typeof v, 'string', `markdown.${locale}.${k} must be string`);
+        assert.ok(v.trim().length > 0, `markdown.${locale}.${k} must be non-empty`);
+      }
+    }
+  });
+});
+
+describe('Provider health state resolution', () => {
+  it('identifies providers requiring API keys accurately', () => {
+    assert.equal(providerRequiresApiKey('google'), false);
+    assert.equal(providerRequiresApiKey('bing'), false);
+    assert.equal(providerRequiresApiKey('google2'), true);
+    assert.equal(providerRequiresApiKey('openaiCompatible'), true);
+  });
+
+  it('never marks disabled or missing-key providers as healthy even when circuit is closed', () => {
+    assert.equal(
+      resolveProviderHealthState({
+        enabled: false,
+        needsKey: false,
+        isChecking: true,
+        daemonConnected: true,
+      }).state,
+      'disabled',
+    );
+
+    const missingKey = resolveProviderHealthState({
+      enabled: true,
+      needsKey: true,
+      isChecking: false,
+      daemonConnected: true,
+      runtime: {
+        id: 'google2',
+        type: 'google2',
+        enabled: true,
+        state: 'closed',
+        consecutiveFailures: 0,
+        consecutiveTrips: 0,
+      },
+      testResult: {
+        id: 'google2',
+        ok: false,
+        latencyMs: 0,
+        error: 'configuration error: missing api key',
+      },
+    });
+    assert.equal(missingKey.state, 'unconfigured');
+  });
+
+  it('prioritizes checking, cooling, failed test results, and verified healthy latency', () => {
+    assert.equal(
+      resolveProviderHealthState({
+        enabled: true,
+        needsKey: false,
+        isChecking: true,
+        daemonConnected: true,
+      }).state,
+      'checking',
+    );
+
+    const cooling = resolveProviderHealthState({
+      enabled: true,
+      needsKey: false,
+      isChecking: false,
+      daemonConnected: true,
+      runtime: {
+        id: 'google',
+        type: 'google',
+        enabled: true,
+        state: 'open',
+        retryAfterSecs: 25,
+        consecutiveFailures: 3,
+        consecutiveTrips: 1,
+        lastError: 'HTTP 429',
+      },
+    });
+    assert.equal(cooling.state, 'cooling');
+    assert.equal(cooling.retryAfterSecs, 25);
+
+    const failedTest = resolveProviderHealthState({
+      enabled: true,
+      needsKey: false,
+      isChecking: false,
+      daemonConnected: true,
+      testResult: {
+        id: 'google',
+        ok: false,
+        latencyMs: 120,
+        error: 'timeout',
+      },
+    });
+    assert.equal(failedTest.state, 'error');
+    assert.equal(failedTest.error, 'timeout');
+
+    const untested = resolveProviderHealthState({
+      enabled: true,
+      needsKey: false,
+      isChecking: false,
+      daemonConnected: true,
+    });
+    assert.equal(untested.state, 'untested');
+
+    const healthy = resolveProviderHealthState({
+      enabled: true,
+      needsKey: false,
+      isChecking: false,
+      daemonConnected: true,
+      testResult: {
+        id: 'google',
+        ok: true,
+        latencyMs: 318,
+      },
+    });
+    assert.equal(healthy.state, 'healthy');
+    assert.equal(healthy.latencyMs, 318);
+  });
+});
+
+describe('Below-line comment indentation alignment', () => {
+  it('computes visual indent for spaces and tabs', () => {
+    assert.equal(computeVisualIndent('    // comment', 4), 4);
+    assert.equal(computeVisualIndent('\t// comment', 4), 4);
+    assert.equal(computeVisualIndent('  \t// comment', 4), 4);
+    assert.equal(computeVisualIndent('no indent', 4), 4 - 4);
+  });
+
+  it('pads with ZWSP + non-breaking spaces so CodeLens trim() preserves indent', () => {
+    // Comment at indent 2, next line blank
+    const blankPad = computeBelowLineIndentPadding('  /** @TODO */', '', 4);
+    assert.equal(blankPad, '\u200B\u00A0\u00A0');
+    assert.equal(`${blankPad}/** @TODO */`.trim(), `${blankPad}/** @TODO */`);
+    // Comment at indent 2, next line whitespace-only (VS Code aligns CodeLens to col 0)
+    assert.equal(computeBelowLineIndentPadding('  /** @TODO */', '    ', 4), '\u200B\u00A0\u00A0');
+    // Comment at indent 2, next line closing brace at col 0
+    assert.equal(computeBelowLineIndentPadding('  /** @TODO */', '}', 4), '\u200B\u00A0\u00A0');
+    // Comment at indent 4, next line code at indent 4 -> no extra padding needed
+    assert.equal(computeBelowLineIndentPadding('    // init', '    hash.reserve(d);', 4), '');
+    // Comment at indent 4, next line at indent 2 -> pad 2
+    assert.equal(computeBelowLineIndentPadding('    // end', '  }', 4), '\u200B\u00A0\u00A0');
+    // Comment shallower than next line -> no negative padding
+    assert.equal(computeBelowLineIndentPadding('  // header', '    body();', 4), '');
+  });
+
+  it('preserves leading comment prefixes (//, *, /**, #) in below-line translations', () => {
+    assert.equal(extractCommentLinePrefix('  // Initialize hash'), '// ');
+    assert.equal(extractCommentLinePrefix(' * Constructor for sketch.'), '* ');
+    assert.equal(extractCommentLinePrefix('  /** @TODO(student) */'), '/** ');
+    assert.equal(extractCommentLinePrefix('  /// Rust doc comment'), '/// ');
+    assert.equal(extractCommentLinePrefix('  # Python comment'), '# ');
+    assert.equal(extractCommentLinePrefix(' */'), '');
+
+    assert.equal(
+      formatBelowLineCommentText('  // Initialize hash', '初始化哈希'),
+      '// 初始化哈希',
+    );
+    assert.equal(
+      formatBelowLineCommentText(' * Constructor', '构造函数'),
+      '* 构造函数',
+    );
+    assert.equal(
+      formatBelowLineCommentText('  /** @TODO(student) */', '@TODO(student) 实现'),
+      '/** @TODO(student) 实现',
+    );
+    assert.equal(
+      formatBelowLineCommentText('  // already prefixed', '// 已有前缀'),
+      '// 已有前缀',
+    );
+  });
+});
+
+describe('Quick-setting enum cycling & normalization', () => {
+  it('normalizes legacy originalOnly and unknown hover modes to replace', () => {
+    assert.equal(normalizeHoverDisplayMode('replace'), 'replace');
+    assert.equal(normalizeHoverDisplayMode('appendBelow'), 'appendBelow');
+    assert.equal(normalizeHoverDisplayMode('prependAbove'), 'prependAbove');
+    assert.equal(normalizeHoverDisplayMode('originalOnly'), 'replace');
+    assert.equal(normalizeHoverDisplayMode('invalid'), 'replace');
+  });
+
+  it('cycles hover display mode through 3 valid modes', () => {
+    assert.equal(cycleHoverDisplayMode('replace'), 'appendBelow');
+    assert.equal(cycleHoverDisplayMode('appendBelow'), 'prependAbove');
+    assert.equal(cycleHoverDisplayMode('prependAbove'), 'replace');
+    assert.equal(cycleHoverDisplayMode('originalOnly'), 'appendBelow');
+  });
+
+  it('cycles markdown preview mode and UI language', () => {
+    assert.equal(cycleMarkdownViewMode('bilingual'), 'replace');
+    assert.equal(cycleMarkdownViewMode('replace'), 'bilingual');
+
+    assert.equal(cycleUiLanguageSetting('auto'), 'zh-CN');
+    assert.equal(cycleUiLanguageSetting('zh-CN'), 'en');
+    assert.equal(cycleUiLanguageSetting('en'), 'auto');
+  });
+});
+
+describe('SecretCache', () => {
+  it('caches hits, deduplicates concurrent reads, and invalidates on change', async () => {
+    let calls = 0;
+    const store = new Map<string, string | undefined>([
+      ['rstrans.deepseek', 'sk-first'],
+    ]);
+    let listener: ((e: { key: string }) => unknown) | undefined;
+    const mockStorage: SecretStorageLike = {
+      async get(key: string) {
+        calls += 1;
+        return store.get(key);
+      },
+      onDidChange(cb) {
+        listener = cb;
+        return {
+          dispose() {
+            listener = undefined;
+          },
+        };
+      },
+    };
+
+    const cache = new SecretCache(mockStorage);
+    const [a, b] = await Promise.all([
+      cache.get('rstrans.deepseek'),
+      cache.get('rstrans.deepseek'),
+    ]);
+    assert.equal(a, 'sk-first');
+    assert.equal(b, 'sk-first');
+    assert.equal(calls, 1);
+
+    // Cached hit avoids storage IPC
+    assert.equal(await cache.get('rstrans.deepseek'), 'sk-first');
+    assert.equal(calls, 1);
+
+    // Missing keys are also cached as undefined
+    assert.equal(await cache.get('rstrans.missing'), undefined);
+    assert.equal(await cache.get('rstrans.missing'), undefined);
+    assert.equal(calls, 2);
+
+    // onDidChange invalidates only the changed key
+    store.set('rstrans.deepseek', 'sk-updated');
+    listener?.({ key: 'rstrans.deepseek' });
+    assert.equal(await cache.get('rstrans.deepseek'), 'sk-updated');
+    assert.equal(calls, 3);
+    assert.equal(await cache.get('rstrans.missing'), undefined);
+    assert.equal(calls, 3);
+
+    cache.dispose();
   });
 });

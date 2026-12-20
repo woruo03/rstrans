@@ -1078,10 +1078,17 @@ fn scan_link_refs_in_line<'a>(
             let mut end = start;
             while end < bytes.len() {
                 if bytes[end] == b'\\' && end.saturating_add(1) < bytes.len() {
-                    end = end.saturating_add(2);
+                    end = next_char_boundary(raw_markdown, end.saturating_add(1));
                     continue;
                 }
                 if bytes[end] == b']' {
+                    break;
+                }
+                if bytes[end] == b'\n'
+                    && (bytes.get(end.saturating_add(1)) == Some(&b'\n')
+                        || (bytes.get(end.saturating_add(1)) == Some(&b'\r')
+                            && bytes.get(end.saturating_add(2)) == Some(&b'\n')))
+                {
                     break;
                 }
                 end = end.saturating_add(1);

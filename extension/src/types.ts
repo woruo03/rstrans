@@ -139,7 +139,7 @@ export interface ExtractConfig {
   filterTrivialStrings: boolean;
 }
 
-export type HoverDisplayMode = 'replace' | 'appendBelow';
+export type HoverDisplayMode = 'replace' | 'appendBelow' | 'prependAbove';
 
 export interface HoverConfig {
   enabled: boolean;
@@ -153,11 +153,10 @@ export interface HoverConfig {
 }
 
 export interface BrowseConfig {
+  enabled: boolean;
   viewportBufferLines: number;
   scrollDebounceMs: number;
   maxLineWidth: number;
-  rememberPerWorkspace: boolean;
-  rememberedUris: string[];
 }
 
 export type NamingStyle =
@@ -442,7 +441,7 @@ export interface LogNotification {
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_PROVIDERS: readonly ProviderConfig[] = [
-  { id: 'google2', type: 'google2', enabled: true },
+  { id: 'google', type: 'google', enabled: true },
 ];
 
 export const DEFAULT_VAR_NAME_STYLES: readonly NamingStyle[] = [

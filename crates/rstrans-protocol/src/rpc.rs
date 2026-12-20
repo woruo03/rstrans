@@ -311,16 +311,16 @@ impl IncomingMessage {
     /// [`ProtocolError::InvalidMessage`] for structurally invalid JSON-RPC 2.0 envelopes.
     pub fn parse_line(line: &str) -> Result<Self, ProtocolError> {
         let value: Value = serde_json::from_str(line)?;
-        let Some(object) = value.as_object() else {
+        let Value::Object(mut object) = value else {
             return Err(ProtocolError::InvalidMessage(
                 "expected a JSON object".to_owned(),
             ));
         };
 
-        let Some(version_val) = object.get("jsonrpc") else {
+        let Some(version_val) = object.remove("jsonrpc") else {
             return Err(ProtocolError::MissingField("jsonrpc"));
         };
-        let Some(version) = version_val.as_str() else {
+        let Value::String(version) = version_val else {
             return Err(ProtocolError::InvalidMessage(
                 "jsonrpc field must be a string".to_owned(),
             ));
@@ -328,49 +328,49 @@ impl IncomingMessage {
         if version != JSONRPC_VERSION {
             return Err(ProtocolError::InvalidVersion {
                 expected: JSONRPC_VERSION,
-                found: version.to_owned(),
+                found: version,
             });
         }
 
-        if !object.contains_key("method") {
+        let Some(method_val) = object.remove("method") else {
             return Err(ProtocolError::MissingField("method"));
-        }
-        if !object.get("method").is_some_and(Value::is_string) {
+        };
+        let Value::String(method) = method_val else {
             return Err(ProtocolError::InvalidMessage(
                 "method field must be a string".to_owned(),
             ));
-        }
+        };
 
-        match object.get("id") {
-            None => {
-                let notification: RpcNotification =
-                    serde_json::from_value(value).map_err(|err| {
-                        ProtocolError::InvalidMessage(format!(
-                            "invalid notification envelope: {err}"
-                        ))
-                    })?;
-                Ok(Self::Notification(notification))
-            }
+        let params = object.remove("params").unwrap_or(Value::Null);
+
+        match object.remove("id") {
+            None => Ok(Self::Notification(RpcNotification {
+                jsonrpc: version,
+                method,
+                params,
+            })),
             Some(Value::Null) => Err(ProtocolError::InvalidMessage(
                 "id field must not be null".to_owned(),
             )),
             Some(Value::Number(num)) => {
-                if num.as_i64().is_none() {
+                let Some(id) = num.as_i64() else {
                     return Err(ProtocolError::InvalidMessage(
                         "id number must be a signed 64-bit integer".to_owned(),
                     ));
-                }
-                let request: RpcRequest = serde_json::from_value(value).map_err(|err| {
-                    ProtocolError::InvalidMessage(format!("invalid request envelope: {err}"))
-                })?;
-                Ok(Self::Request(request))
+                };
+                Ok(Self::Request(RpcRequest {
+                    jsonrpc: version,
+                    id: RequestId::Number(id),
+                    method,
+                    params,
+                }))
             }
-            Some(Value::String(_)) => {
-                let request: RpcRequest = serde_json::from_value(value).map_err(|err| {
-                    ProtocolError::InvalidMessage(format!("invalid request envelope: {err}"))
-                })?;
-                Ok(Self::Request(request))
-            }
+            Some(Value::String(id)) => Ok(Self::Request(RpcRequest {
+                jsonrpc: version,
+                id: RequestId::String(id),
+                method,
+                params,
+            })),
             Some(_) => Err(ProtocolError::InvalidMessage(
                 "id field must be an integer or string".to_owned(),
             )),

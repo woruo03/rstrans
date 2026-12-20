@@ -124,7 +124,7 @@ fn build_http_client_inner(
 
     if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let reqwest_proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
-            EngineError::Config(format!("invalid proxy URL {proxy_url:?}: {err}"))
+            EngineError::Config(format!("invalid proxy URL: {err}"))
         })?;
         builder = builder.proxy(reqwest_proxy);
     } else if matches!(policy, ProxyPolicy::BypassForLocalhost) {
@@ -290,13 +290,6 @@ pub(crate) fn push_form_component(out: &mut String, input: &str) {
             }
         }
     }
-}
-
-/// Return `input` encoded as an `application/x-www-form-urlencoded` component.
-pub(crate) fn encode_form_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    push_form_component(&mut out, input);
-    out
 }
 
 /// Resolve optional API key from `cfg.api_key` or the environment variable in `cfg.api_key_env`.
@@ -491,5 +484,26 @@ pub(crate) fn truncate_body(body: &str) -> String {
         format!("{truncated}...")
     } else {
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_form_component, truncate_body};
+
+    #[test]
+    fn push_form_component_appends_and_encodes_utf8_and_spaces() {
+        let mut buf = String::from("q=");
+        push_form_component(&mut buf, "hello world & 你好_1.0~");
+        assert_eq!(buf, "q=hello+world+%26+%E4%BD%A0%E5%A5%BD_1.0%7E");
+    }
+
+    #[test]
+    fn truncate_body_preserves_short_text_and_handles_multibyte_boundaries() {
+        assert_eq!(truncate_body("ok"), "ok");
+        let long_cjk = "测".repeat(400);
+        let truncated = truncate_body(&long_cjk);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() < long_cjk.chars().count());
     }
 }

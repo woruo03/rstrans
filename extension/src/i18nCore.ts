@@ -47,42 +47,6 @@ export function getShortTargetLanguageLabelForLocale(code: string, locale: UiLoc
   return table.get(code) ?? code.toUpperCase();
 }
 
-export interface SidebarWebviewStrings {
-  pageTitle: string;
-  providerPillTitle: string;
-  providerPillTitleTemplate: string;
-  sourceLangAria: string;
-  autoDetect: string;
-  swapTitle: string;
-  swapAria: string;
-  targetLangAria: string;
-  sourceLabel: string;
-  pullSelection: string;
-  clearInput: string;
-  inputPlaceholder: string;
-  translate: string;
-  cancel: string;
-  cancelAria: string;
-  resultLabel: string;
-  writeBack: string;
-  writeBackTitle: string;
-  copy: string;
-  copied: string;
-  resultPlaceholder: string;
-  translating: string;
-  cancelled: string;
-  translationFailed: string;
-  cacheSuffix: string;
-  historyAria: string;
-  historyLabel: string;
-  clearHistoryTitle: string;
-  clearHistoryAria: string;
-  historySearchPlaceholder: string;
-  historySearchAria: string;
-  historyEmpty: string;
-  historyNoMatches: string;
-}
-
 export interface MarkdownWebviewStrings {
   pageTitle: string;
   toolbarAria: string;
@@ -100,51 +64,6 @@ export interface MarkdownWebviewStrings {
 
 export interface UiMessages {
   localeName: string;
-  statusBar: {
-    hoverLabel: string;
-    browseLabel: string;
-    on: string;
-    off: string;
-    connecting: string;
-    cooling: string;
-    allCoolingWithSecs: (secs: number) => string;
-    allCooling: string;
-    noProviders: string;
-    disabled: string;
-    probing: string;
-    healthy: string;
-    linkControlCenter: string;
-    linkTargetLang: string;
-    linkProviders: string;
-    linkResetBreakers: string;
-    linkRestartDaemon: string;
-    linkSettings: string;
-  };
-  controlCenter: {
-    title: string;
-    placeHolder: (targetLabel: string, activeDisplay: string) => string;
-    resetBreakersCooling: (secs: number) => string;
-    resetBreakersCoolingDesc: string;
-    sectionToggles: string;
-    browseLabel: string;
-    hoverLabel: string;
-    stateOn: string;
-    stateOff: string;
-    switchTargetLang: string;
-    switchUiLang: string;
-    sectionProviders: string;
-    manageProviders: string;
-    currentPrefix: (value: string) => string;
-    testProviders: string;
-    resetBreakers: string;
-    sectionEditPreview: string;
-    toVariableName: string;
-    markdownPreview: string;
-    sectionMaintenance: string;
-    clearCache: string;
-    restartDaemon: string;
-    openSettings: string;
-  };
   uiLangPicker: {
     placeholder: string;
     autoLabel: string;
@@ -261,16 +180,6 @@ export interface UiMessages {
     escToClose: string;
     testFailed: (err: string) => string;
   };
-  sidebar: {
-    copied: string;
-    noSelection: string;
-    noActiveEditor: string;
-    inserted: string;
-    historyCleared: string;
-    historyClearFailed: (err: string) => string;
-    daemonNotReady: string;
-    webview: SidebarWebviewStrings;
-  };
   markdownPreview: {
     panelTitle: (fileName: string) => string;
     openMarkdownFirst: string;
@@ -284,51 +193,6 @@ export interface UiMessages {
 export const MESSAGES: Record<UiLocale, UiMessages> = {
   en: {
     localeName: 'English',
-    statusBar: {
-      hoverLabel: 'Hover',
-      browseLabel: 'Below-line',
-      on: 'On',
-      off: 'Off',
-      connecting: 'Connecting daemon…',
-      cooling: 'Cooling',
-      allCoolingWithSecs: (secs) => `$(warning) All enabled providers are cooling, retrying in ~${secs}s`,
-      allCooling: '$(warning) All enabled providers are cooling',
-      noProviders: 'No registered providers',
-      disabled: 'Disabled',
-      probing: 'Probing',
-      healthy: 'Healthy',
-      linkControlCenter: 'Control Center',
-      linkTargetLang: 'Target Language',
-      linkProviders: 'Providers',
-      linkResetBreakers: 'Reset Breakers',
-      linkRestartDaemon: 'Restart Daemon',
-      linkSettings: 'Settings',
-    },
-    controlCenter: {
-      title: 'RsTrans Control Center',
-      placeHolder: (targetLabel, activeDisplay) => `${targetLabel} · ${activeDisplay} — Choose an action`,
-      resetBreakersCooling: (secs) => `$(debug-restart) Reset Circuit Breakers (${secs}s left)`,
-      resetBreakersCoolingDesc: 'Clear cooldown state and retry immediately',
-      sectionToggles: 'Quick Toggles',
-      browseLabel: '$(split-vertical) Below-Line Comment Contrast',
-      hoverLabel: '$(comment) Hover Translation',
-      stateOn: 'On',
-      stateOff: 'Off',
-      switchTargetLang: '$(globe) Switch Target Language',
-      switchUiLang: '$(symbol-keyword) Switch UI Language',
-      sectionProviders: 'Translation Providers',
-      manageProviders: '$(list-ordered) Manage Providers',
-      currentPrefix: (value) => `Current: ${value}`,
-      testProviders: '$(plug) Test Connectivity',
-      resetBreakers: '$(debug-restart) Reset Circuit Breakers',
-      sectionEditPreview: 'Edit & Preview',
-      toVariableName: '$(symbol-variable) Translate to Variable Name',
-      markdownPreview: '$(open-preview) Markdown Bilingual Preview',
-      sectionMaintenance: 'Maintenance & Settings',
-      clearCache: '$(clear-all) Clear Translation Cache',
-      restartDaemon: '$(sync) Restart Daemon',
-      openSettings: '$(gear) Open RsTrans Settings',
-    },
     uiLangPicker: {
       placeholder: 'Select RsTrans UI language',
       autoLabel: 'Auto',
@@ -415,7 +279,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       cleared: (secretName) => `RsTrans: Cleared API Key (${secretName}).`,
     },
     providerManager: {
-      presetGoogle2Desc: 'Google Translate v2 (free, no API key required)',
+      presetGoogle2Desc: 'Google Cloud Translation v2 (explicit API key required)',
       presetGoogleDesc: 'Google Translate standard endpoint (free, no API key required)',
       presetBingDesc: 'Microsoft Bing Translate (free, no API key required)',
       presetDeepSeekDesc: 'DeepSeek API (OpenAI-compatible, key stored in SecretStorage)',
@@ -443,7 +307,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       setApiKeyLabel: (secretName) => `$(key) Set API Key (${secretName})`,
       removeLabel: '$(trash) Remove Provider',
       itemTitle: (display) => `Manage Provider: ${display}`,
-      emptyListFallback: 'RsTrans: Provider list is empty; falling back to a single Google2.',
+      emptyListFallback: 'RsTrans: Provider list is empty; falling back to a single Google.',
       daemonNotReady: 'RsTrans: Daemon is not ready yet.',
       testingTitle: 'RsTrans: Testing provider connectivity...',
       noEnabledProviders: 'RsTrans: No enabled providers to test.',
@@ -452,50 +316,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       testResultTitle: 'RsTrans: Provider Connectivity Test Results',
       escToClose: 'Press Esc to close',
       testFailed: (err) => `RsTrans provider test failed: ${err}`,
-    },
-    sidebar: {
-      copied: 'RsTrans: Translation copied.',
-      noSelection: 'RsTrans: No text selected in the active editor.',
-      noActiveEditor: 'RsTrans: No active editor found.',
-      inserted: 'RsTrans: Translation inserted into the editor.',
-      historyCleared: 'RsTrans: Translation history cleared.',
-      historyClearFailed: (err) => `RsTrans failed to clear history: ${err}`,
-      daemonNotReady: 'Daemon is not ready. Please try again shortly.',
-      webview: {
-        pageTitle: 'RsTrans Quick Translate & History',
-        providerPillTitle: 'Open RsTrans Control Center',
-        providerPillTitleTemplate: 'Open RsTrans Control Center (current: {id})',
-        sourceLangAria: 'Source language',
-        autoDetect: 'Auto detect',
-        swapTitle: 'Swap source and target languages',
-        swapAria: 'Swap languages',
-        targetLangAria: 'Target language',
-        sourceLabel: 'Source',
-        pullSelection: 'Use Selection',
-        clearInput: 'Clear',
-        inputPlaceholder: 'Enter text or pull selection from editor...',
-        translate: 'Translate',
-        cancel: 'Cancel',
-        cancelAria: 'Cancel translation',
-        resultLabel: 'Translation',
-        writeBack: 'Insert',
-        writeBackTitle: 'Insert into the active editor selection',
-        copy: 'Copy',
-        copied: 'Copied',
-        resultPlaceholder: 'Translation will appear here',
-        translating: 'Translating...',
-        cancelled: 'Translation cancelled',
-        translationFailed: 'Translation failed',
-        cacheSuffix: ' · cached',
-        historyAria: 'Translation history',
-        historyLabel: 'History',
-        clearHistoryTitle: 'Clear history',
-        clearHistoryAria: 'Clear translation history',
-        historySearchPlaceholder: 'Search history...',
-        historySearchAria: 'Search translation history',
-        historyEmpty: 'No history yet',
-        historyNoMatches: 'No matching history entries',
-      },
     },
     markdownPreview: {
       panelTitle: (fileName) => `RsTrans Preview: ${fileName}`,
@@ -521,51 +341,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
   },
   'zh-CN': {
     localeName: '简体中文',
-    statusBar: {
-      hoverLabel: '悬停',
-      browseLabel: '下行对照',
-      on: '开',
-      off: '关',
-      connecting: '守护进程连接中…',
-      cooling: '冷却',
-      allCoolingWithSecs: (secs) => `$(warning) 所有启用引擎均处于冷却中，约 ${secs}s 后重试`,
-      allCooling: '$(warning) 所有启用引擎均处于冷却中',
-      noProviders: '暂无已注册引擎',
-      disabled: '已禁用',
-      probing: '探测中',
-      healthy: '正常',
-      linkControlCenter: '控制中心',
-      linkTargetLang: '目标语言',
-      linkProviders: '引擎管理',
-      linkResetBreakers: '立即重置熔断',
-      linkRestartDaemon: '重启守护进程',
-      linkSettings: '设置',
-    },
-    controlCenter: {
-      title: 'RsTrans 控制中心',
-      placeHolder: (targetLabel, activeDisplay) => `${targetLabel} · ${activeDisplay} — 选择操作`,
-      resetBreakersCooling: (secs) => `$(debug-restart) 立即重置熔断器（冷却中 ${secs}s）`,
-      resetBreakersCoolingDesc: '清除所有冷却状态并重试',
-      sectionToggles: '常用开关',
-      browseLabel: '$(split-vertical) 注释下行对照',
-      hoverLabel: '$(comment) 鼠标悬停翻译',
-      stateOn: '已开启',
-      stateOff: '已关闭',
-      switchTargetLang: '$(globe) 切换目标语言',
-      switchUiLang: '$(symbol-keyword) 切换界面语言',
-      sectionProviders: '翻译引擎',
-      manageProviders: '$(list-ordered) 管理翻译引擎',
-      currentPrefix: (value) => `当前：${value}`,
-      testProviders: '$(plug) 连通性测试',
-      resetBreakers: '$(debug-restart) 重置熔断冷却',
-      sectionEditPreview: '编辑与预览',
-      toVariableName: '$(symbol-variable) 翻译为变量名',
-      markdownPreview: '$(open-preview) Markdown 双语预览',
-      sectionMaintenance: '维护与设置',
-      clearCache: '$(clear-all) 清除翻译缓存',
-      restartDaemon: '$(sync) 重启守护进程',
-      openSettings: '$(gear) 打开 RsTrans 设置',
-    },
     uiLangPicker: {
       placeholder: '选择 RsTrans 界面语言',
       autoLabel: '自动',
@@ -651,7 +426,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       cleared: (secretName) => `RsTrans: 已清除 API Key (${secretName})。`,
     },
     providerManager: {
-      presetGoogle2Desc: 'Google 翻译 v2（免费，无需 API Key）',
+      presetGoogle2Desc: 'Google 翻译 v2（需显式配置 API Key）',
       presetGoogleDesc: 'Google 翻译标准接口（免费，无需 API Key）',
       presetBingDesc: 'Microsoft Bing 翻译（免费，无需 API Key）',
       presetDeepSeekDesc: 'DeepSeek API（OpenAI 兼容，使用 SecretStorage 保存 Key）',
@@ -679,7 +454,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       setApiKeyLabel: (secretName) => `$(key) 设置 API Key (${secretName})`,
       removeLabel: '$(trash) 移除此 Provider',
       itemTitle: (display) => `管理翻译引擎: ${display}`,
-      emptyListFallback: 'RsTrans: 翻译引擎列表已清空；默认将回退为单个 Google2。',
+      emptyListFallback: 'RsTrans: 翻译引擎列表已清空；默认将回退为单个 Google。',
       daemonNotReady: 'RsTrans: 守护进程尚未就绪。',
       testingTitle: 'RsTrans: 正在测试翻译 Provider 连通性...',
       noEnabledProviders: 'RsTrans: 当前没有可测试的已启用 Provider。',
@@ -688,50 +463,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       testResultTitle: 'RsTrans: Provider 连通性测试结果',
       escToClose: '按 Esc 关闭',
       testFailed: (err) => `RsTrans Provider 测试失败: ${err}`,
-    },
-    sidebar: {
-      copied: 'RsTrans: 已复制译文。',
-      noSelection: 'RsTrans: 当前编辑器未选中文本。',
-      noActiveEditor: 'RsTrans: 未找到活动的编辑器窗口。',
-      inserted: 'RsTrans: 已将译文写回编辑器。',
-      historyCleared: 'RsTrans: 已清空翻译历史。',
-      historyClearFailed: (err) => `RsTrans 清空历史失败: ${err}`,
-      daemonNotReady: '守护进程未就绪，请稍后重试。',
-      webview: {
-        pageTitle: 'RsTrans 快译与历史',
-        providerPillTitle: '打开 RsTrans 控制中心',
-        providerPillTitleTemplate: '打开 RsTrans 控制中心（当前: {id}）',
-        sourceLangAria: '源语言',
-        autoDetect: '自动检测',
-        swapTitle: '互换源语言和目标语言',
-        swapAria: '互换语言',
-        targetLangAria: '目标语言',
-        sourceLabel: '原文',
-        pullSelection: '提取选中',
-        clearInput: '清空',
-        inputPlaceholder: '输入文本或从编辑器提取选中内容...',
-        translate: '翻译',
-        cancel: '取消',
-        cancelAria: '取消翻译',
-        resultLabel: '译文',
-        writeBack: '写回',
-        writeBackTitle: '写回当前编辑器选区',
-        copy: '复制',
-        copied: '已复制',
-        resultPlaceholder: '译文将显示在这里',
-        translating: '翻译中...',
-        cancelled: '已取消翻译',
-        translationFailed: '翻译失败',
-        cacheSuffix: ' · 缓存',
-        historyAria: '翻译历史',
-        historyLabel: '历史',
-        clearHistoryTitle: '清空历史记录',
-        clearHistoryAria: '清空历史记录',
-        historySearchPlaceholder: '搜索历史...',
-        historySearchAria: '搜索翻译历史',
-        historyEmpty: '暂无历史记录',
-        historyNoMatches: '无匹配的历史记录',
-      },
     },
     markdownPreview: {
       panelTitle: (fileName) => `RsTrans 预览: ${fileName}`,
@@ -756,10 +487,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
     },
   },
 };
-
-export function buildSidebarWebviewStrings(locale: UiLocale): SidebarWebviewStrings {
-  return { ...MESSAGES[locale].sidebar.webview };
-}
 
 export function buildMarkdownWebviewStrings(locale: UiLocale): MarkdownWebviewStrings {
   return { ...MESSAGES[locale].markdownPreview.webview };

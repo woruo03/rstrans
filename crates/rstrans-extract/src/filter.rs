@@ -171,8 +171,21 @@ fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
 
 fn format_rust_raw_string(trimmed: &str, translated: &str) -> Option<String> {
     let (prefix_tag, mut hashes, _) = parse_rust_raw_string(trimmed)?;
-    while translated.contains(&format!("\"{}", "#".repeat(hashes))) {
-        hashes += 1;
+    let bytes = translated.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut run = 0usize;
+            while i + 1 + run < bytes.len() && bytes[i + 1 + run] == b'#' {
+                run += 1;
+            }
+            if run >= hashes {
+                hashes = run + 1;
+            }
+            i += 1 + run;
+        } else {
+            i += 1;
+        }
     }
     let fence = "#".repeat(hashes);
     Some(format!("{prefix_tag}{fence}\"{translated}\"{fence}"))
@@ -296,8 +309,12 @@ fn drop_raw_prefix(prefix: &str) -> String {
 
 fn escape_triple_quoted(text: &str, delim: &str, quote: char) -> String {
     let mut out = text.replace('\\', "\\\\");
-    let escaped_delim: String = delim.chars().flat_map(|c| ['\\', c]).collect();
-    out = out.replace(delim, &escaped_delim);
+    let escaped_delim = match delim {
+        "\"\"\"" => "\\\"\\\"\\\"",
+        "'''" => "\\'\\'\\'",
+        _ => delim,
+    };
+    out = out.replace(delim, escaped_delim);
     if out.ends_with(quote) {
         let len = out.len();
         let before = &out[..len - quote.len_utf8()];
@@ -729,6 +746,30 @@ mod tests {
         assert!(
             !is_meaningful_string("\"a\""),
             "single-char ASCII still rejected"
+        );
+    }
+
+    #[test]
+    fn format_rust_raw_string_and_triple_quotes_edge_cases() {
+        assert_eq!(
+            format_string_replacement_for_language("r\"hello\"", "包含 \"### 引号", "rust"),
+            "r####\"包含 \"### 引号\"####",
+            "Rust raw string must pick fence strictly longer than longest embedded quote-hash run"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("r#\"a\"#", "普通文本", "rust"),
+            "r#\"普通文本\"#",
+            "Rust raw string preserves existing hash count when no collision exists"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("\"\"\"hello\"\"\"", "包含 \"\"\" 三引号", "python"),
+            "\"\"\"包含 \\\"\\\"\\\" 三引号\"\"\"",
+            "Python triple double-quoted string escapes embedded delimiter"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("'''hello'''", "包含 ''' 三引号", "python"),
+            "'''包含 \\'\\'\\' 三引号'''",
+            "Python triple single-quoted string escapes embedded delimiter"
         );
     }
 }

@@ -112,8 +112,14 @@ impl DocQueue {
         self.upsert_uri_op(uri, PendingUriOp::Close);
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DocQueueInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn upsert_uri_op(&self, uri: String, op: PendingUriOp) {
-        let mut inner = self.inner.lock().expect("doc queue lock poisoned");
+        let mut inner = self.lock_inner();
         if inner.closed {
             return;
         }
@@ -130,7 +136,7 @@ impl DocQueue {
 
     pub(crate) fn enqueue_reextract(&self, merge_mode: MergeLineComments) -> oneshot::Receiver<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let mut inner = self.inner.lock().expect("doc queue lock poisoned");
+        let mut inner = self.lock_inner();
         if inner.closed {
             return reply_rx;
         }
@@ -145,7 +151,7 @@ impl DocQueue {
 
     pub(crate) fn enqueue_barrier(&self) -> oneshot::Receiver<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let mut inner = self.inner.lock().expect("doc queue lock poisoned");
+        let mut inner = self.lock_inner();
         if inner.closed {
             return reply_rx;
         }
@@ -158,7 +164,7 @@ impl DocQueue {
     }
 
     pub(crate) fn close(&self) {
-        let mut inner = self.inner.lock().expect("doc queue lock poisoned");
+        let mut inner = self.lock_inner();
         inner.closed = true;
         drop(inner);
         self.notify.notify_waiters();
@@ -170,7 +176,7 @@ impl DocQueue {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut inner = self.inner.lock().expect("doc queue lock poisoned");
+                let mut inner = self.lock_inner();
                 if let Some(work) = pop_next_segment_item(&mut inner.segments) {
                     return Some(work);
                 }
@@ -261,11 +267,19 @@ impl DaemonState {
     }
 
     pub(crate) fn config_snapshot(&self) -> Arc<RuntimeConfig> {
-        Arc::clone(&self.config.read().expect("config rwlock poisoned"))
+        Arc::clone(
+            &self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn set_config(&self, config: RuntimeConfig) {
-        *self.config.write().expect("config rwlock poisoned") = Arc::new(config);
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
     }
 
     /// Wait until all previously queued `doc/sync` and `doc/close` commands have completed.
@@ -281,8 +295,13 @@ impl DaemonState {
     }
 
     pub(crate) async fn send_response_async(&self, response: &RpcResponse) {
-        if let Ok(line) = serde_json::to_string(response) {
-            let _ = self.tx_resp.send(line).await;
+        match serde_json::to_string(response) {
+            Ok(line) => {
+                let _ = self.tx_resp.send(line).await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to serialize JSON-RPC response");
+            }
         }
     }
 

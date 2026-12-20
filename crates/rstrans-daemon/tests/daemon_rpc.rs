@@ -156,8 +156,8 @@ fn daemon_ping_config_glossary_and_shutdown() {
     let providers = initial_status["result"]["providers"]
         .as_array()
         .expect("providers array");
-    assert_eq!(providers.len(), 1, "default runtime has single google2");
-    assert_eq!(providers[0]["id"], "google2", "default provider id");
+    assert_eq!(providers.len(), 1, "default runtime has single google");
+    assert_eq!(providers[0]["id"], "google", "default provider id");
 
     let cfg1 = configure_offline_provider(&mut client, "http://127.0.0.1:1/v1");
     assert!(cfg1.get("error").is_none(), "config/update ok: {cfg1}");
@@ -690,7 +690,7 @@ fn daemon_invalid_utf8_bad_ids_and_invalid_config() {
         &json!({
             "workspaceRoots": [],
             "config": {
-                "providers": [{ "id": "p1", "type": "google2" }],
+                "providers": [{ "id": "p1", "type": "google" }],
                 "circuitBreaker": { "jitterRatio": 2.5 }
             }
         }),
@@ -777,7 +777,7 @@ fn daemon_version_mismatch_and_concurrent_config_updates() {
         "params": {
             "workspaceRoots": [],
             "config": {
-                "providers": [{ "id": "p-a", "type": "google2" }],
+                "providers": [{ "id": "p-a", "type": "google" }],
                 "cache": { "maxMemoryEntries": 200 }
             }
         }

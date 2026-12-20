@@ -1424,9 +1424,11 @@ fn deduplicate_misses(miss_positions: &[(usize, String)]) -> (Vec<String>, Vec<u
 }
 
 fn read_state<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().expect("engine state lock poisoned")
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn write_state<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write().expect("engine state lock poisoned")
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

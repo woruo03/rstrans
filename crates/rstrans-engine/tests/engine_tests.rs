@@ -123,7 +123,7 @@ fn google2_cfg(id: &str, base_url: &str) -> ProviderConfig {
         model: None,
         api_key_secret: None,
         api_key_env: None,
-        api_key: None,
+        api_key: Some("test-google2-key".to_owned()),
         rate_limit: Some(fast_rl()),
         batch: None,
         timeout_ms: Some(5_000),
@@ -2382,15 +2382,32 @@ fn test_status_skips_init_failed_and_glossary_hash_and_naming() {
 // Regression: Google2 must send the public Website Translator X-Goog-Api-Key by default
 // so translate-pa.googleapis.com does not reject unconfigured callers with HTTP 403.
 #[tokio::test]
-async fn test_google2_attaches_default_public_api_key_when_unset() {
+async fn test_google2_requires_explicit_api_key() {
+    let err_none = rstrans_engine::providers::google2::Google2Provider::new(
+        "google2".to_owned(),
+        "https://translate-pa.googleapis.com",
+        None,
+        None,
+        5_000,
+    )
+    .expect_err("google2 without API key must fail");
+    assert!(matches!(err_none, EngineError::Config(_)));
+
+    let err_blank = rstrans_engine::providers::google2::Google2Provider::new(
+        "google2".to_owned(),
+        "https://translate-pa.googleapis.com",
+        Some("   ".to_owned()),
+        None,
+        5_000,
+    )
+    .expect_err("google2 with blank API key must fail");
+    assert!(matches!(err_blank, EngineError::Config(_)));
+
     let srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/translateHtml"))
-        .and(header(
-            "x-goog-api-key",
-            rstrans_engine::providers::google2::DEFAULT_PUBLIC_API_KEY,
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["你好世界"]])))
+        .and(header("x-goog-api-key", "user-explicit-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([["你好"]])))
         .expect(1)
         .mount(&srv)
         .await;
@@ -2398,31 +2415,26 @@ async fn test_google2_attaches_default_public_api_key_when_unset() {
     let provider = rstrans_engine::providers::google2::Google2Provider::new(
         "google2".to_owned(),
         &srv.uri(),
-        None,
+        Some("user-explicit-key".to_owned()),
         None,
         5_000,
     )
-    .expect("google2 provider should build");
+    .expect("google2 with explicit API key should build");
 
-    let out = provider
+    let translated = provider
         .translate_batch(
-            &["Hello world".to_owned()],
+            &["hello".to_owned()],
             "en",
             "zh-CN",
             None,
-            rstrans_engine::TranslateMode::Standard,
+            rstrans_engine::providers::TranslateMode::Standard,
             CancellationToken::new(),
         )
         .await
-        .expect("google2 default public key request should succeed");
-    assert_eq!(
-        out,
-        vec!["你好世界".to_owned()],
-        "google2 translation mismatch"
-    );
+        .expect("google2 explicit API key request should succeed");
+    assert_eq!(translated, vec!["你好".to_owned()]);
 }
 
-// Regression: Google falls back to clients5 dict-chrome-ex when gtx hits CAPTCHA.
 #[tokio::test]
 async fn test_google_falls_back_to_clients5_on_captcha() {
     let gtx_srv = MockServer::start().await;

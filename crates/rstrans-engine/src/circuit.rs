@@ -728,7 +728,9 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<u64> {
 }
 
 fn lock_circuit<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("circuit breaker lock poisoned")
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Convert `u64` to `f64` using lossless 32-bit halves to satisfy `as_conversions`.

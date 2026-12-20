@@ -181,9 +181,8 @@ async function run() {
           viewportBufferLines: 15,
           scrollDebounceMs: 300,
           maxLineWidth: 80,
-          rememberPerWorkspace: false,
-          rememberedUris: [],
-        },
+          enabled: false,
+                  },
         editAssist: {
           bidirectionalReplace: true,
           preserveCommentPrefix: true,

@@ -802,3 +802,24 @@ fn auto_numbered_ordered_list_preserves_sequential_start_numbers() {
         "item 3 preserves start=3: {h3}"
     );
 }
+
+#[test]
+fn unclosed_brackets_across_paragraphs_stop_at_blank_lines() {
+    let mut doc = String::new();
+    for i in 0..400 {
+        doc.push_str(&format!("[unclosed paragraph {i} with \\ escaped text\n\n"));
+    }
+    doc.push_str("Valid [link][ref].\n\n[ref]: https://example.com\n");
+
+    let blocks = parse_markdown(&doc);
+    assert_eq!(
+        blocks.len(),
+        401,
+        "400 unclosed-bracket paragraphs plus 1 valid link paragraph"
+    );
+    let last = blocks.last().expect("last block");
+    assert!(
+        last.link_defs.contains("https://example.com"),
+        "valid reference link definition must still resolve after many unclosed brackets"
+    );
+}

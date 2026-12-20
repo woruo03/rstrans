@@ -243,6 +243,9 @@ fn fit_into_line_count(
     target_count: usize,
     max_width: usize,
 ) -> Vec<String> {
+    if target_count == 0 {
+        return Vec::new();
+    }
     if wrapped.len() <= target_count {
         wrapped.resize(target_count, String::new());
         return wrapped;
@@ -518,6 +521,15 @@ mod tests {
             overflow,
             vec!["abcde\u{0301}", "fg"],
             "overflowing word must not split combining mark from its base letter"
+        );
+    }
+
+    #[test]
+    fn fit_into_line_count_zero_target_returns_empty() {
+        let out = fit_into_line_count(vec!["hello".to_owned(), "world".to_owned()], 0, 80);
+        assert!(
+            out.is_empty(),
+            "zero target_count must return empty Vec without underflow"
         );
     }
 }

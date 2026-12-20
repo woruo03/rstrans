@@ -380,7 +380,7 @@ impl DbWorker {
                  FROM translations WHERE cache_key IN ({})",
                 build_numbered_placeholders(chunk.len())
             );
-            let mut select_stmt = self.conn.prepare_cached(&sql)?;
+            let mut select_stmt = self.conn.prepare(&sql)?;
             let mut rows = select_stmt.query(params_from_iter(chunk.iter().copied()))?;
 
             while let Some(row) = rows.next()? {
@@ -501,7 +501,10 @@ impl DbWorker {
     }
 
     fn enforce_max_disk_entries(&mut self, max_disk_entries: usize) -> Result<(), CacheError> {
-        if max_disk_entries == 0 && self.disk_known_empty {
+        if max_disk_entries == 0
+            && self.disk_known_empty
+            && matches!(self.backend, CacheBackend::InMemory)
+        {
             return Ok(());
         }
 
@@ -664,10 +667,16 @@ fn build_numbered_placeholders(count: usize) -> String {
 }
 
 fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
+    if lowercase_needle.is_empty() {
+        return true;
+    }
     if haystack.is_ascii() && lowercase_needle.is_ascii() {
         let h = haystack.as_bytes();
         let n = lowercase_needle.as_bytes();
         return h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n));
+    }
+    if !haystack.chars().any(char::is_uppercase) {
+        return haystack.contains(lowercase_needle);
     }
     haystack.to_lowercase().contains(lowercase_needle)
 }

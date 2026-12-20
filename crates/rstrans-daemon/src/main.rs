@@ -97,7 +97,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
 
     let backend = match args.cache_dir {
         Some(dir) => {
-            std::fs::create_dir_all(&dir)?;
+            tokio::fs::create_dir_all(&dir).await?;
             CacheBackend::Persistent(dir.join("cache.db"))
         }
         None => CacheBackend::InMemory,

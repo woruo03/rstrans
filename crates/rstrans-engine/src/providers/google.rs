@@ -9,7 +9,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    encode_form_component, normalize_base_url, send_checked_text,
+    normalize_base_url, push_form_component, send_checked_text,
 };
 
 /// Default base URL for Google Translate.
@@ -154,7 +154,9 @@ impl GoogleProvider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let form_body = format!("q={}", encode_form_component(text));
+        let mut form_body = String::with_capacity(text.len().saturating_add(2));
+        form_body.push_str("q=");
+        push_form_component(&mut form_body, text);
         let req = self
             .client
             .post(&self.endpoint)

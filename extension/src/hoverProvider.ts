@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
-import { getHoverDebounceMs, getHoverEnabled } from './config';
 import type { DocSyncManager } from './docSync';
 import {
   formatMarkdownHardBreaks,
+  formatProviderDisplayName,
   HoverReplaceStore,
   isSupportedDocumentScheme,
   makeHoverLockKey,
+  normalizeHoverDisplayMode,
 } from './helpers';
 import { getMessages } from './i18n';
 import type { Logger } from './logger';
@@ -13,6 +14,7 @@ import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
   RpcErrorCodes,
   RpcMethods,
+  type HoverDisplayMode,
   type HoverRequest,
   type HoverResponse,
   type Range,
@@ -65,9 +67,31 @@ function delayWithToken(ms: number, token: vscode.CancellationToken): Promise<bo
   });
 }
 
+interface CachedHoverConfig {
+  enabled: boolean;
+  debounceMs: number;
+  contentMode: HoverDisplayMode;
+  translateLsp: boolean;
+  translateDiagnostics: boolean;
+  showReplaceAction: boolean;
+}
+
+function readHoverConfig(): CachedHoverConfig {
+  const cfg = vscode.workspace.getConfiguration('rstrans');
+  return {
+    enabled: cfg.get<boolean>('hover.enabled', false),
+    debounceMs: Math.max(0, cfg.get<number>('hover.debounceMs', 100)),
+    contentMode: normalizeHoverDisplayMode(cfg.get<unknown>('hover.contentMode', 'replace')),
+    translateLsp: cfg.get<boolean>('hover.translateLsp', true),
+    translateDiagnostics: cfg.get<boolean>('hover.translateDiagnostics', true),
+    showReplaceAction: cfg.get<boolean>('hover.showReplaceAction', true),
+  };
+}
+
 export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Disposable {
   private readonly reentrancyLocks = new Set<string>();
   private activeRequestCancel: (() => void) | null = null;
+  private hoverCfg: CachedHoverConfig = readHoverConfig();
 
   constructor(
     private readonly rpc: RpcClient,
@@ -76,13 +100,17 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
     private readonly logger: Logger,
   ) {}
 
+  refreshConfig(): void {
+    this.hoverCfg = readHoverConfig();
+  }
+
   async provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
     token: vscode.CancellationToken,
   ): Promise<vscode.Hover | undefined> {
     // 1. Default OFF: zero UI, zero requests.
-    if (!getHoverEnabled()) {
+    if (!this.hoverCfg.enabled) {
       return undefined;
     }
 
@@ -96,19 +124,15 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
     }
 
     // 2. Debounce delay (0 disables extra delay beyond editor.hover.delay).
-    const debounceMs = getHoverDebounceMs();
-    const ok = await delayWithToken(debounceMs, token);
-    if (!ok || token.isCancellationRequested || !getHoverEnabled()) {
+    const ok = await delayWithToken(this.hoverCfg.debounceMs, token);
+    if (!ok || token.isCancellationRequested || !this.hoverCfg.enabled) {
       return undefined;
     }
 
     // 3. Attempt document sync; unsynced (>2MB) docs can still translate LSP/diagnostics.
     const isSynced = this.docSync.ensureSynced(document);
 
-    const cfg = vscode.workspace.getConfiguration('rstrans');
-    const translateLsp = cfg.get<boolean>('hover.translateLsp', true);
-    const translateDiagnostics = cfg.get<boolean>('hover.translateDiagnostics', true);
-    const showReplaceAction = cfg.get<boolean>('hover.showReplaceAction', true);
+    const { translateLsp, translateDiagnostics, showReplaceAction } = this.hoverCfg;
 
     // 4. Gather active selection if cursor sits inside it.
     let selection: Range | undefined;
@@ -170,9 +194,10 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       this.activeRequestCancel = null;
     }
 
+    const startVersion = document.version;
     const params: HoverRequest = {
       uri: document.uri.toString(),
-      version: document.version,
+      version: startVersion,
       position: { line: position.line, character: position.character },
       ...(selection ? { selection } : {}),
       ...(lspMarkdown ? { lspMarkdown } : {}),
@@ -212,7 +237,11 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
       }
     }
 
-    if (response.skipped || response.translatedText.trim().length === 0) {
+    if (
+      document.version !== startVersion ||
+      response.skipped ||
+      response.translatedText.trim().length === 0
+    ) {
       return undefined;
     }
 
@@ -220,22 +249,31 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
     const md = new vscode.MarkdownString(undefined, true);
     const hoverMsg = getMessages().hover;
     const cacheTag = response.fromCache ? hoverMsg.cacheSuffix : '';
+    const safeProviderName = formatProviderDisplayName(response.providerId).replace(
+      /([\\*_[\]()~`])/g,
+      '\\$1',
+    );
     const translated = formatMarkdownHardBreaks(response.translatedText.trim());
 
     if (response.targetKind === 'lsp' || response.targetKind === 'diagnostic') {
       // Render ONLY translated prose so VS Code displays it cleanly below the original LSP hover.
       md.appendMarkdown(translated);
-      md.appendMarkdown(`\n\n---\n*RsTrans · ${response.providerId}${cacheTag}*`);
+      md.appendMarkdown(`\n\n---\n*RsTrans · ${safeProviderName}${cacheTag}*`);
     } else {
-      if (response.displayMode === 'appendBelow') {
+      const displayMode = this.hoverCfg.contentMode;
+      if (displayMode === 'appendBelow') {
         md.appendMarkdown(formatMarkdownHardBreaks(response.originalText.trim()));
         md.appendMarkdown('\n\n---\n\n');
         md.appendMarkdown(translated);
+      } else if (displayMode === 'prependAbove') {
+        md.appendMarkdown(translated);
+        md.appendMarkdown('\n\n---\n\n');
+        md.appendMarkdown(formatMarkdownHardBreaks(response.originalText.trim()));
       } else {
         md.appendMarkdown(translated);
       }
 
-      const footerParts: string[] = [`*RsTrans · ${response.providerId}${cacheTag}*`];
+      const footerParts: string[] = [`*RsTrans · ${safeProviderName}${cacheTag}*`];
       if (
         showReplaceAction &&
         response.replacementText &&
@@ -248,7 +286,7 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
           uri: document.uri.toString(),
           range: response.range,
           replacementText: response.replacementText,
-          version: document.version,
+          version: startVersion,
         });
         const args = encodeURIComponent(JSON.stringify([replaceHandle]));
         footerParts.push(`[${hoverMsg.replaceAction}](command:rstrans.replaceFromHover?${args})`);

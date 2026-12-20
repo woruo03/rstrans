@@ -2,54 +2,61 @@
 
 **English** | [简体中文](https://github.com/woruo03/rstrans/blob/main/README-CN.md)
 
-High-performance code translation VS Code extension powered by a Rust daemon (`rstrans-daemon`).
+A VS Code code translation extension backed by a Rust daemon (`rstrans-daemon`).
 
 ## Key Features
 
-- **Hover Translation (`Alt+Shift+H`)**: Disabled by default; enable on demand. Translates comments, string literals, selections, LSP hover prose, and diagnostics.
-- **Below-Line Comment Contrast (`Alt+Shift+Z`)**: Viewport-lazy comment extraction rendered directly beneath each original comment line via CodeLens, with automatic pause/resume during circuit-breaker cooldown and dual-theme editor title icons.
-- **Unified Status Bar & Control Center**: Compact bottom-right status item (e.g. `EN · G2` or `中 · G2`) with a structured health tooltip and one-click Control Center (`RsTrans: Open Control Center`) for toggles, target language, UI language, provider management, and maintenance actions.
-- **Bilingual UI (`auto` / `en` / `zh-CN`)**: Manifest descriptions follow VS Code's display language via `package.nls`, and runtime UI strings can be switched live via `rstrans.uiLanguage` or the Control Center.
-- **Edit Assist (`Alt+Shift+T` / `Alt+Shift+N`)**: One-click bidirectional translation replacement (preserving indentation and comment prefixes) and English variable-name generation (`camelCase` / `PascalCase` / `snake_case` / `SCREAMING_SNAKE_CASE` / `kebab-case`).
-- **Markdown Bilingual Preview**: Offline themed preview with bilingual / translation-only segmented toggle, incremental block updates, and bidirectional scroll sync.
-- **Sidebar Quick Translate & History**: Clean quick-translate workbench with 9 target languages, auto-detection, language swap, cancelable requests, write-back to editor, copy, search, and clear history.
-- **Dynamic Provider Chain & Circuit Breaker**: Built-in `Google2` (`google2`), `Google` (`google`), `Bing` (`bing`), and `OpenAI-Compatible` (including a DeepSeek preset). All settings live in VS Code `settings.json`; API keys are stored securely in VS Code `SecretStorage` (or env vars) and never written in plaintext.
+- **Hover Translation (`Alt+Shift+H`)**: Disabled by default; enable on demand. Translates comments, string literals, selections, LSP hover prose, and diagnostics with `replace`, `appendBelow`, and `prependAbove` display modes.
+- **Global Below-Line Comment Contrast (`Alt+Shift+Z`)**: Persistent global toggle (`rstrans.browse.enabled`) that stays active across files, lazily translating viewport comments and rendering them directly beneath each comment via CodeLens while preserving comment prefixes (`//`, `*`, `/**`, etc.) and indentation.
+- **Native Dual-TreeView Sidebar**:
+  - **Translation Providers**: Runs a silent startup connectivity check for enabled, configured providers, displays live latency/error/cooldown states, lets you configure keys, toggle, reorder, remove, or edit models/endpoints inline, and shows a view badge if all enabled providers fail.
+  - **Quick Settings**: Groups toggles and preferences into three collapsible sections (`Core Toggles`, `Hover Scope`, `Language & Display`) with single-click toggles and direct click-to-cycle mode switches.
+- **Bilingual UI (`auto` / `en` / `zh-CN`)**: Manifest descriptions follow VS Code's language via `package.nls`, and runtime UI strings can be cycled in the sidebar or configured via `rstrans.uiLanguage`.
+- **Edit Assist (`Alt+Shift+T` / `Alt+Shift+N`)**: Bidirectional translation replacement (preserving indentation and comment prefixes) and English variable-name generation (`camelCase` / `PascalCase` / `snake_case` / `SCREAMING_SNAKE_CASE` / `kebab-case`).
+- **Markdown Bilingual Preview**: Offline preview with bilingual / translation-only toggle, incremental block updates, and scroll sync.
+- **Dynamic Provider Chain & Circuit Breaker**: Built-in `Google` (`google`, default keyless endpoint), `Bing` (`bing`), `OpenAI-Compatible` (DeepSeek / custom LLM), and `Google2` (`google2`, requires an explicit API key via `SecretStorage` or `apiKeyEnv`). Plaintext keys are never written to `settings.json`.
 
-## Commands
+## Supported Languages & File Types
 
-- `RsTrans: Open Control Center` (`rstrans.openControlCenter`)
-- `RsTrans: Switch Target Language` (`rstrans.changeTargetLanguage`)
-- `RsTrans: Switch UI Language` (`rstrans.changeUiLanguage`)
-- `RsTrans: Toggle Hover Translation` (`Alt+Shift+H`)
-- `RsTrans: Toggle Below-Line Comment Contrast` (`Alt+Shift+Z`)
-- `RsTrans: Translate and Replace` (`Alt+Shift+T`)
-- `RsTrans: Translate to Variable Name` (`Alt+Shift+N`)
-- `RsTrans: Open Markdown Translation Preview`
-- `RsTrans: Manage Translation Providers`
-- `RsTrans: Test Translation Provider Connectivity`
-- `RsTrans: Set API Key (SecretStorage)`
-- `RsTrans: Clear API Key (SecretStorage)`
-- `RsTrans: Reset Circuit Breakers`
-- `RsTrans: Clear Translation Cache`
-- `RsTrans: Clear Translation History`
-- `RsTrans: Restart Daemon`
-- `RsTrans: Open Settings`
+- **Tree-sitter AST (10 grammars)**: Rust (`.rs`), TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), JavaScript/JSX (`.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyw`, `.pyi`), Go (`.go`), C (`.c`), C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`), Java (`.java`), Bash/Shell (`.sh`, `.bash`, `.zsh`).
+- **Quote-aware fallback lexer (35+ languages)**:
+  - C-style (`//`, `/* */`): C# (`.cs`), Kotlin (`.kt`, `.kts`), Scala (`.scala`, `.sc`), Swift (`.swift`), Dart (`.dart`), Groovy (`.groovy`, `.gradle`), SCSS, Less, JSONC.
+  - PHP (`.php`), CSS (`.css`).
+  - Hash (`#`): Ruby, Perl, R, Elixir, Julia, YAML, TOML, Makefile, Dockerfile, CMake, Nix, GraphQL, PowerShell, Terraform/HCL.
+  - INI / Properties (`.ini`, `.properties`).
+  - Double-dash (`--`): SQL, Lua, Haskell, Elm.
+  - Semicolon (`;`): Lisp, Scheme, Emacs Lisp, Clojure, Assembly.
+  - Percent (`%`): LaTeX (`.tex`), MATLAB, Erlang, Prolog.
+  - HTML / XML (`<!-- -->`): HTML, XML, SVG, Vue, Svelte, Markdown.
+- **Markdown Bilingual Preview**: `.md` files.
 
 ## Configuration
 
-All settings live under the `rstrans.*` namespace in VS Code `settings.json` (no separate `config.json` file). By default, a single `Google2` (`google2`) provider is enabled and target language defaults to `en` (with `secondary: "zh-CN"`). Supported provider types are `google2`, `google`, `bing`, and `openaiCompatible`:
+Settings live under `rstrans.*` in VS Code `settings.json` across 5 groups (`General`, `Providers & Network`, `Browse & Hover`, `Editor & Markdown`, `Advanced & Maintenance`). By default, a single keyless `google` provider is enabled:
 
 ```json
 {
   "rstrans.uiLanguage": "auto",
   "rstrans.languages.target": "en",
   "rstrans.languages.secondary": "zh-CN",
+  "rstrans.browse.enabled": false,
   "rstrans.providers": [
     {
-      "id": "google2",
-      "type": "google2",
+      "id": "google",
+      "type": "google",
       "enabled": true
     }
   ]
+}
+```
+
+## Notes
+
+- **Below-line font, size, and indentation alignment**: Global below-line contrast uses VS Code's native CodeLens rendering. By default, VS Code leaves `editor.codeLensFontFamily` empty (proportional UI font) and `editor.codeLensFontSize` at `0` (90% of `editor.fontSize`). Set both to match your editor in `settings.json` for identical font, size, and column alignment:
+
+```jsonc
+{
+  "editor.codeLensFontFamily": "<your current editor.fontFamily>",
+  "editor.codeLensFontSize": 14 // match your current editor.fontSize
 }
 ```

@@ -9,7 +9,7 @@ export class StatusBarController implements vscode.Disposable {
   private hoverEnabled = false;
   private browseActive = false;
   private daemonConnected = false;
-  private primaryProviderId = 'google2';
+  private primaryProviderId = 'google';
   private targetLanguage = 'en';
   private status: StatusNotification | null = null;
   private cooldownEndsAtMs: number | null = null;
@@ -169,14 +169,16 @@ export class StatusBarController implements vscode.Disposable {
     md.isTrusted = {
       enabledCommands: [
         'rstrans.openControlCenter',
+        'rstrans.openSidebarTab',
+        'rstrans.toggleBrowse',
+        'rstrans.toggleHover',
+        'rstrans.changeTargetLanguage',
+        'rstrans.resetCircuitBreakers',
         'rstrans.restartDaemon',
         'rstrans.openSettings',
-        'rstrans.changeTargetLanguage',
-        'rstrans.manageProviders',
-        'rstrans.resetCircuitBreakers',
       ],
     };
-    md.supportHtml = false;
+    md.supportHtml = true;
     this.item.tooltip = md;
 
     this.item.backgroundColor = display.isCooling

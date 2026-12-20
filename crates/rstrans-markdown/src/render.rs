@@ -1,6 +1,5 @@
 //! Safe offline HTML rendering and response assembly for translated Markdown blocks.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -35,19 +34,19 @@ enum TextSource<'a> {
 }
 
 impl<'a> TextSource<'a> {
-    fn next_text<'b>(&mut self, original: &'b str) -> Cow<'b, str>
+    fn next_text<'b>(&mut self, original: &'b str) -> &'b str
     where
         'a: 'b,
     {
         match self {
-            Self::Original => Cow::Borrowed(original),
+            Self::Original => original,
             Self::Translated { segments, cursor } => {
                 let idx = *cursor;
                 *cursor = cursor.saturating_add(1);
                 segments
                     .get(idx)
                     .filter(|s| !s.is_empty())
-                    .map_or(Cow::Borrowed(original), |s| Cow::Borrowed(s.as_str()))
+                    .map_or(original, String::as_str)
             }
         }
     }
@@ -176,7 +175,7 @@ pub fn render_block_html(
     translated_segments: &[String],
     view_mode: MarkdownViewMode,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(block.raw_markdown.len().saturating_add(64));
     let escaped_hash = encode_double_quoted_attribute(&block.hash);
     let _ = write!(
         out,

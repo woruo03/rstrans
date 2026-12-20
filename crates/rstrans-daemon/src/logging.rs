@@ -30,22 +30,21 @@ impl LogSink {
     }
 
     pub(crate) fn attach(&self, tx: mpsc::Sender<String>) {
-        let mut guard = self.tx.lock().expect("log sink mutex poisoned");
+        let mut guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(tx);
     }
 
     pub(crate) fn detach(&self) {
-        let mut guard = self.tx.lock().expect("log sink mutex poisoned");
+        let mut guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
     }
 
     fn emit(&self, notification: &LogNotification) {
-        let sender = self
-            .tx
-            .lock()
-            .expect("log sink mutex poisoned")
-            .as_ref()
-            .cloned();
+        let Ok(guard) = self.tx.lock() else {
+            return;
+        };
+        let sender = guard.as_ref().cloned();
+        drop(guard);
         let Some(tx) = sender else {
             return;
         };

@@ -25,14 +25,19 @@ interface ProviderPreset {
 function getProviderPresets(msg: UiMessages['providerManager']): readonly ProviderPreset[] {
   return [
     {
-      label: 'Google2',
-      description: msg.presetGoogle2Desc,
-      create: async () => ({ id: 'google2', type: 'google2', enabled: true }),
-    },
-    {
       label: 'Google',
       description: msg.presetGoogleDesc,
       create: async () => ({ id: 'google', type: 'google', enabled: true }),
+    },
+    {
+      label: 'Google2',
+      description: msg.presetGoogle2Desc,
+      create: async () => ({
+        id: 'google2',
+        type: 'google2',
+        enabled: true,
+        apiKeySecret: 'rstrans.google2',
+      }),
     },
     {
       label: 'Bing',

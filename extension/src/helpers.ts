@@ -2,15 +2,17 @@
  * Pure, testable helper functions with zero VS Code runtime dependency.
  */
 
-import { MESSAGES, type UiLocale } from './i18nCore';
+import type { UiLanguageSetting } from './i18nCore';
 import {
   DEFAULT_PROVIDERS,
+  type HoverDisplayMode,
   type LogLevel,
+  type MarkdownViewMode,
   type ProviderConfig,
   type ProviderStatus,
   type ProviderType,
   type Range,
-  type StatusNotification,
+  type ProviderTestResult,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -195,8 +197,13 @@ export function addProvider(
   entry: ProviderConfig,
 ): ProviderConfig[] {
   const list = providers.map(cloneProvider);
-  const id = generateUniqueProviderId(entry.id, list);
-  list.push({ ...cloneProvider(entry), id });
+  const copy = cloneProvider(entry);
+  const id = generateUniqueProviderId(copy.id, list);
+  if (id !== copy.id && copy.apiKeySecret === `rstrans.${copy.id}`) {
+    copy.apiKeySecret = `rstrans.${id}`;
+  }
+  copy.id = id;
+  list.push(copy);
   return list;
 }
 
@@ -402,165 +409,162 @@ export function formatProviderDisplayName(id: string, type?: ProviderType): stri
   return id;
 }
 
-export interface StatusBarDisplay {
-  text: string;
-  tooltipMarkdown: string;
-  isCooling: boolean;
-  command: 'rstrans.openControlCenter';
-}
+export type ProviderHealthState =
+  | 'disabled'
+  | 'unconfigured'
+  | 'checking'
+  | 'cooling'
+  | 'error'
+  | 'healthy'
+  | 'untested';
 
-export interface FormatStatusBarOptions {
-  locale?: UiLocale;
-  targetLang?: string;
-  targetLangLabel: string;
-  targetLangShort: string;
-  hoverEnabled: boolean;
-  browseActive: boolean;
-  status: StatusNotification | null;
-  primaryProviderId: string;
-  remainingCooldownSecs: number | null;
+export interface ProviderHealthInput {
+  enabled: boolean;
+  needsKey: boolean;
+  isChecking: boolean;
   daemonConnected: boolean;
+  runtime?: ProviderStatus;
+  testResult?: ProviderTestResult;
 }
 
-function escapeMarkdownInline(raw: string): string {
-  return raw.replace(/([\\[\]()*`])/g, '\\$1');
+export interface ProviderHealthResolution {
+  state: ProviderHealthState;
+  latencyMs?: number;
+  retryAfterSecs?: number;
+  error?: string;
 }
 
-function truncateErrorSnippet(raw: string, maxLen = 64): string {
-  const compact = raw.replace(/\s+/g, ' ').trim();
-  const truncated = compact.length <= maxLen ? compact : `${compact.slice(0, maxLen - 1)}…`;
-  return escapeMarkdownInline(truncated);
+export function providerRequiresApiKey(type: ProviderType): boolean {
+  return type === 'google2' || type === 'openaiCompatible';
 }
 
-export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDisplay {
-  const locale: UiLocale = options.locale ?? 'en';
-  const msg = MESSAGES[locale].statusBar;
-  const headerLine = `**RsTrans** · ${options.targetLangLabel}`;
-  const switchLine = `$(comment) ${msg.hoverLabel} ${options.hoverEnabled ? msg.on : msg.off} &nbsp;·&nbsp; $(split-vertical) ${msg.browseLabel} ${options.browseActive ? msg.on : msg.off}`;
-
-  if (!options.daemonConnected) {
-    const tooltipMarkdown = [
-      headerLine,
-      switchLine,
-      '---',
-      `$(sync~spin) ${msg.connecting}`,
-      '---',
-      `[${msg.linkControlCenter}](command:rstrans.openControlCenter) · [${msg.linkRestartDaemon}](command:rstrans.restartDaemon) · [${msg.linkSettings}](command:rstrans.openSettings)`,
-    ].join('\n\n');
-
+/**
+ * Resolve a provider's real display health state with strict priority so a
+ * disabled, unconfigured, or failing provider is never falsely marked healthy.
+ */
+export function resolveProviderHealthState(
+  input: ProviderHealthInput,
+): ProviderHealthResolution {
+  if (!input.enabled) {
+    return { state: 'disabled' };
+  }
+  if (input.needsKey) {
+    return { state: 'unconfigured' };
+  }
+  if (input.isChecking) {
+    return { state: 'checking' };
+  }
+  if (input.runtime?.state === 'open' || input.runtime?.state === 'halfOpen') {
     return {
-      text: '$(sync~spin) RsTrans',
-      tooltipMarkdown,
-      isCooling: false,
-      command: 'rstrans.openControlCenter',
+      state: 'cooling',
+      retryAfterSecs: input.runtime.retryAfterSecs,
+      error: input.runtime.lastError,
     };
   }
-
-  const providers = options.status?.providers ?? [];
-  const activeProviderId = options.status?.activeProviderId ?? options.primaryProviderId;
-  const activeProviderStatus = providers.find((p) => p.id === activeProviderId);
-  const shortProvider = formatShortProviderName(
-    activeProviderId || 'none',
-    activeProviderStatus?.type,
-  );
-  const remaining =
-    options.remainingCooldownSecs !== null && options.remainingCooldownSecs > 0
-      ? options.remainingCooldownSecs
-      : null;
-
-  const isAllCooling = Boolean(options.status?.allCooling) && remaining !== null;
-  const isActiveCooling =
-    !isAllCooling &&
-    Boolean(activeProviderStatus?.enabled) &&
-    activeProviderStatus?.state === 'open' &&
-    remaining !== null;
-
-  let text: string;
-  let isCooling = false;
-  if (isAllCooling) {
-    text = `$(warning) ${msg.cooling} ${remaining}s`;
-    isCooling = true;
-  } else if (isActiveCooling) {
-    text = `$(warning) ${shortProvider} ${remaining}s`;
-    isCooling = true;
-  } else {
-    text = `$(globe) ${options.targetLangShort} · ${shortProvider}`;
+  if (input.testResult && !input.testResult.ok) {
+    return {
+      state: 'error',
+      error: input.testResult.error ?? input.runtime?.lastError,
+    };
   }
-
-  const tooltipMarkdown = buildProviderTooltipMarkdown({
-    locale,
-    headerLine,
-    switchLine,
-    providers,
-    allCooling: isAllCooling,
-    remainingSecs: remaining,
-  });
-
-  return {
-    text,
-    tooltipMarkdown,
-    isCooling,
-    command: 'rstrans.openControlCenter',
-  };
+  if (input.runtime?.lastError && input.runtime.consecutiveFailures > 0) {
+    return {
+      state: 'error',
+      error: input.runtime.lastError,
+    };
+  }
+  if (!input.daemonConnected) {
+    return { state: 'untested' };
+  }
+  if (input.testResult?.ok) {
+    return {
+      state: 'healthy',
+      latencyMs: input.testResult.latencyMs,
+    };
+  }
+  return { state: 'untested' };
 }
 
-function buildProviderTooltipMarkdown(options: {
-  locale: UiLocale;
-  headerLine: string;
-  switchLine: string;
-  providers: readonly ProviderStatus[];
-  allCooling: boolean;
-  remainingSecs: number | null;
-}): string {
-  const msg = MESSAGES[options.locale].statusBar;
-  const sections: string[] = [options.headerLine, options.switchLine];
-
-  if (options.allCooling) {
-    const retryNote =
-      options.remainingSecs !== null ? msg.allCoolingWithSecs(options.remainingSecs) : msg.allCooling;
-    sections.push(retryNote);
+/**
+ * Compute visual leading indentation column count for a line, expanding tabs
+ * to the next tab stop according to `tabSize`.
+ */
+export function computeVisualIndent(lineText: string, tabSize = 4): number {
+  const safeTab = Math.max(1, Math.floor(tabSize));
+  let col = 0;
+  for (let i = 0; i < lineText.length; i += 1) {
+    const ch = lineText[i];
+    if (ch === ' ') {
+      col += 1;
+    } else if (ch === '\t') {
+      col += safeTab - (col % safeTab);
+    } else {
+      break;
+    }
   }
+  return col;
+}
 
-  sections.push('---');
-
-  if (options.providers.length === 0) {
-    sections.push(msg.noProviders);
-  } else {
-    const providerLines = options.providers.map((p) => {
-      const displayName = escapeMarkdownInline(formatProviderDisplayName(p.id, p.type));
-      const showTypeSuffix =
-        p.id.toLowerCase() !== p.type.toLowerCase() &&
-        p.type !== 'google2' &&
-        p.type !== 'google';
-      const typeSuffix = showTypeSuffix ? ` \`(${p.type})\`` : '';
-
-      if (!p.enabled) {
-        return `- $(circle-slash) **${displayName}**${typeSuffix} · ${msg.disabled}`;
-      }
-      if (p.state === 'open') {
-        const secsPart = p.retryAfterSecs ? ` ${p.retryAfterSecs}s` : '';
-        const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
-        return `- $(warning) **${displayName}**${typeSuffix} · ${msg.cooling}${secsPart}${errPart}`;
-      }
-      if (p.state === 'halfOpen') {
-        const errPart = p.lastError ? ` · ${truncateErrorSnippet(p.lastError)}` : '';
-        return `- $(sync) **${displayName}**${typeSuffix} · ${msg.probing}${errPart}`;
-      }
-      return `- $(pass-filled) **${displayName}**${typeSuffix} · ${msg.healthy}`;
-    });
-    sections.push(providerLines.join('\n'));
+/**
+ * VS Code aligns native CodeLens items to the first non-whitespace column of
+ * the anchored line (`commentLine + 1`), or column 0 when that line is blank.
+ * When the comment line is indented deeper than the next line (e.g. followed by
+ * a blank line or a closing `}`), prepend non-breaking spaces (`\u00A0`) to
+ * align the translated text under the comment start.
+ */
+export function computeBelowLineIndentPadding(
+  commentLineText: string,
+  nextLineText: string,
+  tabSize = 4,
+): string {
+  if (commentLineText.trim().length === 0) {
+    return '';
   }
+  const commentIndent = computeVisualIndent(commentLineText, tabSize);
+  const nextIndent =
+    nextLineText.trim().length === 0 ? 0 : computeVisualIndent(nextLineText, tabSize);
+  const diff = commentIndent - nextIndent;
+  // Prefix with ZERO WIDTH SPACE (\u200B) so VS Code's CodeLens title `.trim()`
+  // cannot strip the leading non-breaking spaces (\u00A0).
+  return diff > 0 ? `\u200B${'\u00A0'.repeat(diff)}` : '';
+}
 
-  sections.push('---');
+const COMMENT_PREFIX_RE = /^\s*(\/\/\/|\/\/!|\/\/|\/\*\*|\/\*!|\/\*|\*(?=\s|$)|<!--|--|#|;)/;
 
-  const baseLinks = `[${msg.linkControlCenter}](command:rstrans.openControlCenter) · [${msg.linkTargetLang}](command:rstrans.changeTargetLanguage) · [${msg.linkProviders}](command:rstrans.manageProviders) · [${msg.linkSettings}](command:rstrans.openSettings)`;
-  sections.push(
-    options.allCooling
-      ? `[${msg.linkResetBreakers}](command:rstrans.resetCircuitBreakers) · ${baseLinks}`
-      : baseLinks,
-  );
+/**
+ * Extract the leading comment marker (e.g. `// `, `* `, `/** `, `# `) from an
+ * original comment line so below-line contrast translations keep the same marker.
+ */
+export function extractCommentLinePrefix(commentLineText: string): string {
+  const trimmed = commentLineText.trimStart();
+  if (trimmed.startsWith('*/') || trimmed.startsWith('-->')) {
+    return '';
+  }
+  const match = COMMENT_PREFIX_RE.exec(commentLineText);
+  return match ? `${match[1]} ` : '';
+}
 
-  return sections.join('\n\n');
+/**
+ * Format a below-line translated comment line with the original comment marker
+ * preserved (without duplicating the prefix if already present).
+ */
+export function formatBelowLineCommentText(
+  commentLineText: string,
+  translatedText: string,
+): string {
+  const text = translatedText.trim();
+  if (text.length === 0) {
+    return '';
+  }
+  const prefix = extractCommentLinePrefix(commentLineText);
+  if (!prefix) {
+    return text;
+  }
+  const marker = prefix.trimEnd();
+  if (text === marker || text.startsWith(prefix)) {
+    return text;
+  }
+  return `${prefix}${text}`;
 }
 
 const LOG_LEVEL_RANK: Record<LogLevel, number> = {
@@ -620,4 +624,42 @@ export function formatMarkdownHardBreaks(text: string): string {
     out.push(shouldHardBreak ? `${line.trimEnd()}  ` : line);
   }
   return out.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Quick-setting enum normalization & direct click-to-cycle helpers
+// ---------------------------------------------------------------------------
+
+const HOVER_DISPLAY_MODES: readonly HoverDisplayMode[] = [
+  'replace',
+  'appendBelow',
+  'prependAbove',
+];
+
+const MARKDOWN_VIEW_MODES: readonly MarkdownViewMode[] = ['bilingual', 'replace'];
+
+const UI_LANGUAGE_CYCLE: readonly UiLanguageSetting[] = ['auto', 'zh-CN', 'en'];
+
+export function normalizeHoverDisplayMode(raw: unknown): HoverDisplayMode {
+  if (raw === 'appendBelow' || raw === 'prependAbove' || raw === 'replace') {
+    return raw;
+  }
+  return 'replace';
+}
+
+export function cycleHoverDisplayMode(current: unknown): HoverDisplayMode {
+  const normalized = normalizeHoverDisplayMode(current);
+  const idx = HOVER_DISPLAY_MODES.indexOf(normalized);
+  return HOVER_DISPLAY_MODES[(idx + 1) % HOVER_DISPLAY_MODES.length];
+}
+
+export function cycleMarkdownViewMode(current: unknown): MarkdownViewMode {
+  const normalized: MarkdownViewMode = current === 'replace' ? 'replace' : 'bilingual';
+  const idx = MARKDOWN_VIEW_MODES.indexOf(normalized);
+  return MARKDOWN_VIEW_MODES[(idx + 1) % MARKDOWN_VIEW_MODES.length];
+}
+
+export function cycleUiLanguageSetting(current: UiLanguageSetting): UiLanguageSetting {
+  const idx = UI_LANGUAGE_CYCLE.indexOf(current);
+  return UI_LANGUAGE_CYCLE[(idx + 1) % UI_LANGUAGE_CYCLE.length];
 }

@@ -1404,4 +1404,49 @@ mod tests {
             "failed put must not insert into L1"
         );
     }
+
+    #[tokio::test]
+    async fn history_search_cjk_and_mixed_case_fast_path() {
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 32,
+            ttl_days: 0,
+        };
+        let cache = TranslationCache::open(CacheBackend::InMemory, cfg).unwrap();
+        cache
+            .record_history(HistoryRecord {
+                source_text: "Rust 异步编程".to_owned(),
+                translated_text: "Rust async programming".to_owned(),
+                source_lang: "zh-CN".to_owned(),
+                target_lang: "en".to_owned(),
+                provider_id: "google".to_owned(),
+                max_entries: 10,
+            })
+            .await
+            .unwrap();
+        cache
+            .record_history(HistoryRecord {
+                source_text: "你好世界".to_owned(),
+                translated_text: "hello world".to_owned(),
+                source_lang: "zh-CN".to_owned(),
+                target_lang: "en".to_owned(),
+                provider_id: "google".to_owned(),
+                max_entries: 10,
+            })
+            .await
+            .unwrap();
+
+        let cjk_hits = cache.list_history(Some("异步"), 10).await.unwrap();
+        assert_eq!(cjk_hits.len(), 1, "CJK query should match via fast path");
+        assert_eq!(cjk_hits[0].source_text, "Rust 异步编程", "matched CJK row");
+
+        let mixed_hits = cache.list_history(Some("RUST"), 10).await.unwrap();
+        assert_eq!(mixed_hits.len(), 1, "uppercase query should match mixed-case CJK+ASCII row");
+
+        let lower_hits = cache.list_history(Some("hello"), 10).await.unwrap();
+        assert_eq!(lower_hits.len(), 1, "lowercase ASCII query should match");
+
+        cache.shutdown().await.unwrap();
+    }
 }

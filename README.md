@@ -2,41 +2,79 @@
 
 **English** | [简体中文](./README-CN.md)
 
-VS Code code translation extension backed by a Rust NDJSON JSON-RPC daemon (`rstrans-daemon`).
+A VS Code code translation extension backed by a Rust daemon (`rstrans-daemon`) over NDJSON JSON-RPC 2.0.
 
 ## Architecture
 
 - **`crates/rstrans-protocol`**: Shared JSON-RPC 2.0 envelopes, method constants, runtime configuration schema, error codes, and DTOs.
-- **`crates/rstrans-cache`**: Two-tier translation cache (L1 in-memory LRU + L2 SQLite with WAL mode) and persistent translation history store.
-- **`crates/rstrans-engine`**: 4 translation providers (`google2`, `google`, `bing`, `openaiCompatible`), 6-layer anti-429 protection (see below), glossary and placeholder shielding, local language detection, and variable-name generation.
-- **`crates/rstrans-extract`**: Document storage and extraction built around a thread-safe `DocStore`, UTF-16 `LineIndex`, and 9 tree-sitter grammars (Rust, TypeScript/TSX, JavaScript, Python, Go, C, C++, Java, Bash) with a fallback lexer; also handles adjacent line-comment merging, lossless write-back formatting, CJK-aware line reflow, and LSP hover Markdown cleanup.
-- **`crates/rstrans-markdown`**: `pulldown-cmark` incremental block parser with math/code/HTML shielding, block-hash diffing, and safe offline HTML rendering.
-- **`crates/rstrans-daemon`**: Async Tokio daemon speaking NDJSON JSON-RPC 2.0 over stdin/stdout, with logs written strictly to `stderr` and `rstrans/log` notifications.
-- **`extension/`**: Thin TypeScript VS Code extension layer covering hover translation, below-line comment contrast, edit assist (replace and variable naming), Markdown bilingual preview, sidebar quick translate and history, bilingual UI (`rstrans.uiLanguage` and `package.nls`), a Control Center and status bar health indicator, and the full `settings.json` schema.
+- **`crates/rstrans-cache`**: Two-tier translation cache (L1 in-memory LRU + L2 SQLite in WAL mode) with persistent history storage.
+- **`crates/rstrans-engine`**: Four built-in providers (`google`, `bing`, `openaiCompatible`, `google2`), 6-layer anti-429 rate-limit protection, glossary and placeholder shielding, local language detection, and variable-name generation.
+- **`crates/rstrans-extract`**: Document storage and extraction built around a thread-safe `DocStore` and UTF-16 `LineIndex`, with 10 tree-sitter grammars (Rust, TypeScript, TSX, JavaScript, Python, Go, C, C++, Java, Bash) plus a quote-aware fallback lexer covering 35+ additional languages. Handles adjacent line-comment merging, lossless write-back formatting, CJK-aware line reflow, and LSP hover Markdown cleanup.
+- **`crates/rstrans-markdown`**: `pulldown-cmark` incremental block parser that shields code blocks, math, and raw HTML, diffs by block hash, and renders offline HTML.
+- **`crates/rstrans-daemon`**: Async Tokio daemon speaking NDJSON JSON-RPC 2.0 over stdin/stdout, with logs written to `stderr` and forwarded via `rstrans/log`.
+- **`extension/`**: TypeScript VS Code extension layer covering hover translation, global below-line comment contrast, edit assist, Markdown bilingual preview, a native dual-TreeView sidebar (`Providers` and `Quick Settings`), bilingual UI (`rstrans.uiLanguage` and `package.nls`), and a 5-group VS Code settings schema.
 
 ## Key Features
 
-- **Hover Translation**: Translates explicit selections, comments, meaningful string literals, LSP hover prose, and diagnostics. Supports `replace` and `appendBelow` display modes; LSP and diagnostic hovers always append below so the original documentation stays readable.
-- **Comment Below-Line Contrast Mode**: Extracts comments in the active viewport (with configurable prefetch buffer lines), applies CJK-aware line reflow, and renders translations directly beneath each comment line via CodeLens.
-- **Unified Status Bar & Control Center**: A compact bottom-right status item (e.g., `EN · G2`) shows a Markdown health tooltip on hover and opens a QuickPick Control Center (`RsTrans: Open Control Center`) for feature toggles, target and UI language switching, provider management, and maintenance.
-- **Bilingual UI & Manifest**: Follows VS Code's display language automatically via `package.nls.json` and `package.nls.zh-cn.json`, and lets you switch the runtime UI language (`auto`, `en`, `zh-CN`) through `rstrans.uiLanguage` or the Control Center.
-- **Edit Assist**: Bidirectional inline replacement (`target <-> secondary`) that preserves comment prefixes and indentation, plus English variable-name generation (`camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`).
-- **Incremental Markdown Preview**: Translates only changed prose blocks while keeping code blocks, LaTeX math, and raw HTML untouched.
-- **Project Glossary**: Automatically loads an optional `<workspace_root>/.rstrans-glossary.json` (`doNotTranslate` and `terms`) and merges it with user settings.
-- **Sidebar Quick Translate & History**: Direct text translation with searchable persistent SQLite history.
-- **6-Layer Anti-429 Protection**: Local skipping for noise and target-language text, Cache-Before-Circuit, single-flight deduplication, per-provider concurrency bulkhead with a cancellable token bucket, a 3-state circuit breaker (`Closed` / `Open` / `HalfOpen`) with a single-probe `HalfOpen` state and jittered exponential backoff, and ordered failover across enabled providers.
+- **Hover Translation (`Alt+Shift+H`)**: Disabled by default; enable on demand. Translates selections, code comments, non-trivial string literals, LSP hover prose, and diagnostics. Supports `replace`, `appendBelow`, and `prependAbove` display modes; LSP and diagnostic translations always appear below the original content.
+- **Global Below-Line Comment Contrast (`Alt+Shift+Z`)**: Persistent global toggle (`rstrans.browse.enabled`) that applies automatically as you open or switch between supported files. Translates viewport comments lazily with CJK-aware wrapping and renders each line directly below the original comment via native CodeLens, keeping original comment markers (`//`, `*`, `/**`, etc.) and aligning indentation. See **Notes** below for font and alignment settings.
+- **Native Sidebar**: Two collapsible native TreeView panels in the Activity Bar:
+  - **Translation Providers**: Runs a silent connectivity check on startup for enabled, configured providers and shows real latency, cooldown, or error status; disabled or missing-key providers are labeled directly without sending requests. Inline hover actions configure keys, remove, enable/disable, and reorder providers; expanded rows let you edit models and endpoints / Base URLs. Displays a native view badge when all enabled providers are unavailable.
+  - **Quick Settings**: Organizes common options into three collapsible groups (`Core Toggles`, `Hover Scope` collapsed by default, and `Language & Display`). Click a toggle row to flip it, and click small enum items (`Hover Display Mode`, `Markdown Preview Mode`, `UI Language`) to cycle directly to the next value. Title-bar buttons open settings, clear cache, restart the daemon, and show logs.
+- **Bilingual UI**: Manifest and setting descriptions follow VS Code's display language via `package.nls.json` and `package.nls.zh-cn.json`; runtime UI strings can switch between `auto`, `zh-CN`, and `en` from the sidebar or `rstrans.uiLanguage`.
+- **Edit Assist (`Alt+Shift+T` / `Alt+Shift+N`)**: Bidirectional inline translation replacement (`target <-> secondary`) preserving indentation and comment prefixes, plus English variable-name generation (`camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`).
+- **Incremental Markdown Preview**: Toggles between bilingual and translation-only views, re-translating only modified blocks while leaving code blocks, LaTeX math, and raw HTML untouched.
+- **Project Glossary**: Automatically loads `<workspace_root>/.rstrans-glossary.json` (`doNotTranslate` and `terms`) when present and merges it with user settings.
+- **6-Layer Anti-429 Protection**: Local noise and target-language skipping, Cache-Before-Circuit, single-flight deduplication, per-provider concurrency bulkhead with a cancellable token bucket, a 3-state circuit breaker (`Closed` / `Open` / `HalfOpen`) with single-probe recovery and jittered exponential backoff, and ordered failover across enabled providers.
+
+## Supported Languages & File Types
+
+Comment and string extraction runs inside `rstrans-extract` in two tiers:
+
+### Tier 1 — Tree-sitter AST (10 Grammars, Exact Syntax Parsing)
+
+| Language | VS Code Language IDs | Common File Extensions |
+| --- | --- | --- |
+| Rust | `rust`, `rs` | `.rs` |
+| TypeScript | `typescript`, `ts` | `.ts`, `.mts`, `.cts` |
+| TSX | `typescriptreact`, `tsx` | `.tsx` |
+| JavaScript / JSX | `javascript`, `js`, `javascriptreact`, `jsx`, `mjs`, `cjs` | `.js`, `.jsx`, `.mjs`, `.cjs` |
+| Python | `python`, `py` | `.py`, `.pyw`, `.pyi` |
+| Go | `go`, `golang` | `.go` |
+| C | `c` | `.c` |
+| C++ | `cpp`, `c++`, `cc`, `cxx`, `hpp`, `h` | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h` |
+| Java | `java` | `.java` |
+| Bash / Shell | `shellscript`, `bash`, `sh`, `zsh` | `.sh`, `.bash`, `.zsh` |
+
+### Tier 2 — Quote-Aware Fallback Lexer
+
+| Comment Style | Languages / Language IDs | Common File Extensions |
+| --- | --- | --- |
+| C-style (`//`, `/* */`, doc) | C# (`csharp`/`cs`), Kotlin (`kotlin`/`kt`), Scala (`scala`), Swift (`swift`, nested `/* */`), Dart (`dart`), Groovy (`groovy`), SCSS, Less, JSONC (plus default fallback for unrecognized C-style languages) | `.cs`, `.kt`, `.kts`, `.scala`, `.sc`, `.swift`, `.dart`, `.groovy`, `.gradle`, `.scss`, `.less`, `.jsonc` |
+| PHP (`//`, `#`, `/* */`) | PHP (`php`) | `.php` |
+| CSS (`/* */`) | CSS (`css`) | `.css` |
+| Hash (`#`) | Ruby (`ruby`/`rb`), Perl (`perl`/`pl`), R (`r`), Elixir (`elixir`/`ex`), Julia (`julia`), YAML (`yaml`/`yml`), TOML (`toml`), Makefile (`makefile`), Dockerfile (`dockerfile`), CMake (`cmake`), Nix (`nix`), GraphQL (`graphql`), PowerShell (`powershell`/`ps1`, `<# #>`), Terraform/HCL (`terraform`/`hcl`, also `//`, `/* */`) | `.rb`, `.pl`, `.r`, `.ex`, `.exs`, `.jl`, `.yml`, `.yaml`, `.toml`, `Makefile`, `Dockerfile`, `.cmake`, `.nix`, `.graphql`, `.ps1`, `.tf`, `.hcl` |
+| INI / Properties (`;`, `#`) | INI (`ini`), Properties (`properties`) | `.ini`, `.cfg`, `.properties` |
+| Double-dash (`--`) | SQL (`sql`, `/* */`), Lua (`lua`, `--[[ ]]`), Haskell (`haskell`/`hs`, `{- -}`), Elm (`elm`, `{- -}`) | `.sql`, `.lua`, `.hs`, `.elm` |
+| Semicolon (`;;`, `;`) | Lisp (`lisp`), Scheme (`scheme`), Emacs Lisp (`elisp`, `#\| \|#`), Clojure (`clojure`/`clj`), Assembly (`asm`, `nasm`) | `.lisp`, `.scm`, `.el`, `.clj`, `.asm`, `.s` |
+| Percent (`%%`, `%`) | LaTeX (`latex`/`tex`), MATLAB (`matlab`), Erlang (`erlang`), Prolog (`prolog`) | `.tex`, `.m`, `.erl`, `.pl` |
+| HTML / XML (`<!-- -->`) | HTML (`html`), XML (`xml`), SVG (`svg`), Vue (`vue`), Svelte (`svelte`), Markdown (`markdown`/`md`) | `.html`, `.xml`, `.svg`, `.vue`, `.svelte`, `.md` |
+
+### Dedicated Markdown Bilingual Preview
+
+- **Markdown** (`markdown`, `.md`): Incremental side-by-side bilingual and translation-only preview preserving code blocks, LaTeX math, and inline HTML.
 
 ## Configuration (`settings.json`)
 
-Providers are configured dynamically as an ordered array in `rstrans.providers` (defaulting to a single built-in `google2` provider):
+Providers are configured as an ordered array in `rstrans.providers`, defaulting to the free keyless `google` endpoint. For `google2`, `deepseek`, or custom OpenAI-compatible endpoints, store API keys via the sidebar (`SecretStorage`) or reference an environment variable with `apiKeyEnv`; plaintext keys are never written to `settings.json`:
 
 ```json
 {
     "rstrans.uiLanguage": "auto",
     "rstrans.providers": [
         {
-            "id": "google2",
-            "type": "google2",
+            "id": "google",
+            "type": "google",
             "enabled": true
         }
     ],
@@ -44,6 +82,7 @@ Providers are configured dynamically as an ordered array in `rstrans.providers` 
     "rstrans.languages.target": "en",
     "rstrans.languages.secondary": "zh-CN",
     "rstrans.languages.skipIfTargetLang": true,
+    "rstrans.browse.enabled": false,
     "rstrans.hover.enabled": false,
     "rstrans.hover.contentMode": "replace",
     "rstrans.markdown.defaultViewMode": "bilingual",
@@ -61,6 +100,17 @@ Optional workspace glossary file (`.rstrans-glossary.json`):
     "terms": {
         "daemon": "background service"
     }
+}
+```
+
+## Notes
+
+- **Below-line font, size, and indentation alignment**: Global below-line contrast uses VS Code's native CodeLens rendering. By default, VS Code leaves `editor.codeLensFontFamily` empty (falling back to a proportional UI sans-serif font) and sets `editor.codeLensFontSize` to `0` (90% of `editor.fontSize`), which makes translations appear slightly smaller and causes indentation padding above blank lines or closing braces to look slightly narrower than editor columns. Add these two lines to your VS Code `settings.json` so below-line translations match your editor font and align cleanly:
+
+```jsonc
+{
+    "editor.codeLensFontFamily": "<your current editor.fontFamily>",
+    "editor.codeLensFontSize": 14 // match your current editor.fontSize
 }
 ```
 

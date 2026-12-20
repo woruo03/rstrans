@@ -204,7 +204,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       return;
     }
 
-    if (msg.type === 'scroll' && typeof msg.line === 'number') {
+    if (msg.type === 'scroll' && typeof msg.line === 'number' && Number.isFinite(msg.line)) {
       const cfg = vscode.workspace.getConfiguration('rstrans');
       if (!cfg.get<boolean>('markdown.syncScroll', true)) {
         return;
@@ -258,12 +258,11 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       return;
     }
 
+    const seq = ++this.renderSeq;
     if (this.inFlightCancel) {
       this.inFlightCancel();
       this.inFlightCancel = null;
     }
-
-    const seq = ++this.renderSeq;
     const requestedUri = this.activeUri;
     const requestedViewMode = this.viewMode;
     const params: MarkdownRenderRequest = {
@@ -321,6 +320,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   }
 
   private cancelPending(): void {
+    this.renderSeq += 1;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;

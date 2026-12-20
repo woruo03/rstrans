@@ -96,6 +96,9 @@ export class RpcClient implements vscode.Disposable {
     if (this.disposed) {
       return;
     }
+    if (this.process) {
+      await this.stopGracefully();
+    }
     this.shuttingDown = false;
     this.clearRestartTimer();
 
@@ -169,6 +172,9 @@ export class RpcClient implements vscode.Disposable {
       const trailing = this.lineBuffer.flush();
       for (const line of trailing) {
         this.handleLine(line);
+      }
+      for (const errLine of this.stderrBuffer.flush()) {
+        this.options.logger.warn('daemon-stderr', errLine);
       }
       this.process = null;
       this.stopPingTimer();
@@ -313,13 +319,20 @@ export class RpcClient implements vscode.Disposable {
         pending.timer = setTimeout(() => {
           if (this.pending.delete(id)) {
             const cancelParams: CancelParams = { id };
-        this.notify(RpcMethods.CANCEL_REQUEST, cancelParams);
+            this.notify(RpcMethods.CANCEL_REQUEST, cancelParams);
             reject(new Error(`RPC request timed out: ${method} (${timeoutMs}ms)`));
           }
         }, timeoutMs);
       }
       this.pending.set(id, pending);
-      this.writeLine(payload);
+      if (!this.writeLine(payload)) {
+        if (this.pending.delete(id)) {
+          if (pending.timer) {
+            clearTimeout(pending.timer);
+          }
+          reject(new Error(`Failed to send RPC request: ${method}`));
+        }
+      }
     });
 
     return {
@@ -359,16 +372,18 @@ export class RpcClient implements vscode.Disposable {
     this.writeLine(payload);
   }
 
-  private writeLine(message: RpcRequest | RpcNotification): void {
+  private writeLine(message: RpcRequest | RpcNotification): boolean {
     const child = this.process;
     if (!child || !child.stdin.writable) {
-      return;
+      return false;
     }
     this.lastActivityMs = Date.now();
     try {
       child.stdin.write(`${JSON.stringify(message)}\n`, 'utf8');
+      return true;
     } catch (err) {
       this.options.logger.error('rpc', `Failed to write to daemon stdin: ${String(err)}`);
+      return false;
     }
   }
 

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { cloneProvider, sanitizeProviders } from './helpers';
+import { cloneProvider, normalizeHoverDisplayMode, sanitizeProviders } from './helpers';
 import { getMessages, getUiLocale } from './i18n';
 import { getShortTargetLanguageLabelForLocale, SUPPORTED_LANGUAGES } from './i18nCore';
 import {
@@ -98,31 +98,34 @@ export function getRawProviders(): ProviderConfig[] {
  * Read complete `RuntimeConfig` from VS Code `settings.json`, resolving API keys
  * ONLY in memory (SecretStorage first, then `process.env[apiKeyEnv]`).
  */
-export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<RuntimeConfig> {
+export async function readRuntimeConfig(
+  secrets: Pick<vscode.SecretStorage, 'get'>,
+): Promise<RuntimeConfig> {
   const cfg = vscode.workspace.getConfiguration(SECTION);
   const rawProviders = sanitizeProviders(cfg.get<unknown>('providers'));
 
-  const providers: ProviderConfig[] = [];
-  for (const p of rawProviders) {
-    const resolved = cloneProvider(p);
-    let apiKey: string | undefined;
-    if (resolved.apiKeySecret) {
-      const fromSecret = await secrets.get(resolved.apiKeySecret);
-      if (fromSecret && fromSecret.trim().length > 0) {
-        apiKey = fromSecret.trim();
+  const providers: ProviderConfig[] = await Promise.all(
+    rawProviders.map(async (p) => {
+      const resolved = cloneProvider(p);
+      let apiKey: string | undefined;
+      if (resolved.apiKeySecret) {
+        const fromSecret = await secrets.get(resolved.apiKeySecret);
+        if (fromSecret && fromSecret.trim().length > 0) {
+          apiKey = fromSecret.trim();
+        }
       }
-    }
-    if (!apiKey && resolved.apiKeyEnv) {
-      const fromEnv = process.env[resolved.apiKeyEnv];
-      if (fromEnv && fromEnv.trim().length > 0) {
-        apiKey = fromEnv.trim();
+      if (!apiKey && resolved.apiKeyEnv) {
+        const fromEnv = process.env[resolved.apiKeyEnv];
+        if (fromEnv && fromEnv.trim().length > 0) {
+          apiKey = fromEnv.trim();
+        }
       }
-    }
-    if (apiKey) {
-      resolved.apiKey = apiKey;
-    }
-    providers.push(resolved);
-  }
+      if (apiKey) {
+        resolved.apiKey = apiKey;
+      }
+      return resolved;
+    }),
+  );
 
   const proxyRaw = cfg.get<string | null>('network.proxy', null);
   const proxy =
@@ -193,7 +196,12 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
     hover: {
       enabled: cfg.get<boolean>('hover.enabled', false),
       debounceMs: Math.max(0, cfg.get<number>('hover.debounceMs', 100)),
-      contentMode: cfg.get<HoverDisplayMode>('hover.contentMode', 'replace'),
+      // Hover layout (`prependAbove`) is rendered purely in TS; map to `appendBelow`
+      // on the wire so config sync never fails if an older daemon binary is still running.
+      contentMode:
+        normalizeHoverDisplayMode(cfg.get<unknown>('hover.contentMode', 'replace')) === 'replace'
+          ? 'replace'
+          : 'appendBelow',
       translateComments: cfg.get<boolean>('hover.translateComments', true),
       translateStrings: cfg.get<boolean>('hover.translateStrings', true),
       translateLsp: cfg.get<boolean>('hover.translateLsp', true),
@@ -201,11 +209,10 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
       showReplaceAction: cfg.get<boolean>('hover.showReplaceAction', true),
     },
     browse: {
+      enabled: cfg.get<boolean>('browse.enabled', false),
       viewportBufferLines: Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15)),
       scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
       maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
-      rememberPerWorkspace: cfg.get<boolean>('browse.rememberPerWorkspace', false),
-      rememberedUris: [],
     },
     editAssist: {
       bidirectionalReplace: cfg.get<boolean>('editAssist.bidirectionalReplace', true),
@@ -224,8 +231,8 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
       terms,
     },
     sidebar: {
-      historyEnabled: cfg.get<boolean>('sidebar.historyEnabled', true),
-      maxHistoryEntries: Math.max(1, cfg.get<number>('sidebar.maxHistoryEntries', 200)),
+      historyEnabled: false,
+      maxHistoryEntries: 200,
     },
     logging: {
       level: cfg.get<LogLevel>('logging.level', 'info'),
@@ -257,8 +264,52 @@ export async function updateTargetLanguage(target: string): Promise<void> {
   await updateSetting('languages.target', target);
 }
 
+export async function updateBrowseEnabled(enabled: boolean): Promise<void> {
+  await updateSetting('browse.enabled', enabled);
+}
+
 export async function updateHoverEnabled(enabled: boolean): Promise<void> {
   await updateSetting('hover.enabled', enabled);
+}
+
+export async function updateSecondaryLanguage(secondary: string): Promise<void> {
+  await updateSetting('languages.secondary', secondary);
+}
+
+export async function updateSkipIfTargetLang(skip: boolean): Promise<void> {
+  await updateSetting('languages.skipIfTargetLang', skip);
+}
+
+export async function updateMergeAdjacentLineComments(merge: boolean): Promise<void> {
+  await updateSetting('extract.mergeAdjacentLineComments', merge);
+}
+
+export async function updateHoverContentMode(mode: HoverDisplayMode): Promise<void> {
+  await updateSetting('hover.contentMode', mode);
+}
+
+export async function updateUiLanguageSetting(lang: 'auto' | 'en' | 'zh-CN'): Promise<void> {
+  await updateSetting('uiLanguage', lang);
+}
+
+export function getBrowseEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('browse.enabled', false);
+}
+
+export function getSkipIfTargetLang(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('languages.skipIfTargetLang', true);
+}
+
+export function getMergeAdjacentLineComments(): boolean {
+  return vscode.workspace
+    .getConfiguration(SECTION)
+    .get<boolean>('extract.mergeAdjacentLineComments', true);
+}
+
+export function getHoverContentMode(): HoverDisplayMode {
+  return normalizeHoverDisplayMode(
+    vscode.workspace.getConfiguration(SECTION).get<unknown>('hover.contentMode', 'replace'),
+  );
 }
 
 export async function updateMarkdownDefaultViewMode(mode: MarkdownViewMode): Promise<void> {
@@ -299,4 +350,45 @@ export function getMaxFileSizeBytes(): number {
 
 export function getLogLevel(): LogLevel {
   return vscode.workspace.getConfiguration(SECTION).get<LogLevel>('logging.level', 'info');
+}
+
+export function getHoverTranslateComments(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('hover.translateComments', true);
+}
+
+export async function updateHoverTranslateComments(enabled: boolean): Promise<void> {
+  await updateSetting('hover.translateComments', enabled);
+}
+
+export function getHoverTranslateStrings(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('hover.translateStrings', true);
+}
+
+export async function updateHoverTranslateStrings(enabled: boolean): Promise<void> {
+  await updateSetting('hover.translateStrings', enabled);
+}
+
+export function getHoverTranslateDiagnostics(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('hover.translateDiagnostics', true);
+}
+
+export async function updateHoverTranslateDiagnostics(enabled: boolean): Promise<void> {
+  await updateSetting('hover.translateDiagnostics', enabled);
+}
+
+export function getGlossaryEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('glossary.enabled', true);
+}
+
+export async function updateGlossaryEnabled(enabled: boolean): Promise<void> {
+  await updateSetting('glossary.enabled', enabled);
+}
+
+export function getNetworkProxy(): string {
+  const val = vscode.workspace.getConfiguration(SECTION).get<string | null>('network.proxy', null);
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+export async function updateNetworkProxy(proxy: string | null): Promise<void> {
+  await updateSetting('network.proxy', proxy && proxy.trim().length > 0 ? proxy.trim() : null);
 }
