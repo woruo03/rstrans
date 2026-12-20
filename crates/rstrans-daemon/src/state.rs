@@ -167,6 +167,8 @@ impl DocQueue {
     async fn next_work(&self) -> Option<PoppedDocWork> {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut inner = self.inner.lock().expect("doc queue lock poisoned");
                 if let Some(work) = pop_next_segment_item(&mut inner.segments) {

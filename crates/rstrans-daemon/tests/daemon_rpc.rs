@@ -482,6 +482,30 @@ fn read_until_error_or_id(client: &mut DaemonClient, target_id: Option<i64>) -> 
     }
 }
 
+fn read_responses_by_ids(
+    client: &mut DaemonClient,
+    target_ids: &[i64],
+) -> std::collections::HashMap<i64, Value> {
+    let mut pending: std::collections::HashSet<i64> = target_ids.iter().copied().collect();
+    let mut responses = std::collections::HashMap::with_capacity(target_ids.len());
+    let mut buf = String::new();
+    while !pending.is_empty() {
+        buf.clear();
+        let n = client.stdout.read_line(&mut buf).expect("read stdout line");
+        assert!(n > 0, "daemon closed stdout before responding");
+        let parsed: Value = serde_json::from_str(buf.trim()).expect("valid NDJSON line");
+        if parsed.get("method").is_some() && parsed.get("id").is_none() {
+            continue;
+        }
+        if let Some(id) = parsed.get("id").and_then(Value::as_i64)
+            && pending.remove(&id)
+        {
+            responses.insert(id, parsed);
+        }
+    }
+    responses
+}
+
 fn spawn_slow_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use std::io::Read as _;
     use std::net::TcpListener;
@@ -771,8 +795,9 @@ fn daemon_version_mismatch_and_concurrent_config_updates() {
         }
     });
     send_raw_bytes(&mut client, format!("{c1}\n{c2}\n").as_bytes());
-    let r1 = read_until_error_or_id(&mut client, Some(2001));
-    let r2 = read_until_error_or_id(&mut client, Some(2002));
+    let responses = read_responses_by_ids(&mut client, &[2001, 2002]);
+    let r1 = &responses[&2001];
+    let r2 = &responses[&2002];
     assert!(r1.get("error").is_none(), "concurrent config 1 ok: {r1}");
     assert!(r2.get("error").is_none(), "concurrent config 2 ok: {r2}");
 
