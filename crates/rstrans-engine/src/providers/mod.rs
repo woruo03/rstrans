@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::circuit::parse_retry_after;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
+use crate::store::update_len_prefixed;
 
 /// Boxed `Send` future returned by [`TranslationProvider::translate_batch`].
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -135,10 +136,7 @@ fn build_http_client_inner(
         .map_err(|err| EngineError::Config(format!("failed to build HTTP client: {err}")))
 }
 
-/// Return whether `url` points at a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
-///
-/// Uses full RFC 3986 parsing via `reqwest::Url` so userinfo-spoofing URLs such as
-/// `http://127.0.0.1:8080@evil.com/v1` are strictly rejected.
+/// Return whether `url` targets a `bing.com` host (or subdomain of `bing.com`).
 pub(crate) fn is_bing_web_host(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -149,6 +147,10 @@ pub(crate) fn is_bing_web_host(url: &str) -> bool {
     host.eq_ignore_ascii_case("bing.com") || host.to_ascii_lowercase().ends_with(".bing.com")
 }
 
+/// Return whether `url` points at a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+///
+/// Uses full RFC 3986 parsing via `reqwest::Url` so userinfo-spoofing URLs such as
+/// `http://127.0.0.1:8080@evil.com/v1` are strictly rejected.
 pub(crate) fn is_localhost_url(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -274,10 +276,27 @@ pub fn provider_config_fingerprint(cfg: &ProviderConfig, network: &NetworkConfig
     hasher.finalize().to_hex().to_string()
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
+/// Encode a single `application/x-www-form-urlencoded` component into `out`.
+pub(crate) fn push_form_component(out: &mut String, input: &str) {
+    use std::fmt::Write as _;
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(char::from(b));
+            }
+            b' ' => out.push('+'),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+}
+
+/// Return `input` encoded as an `application/x-www-form-urlencoded` component.
+pub(crate) fn encode_form_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_form_component(&mut out, input);
+    out
 }
 
 /// Resolve optional API key from `cfg.api_key` or the environment variable in `cfg.api_key_env`.

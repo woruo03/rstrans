@@ -126,7 +126,7 @@ struct Inner {
     l1: Mutex<L1State>,
     worker_tx: mpsc::Sender<WorkerCommand>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
-    shutdown_done: OnceCell<()>,
+    shutdown_done: OnceCell<Option<String>>,
     closed: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -191,29 +191,6 @@ impl TranslationCache {
 
     /// Look up a single key in L1 and then L2, promoting L2 hits into L1 and enforcing TTL.
     pub async fn get(&self, key: &CacheKey) -> Result<Option<String>, CacheError> {
-        self.ensure_open()?;
-        let now_secs = self.inner.clock.now_secs();
-        let digest = key.digest();
-
-        // Fast path: avoid Vec allocations on L1 hit or disabled cache.
-        {
-            let mut l1 = self.lock_l1()?;
-            if !l1.config.enabled {
-                return Ok(None);
-            }
-            let ttl_days = l1.config.ttl_days;
-            if let Some(entry) = l1.cache.get(&digest) {
-                if is_expired(entry.created_at, now_secs, ttl_days) {
-                    let _ = l1.cache.pop(&digest);
-                } else {
-                    let translated = entry.translated.clone();
-                    drop(l1);
-                    self.inner.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Some(translated));
-                }
-            }
-        }
-
         let mut results = self.get_batch(std::slice::from_ref(key)).await?;
         Ok(results.pop().flatten())
     }
@@ -479,10 +456,11 @@ impl TranslationCache {
 
     /// Flush the WAL checkpoint, stop the SQLite worker thread, and join it cleanly.
     ///
-    /// Concurrent callers all wait until the checkpoint and worker join complete.
+    /// Concurrent and subsequent callers all wait until shutdown finishes and observe
+    /// the same failure if checkpointing or worker join fails.
     pub async fn shutdown(&self) -> Result<(), CacheError> {
         let mut first_err: Option<CacheError> = None;
-        let () = self
+        let stored_err = self
             .inner
             .shutdown_done
             .get_or_init(|| async {
@@ -517,11 +495,14 @@ impl TranslationCache {
                         first_err = Some(CacheError::WorkerPanicked);
                     }
                 }
+                first_err.as_ref().map(ToString::to_string)
             })
             .await;
 
         if let Some(err) = first_err {
             Err(err)
+        } else if let Some(msg) = stored_err {
+            Err(CacheError::ShutdownFailed(msg.clone()))
         } else {
             Ok(())
         }
@@ -906,8 +887,8 @@ mod tests {
         cache.put(&key("a"), "A").await.unwrap();
         clock.advance(10);
         cache.put(&key("b"), "B").await.unwrap();
-        clock.advance(10);
-        // Touch "a" on L2 so "b" is now least recently accessed.
+        clock.advance(60);
+        // Touch "a" on L2 past LAST_ACCESSED_TOUCH_INTERVAL_SECS so "b" is least recently accessed.
         assert_eq!(
             cache.get(&key("a")).await.unwrap().as_deref(),
             Some("A"),
@@ -1345,6 +1326,64 @@ mod tests {
                 Err(CacheError::WorkerClosed)
             ),
             "operations after shutdown return WorkerClosed"
+        );
+    }
+
+    #[tokio::test]
+    async fn l2_touch_is_throttled_within_interval() {
+        let clock = Arc::new(MockClock::new(1_000));
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 0,
+            max_disk_entries: 2,
+            ttl_days: 30,
+        };
+        let clock_dyn: Arc<dyn Clock> = Arc::<MockClock>::clone(&clock);
+        let cache =
+            TranslationCache::open_with_clock(CacheBackend::InMemory, cfg, clock_dyn).unwrap();
+
+        cache.put(&key("a"), "A").await.unwrap();
+        clock.advance(10);
+        cache.put(&key("b"), "B").await.unwrap();
+        clock.advance(20);
+        // Within 60s of "a"'s write (30s < 60s), L2 read must NOT rewrite last_accessed.
+        assert_eq!(
+            cache.get(&key("a")).await.unwrap().as_deref(),
+            Some("A"),
+            "expected L2 hit for a"
+        );
+        clock.advance(10);
+        cache.put(&key("c"), "C").await.unwrap();
+
+        assert_eq!(
+            cache.get(&key("a")).await.unwrap(),
+            None,
+            "a should remain oldest and be evicted when touch was throttled"
+        );
+        assert_eq!(
+            cache.get(&key("b")).await.unwrap().as_deref(),
+            Some("B"),
+            "b should remain in L2"
+        );
+
+        cache.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_propagates_error_to_subsequent_callers() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
+        let _ = cache
+            .inner
+            .shutdown_done
+            .set(Some("checkpoint failed".to_owned()));
+
+        let err = cache
+            .shutdown()
+            .await
+            .expect_err("subsequent shutdown must report stored failure");
+        assert!(
+            matches!(err, CacheError::ShutdownFailed(ref msg) if msg.contains("checkpoint failed")),
+            "expected ShutdownFailed with message, got {err:?}"
         );
     }
 

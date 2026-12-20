@@ -28,6 +28,7 @@ enum HashBoundary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DoubleQuoteMode {
     Backslash,
+    BacktickEscape,
     Disabled,
 }
 
@@ -35,6 +36,27 @@ enum DoubleQuoteMode {
 enum NewlineBehavior {
     TerminateOnNewline,
     AllowMultiline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeStyle {
+    Backslash,
+    Backtick,
+    Doubled,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TripleQuoteConfig {
+    double: Option<EscapeStyle>,
+    single: Option<EscapeStyle>,
+}
+
+impl TripleQuoteConfig {
+    const DISABLED: Self = Self {
+        double: None,
+        single: None,
+    };
 }
 
 #[derive(Debug, Clone)]
@@ -45,18 +67,12 @@ struct LexerProfile {
     double_quote: DoubleQuoteMode,
     single_quote: SingleQuoteMode,
     backtick_strings: BacktickMode,
-    triple_quotes: TripleQuoteMode,
+    triple_quotes: TripleQuoteConfig,
     hash_boundary: HashBoundary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BacktickMode {
-    Enabled,
-    Disabled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TripleQuoteMode {
     Enabled,
     Disabled,
 }
@@ -73,7 +89,7 @@ impl LexerProfile {
         double_quote: DoubleQuoteMode,
         single_quote: SingleQuoteMode,
         backtick_strings: BacktickMode,
-        triple_quotes: TripleQuoteMode,
+        triple_quotes: TripleQuoteConfig,
         hash_boundary: HashBoundary,
     ) -> Self {
         Self {
@@ -105,7 +121,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Disabled,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "css" => Self::preset(
@@ -115,7 +131,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "yaml" | "yml" => Self::preset(
@@ -125,7 +141,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Doubled,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::LineStartOrSpace,
             ),
             "toml" => Self::preset(
@@ -135,7 +151,10 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Literal,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Enabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::Backslash),
+                    single: Some(EscapeStyle::None),
+                },
                 HashBoundary::LineStartOrSpace,
             ),
             "ini" | "properties" => Self::preset(
@@ -145,7 +164,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::LineStartOrSpace,
             ),
             _ => return None,
@@ -162,25 +181,61 @@ impl LexerProfile {
 
     fn hash_or_paren_profile(id: &str) -> Option<Self> {
         let profile = match id {
-            "elixir" | "ex" | "julia" => Self::preset(
+            "elixir" | "ex" => Self::preset(
                 &["#"],
                 &[],
                 NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Enabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::Backslash),
+                    single: Some(EscapeStyle::Backslash),
+                },
+                HashBoundary::Any,
+            ),
+            "julia" => Self::preset(
+                &["#"],
+                &[],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Enabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::Backslash),
+                    single: None,
+                },
+                HashBoundary::Any,
+            ),
+            "powershell" | "ps1" => Self::preset(
+                &["#"],
+                &[("<#", "#>")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::BacktickEscape,
+                SingleQuoteMode::Doubled,
+                BacktickMode::Disabled,
+                TripleQuoteConfig::DISABLED,
+                HashBoundary::Any,
+            ),
+            "terraform" | "hcl" => Self::preset(
+                &["#", "//"],
+                &[("/*", "*/")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Disabled,
+                BacktickMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "ruby" | "rb" | "perl" | "pl" | "r" | "makefile" | "dockerfile" | "cmake" | "nix"
-            | "terraform" | "hcl" | "graphql" | "powershell" | "ps1" => Self::preset(
+            | "graphql" => Self::preset(
                 &["#"],
                 &[],
                 NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "lisp" | "scheme" | "elisp" => Self::preset(
@@ -190,17 +245,17 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "clojure" | "clj" | "asm" | "nasm" => Self::preset(
                 &[";;", ";"],
-                &[("#|", "|#")],
+                &[],
                 NestedBlockMode::Disabled,
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "latex" | "tex" | "matlab" | "erlang" | "prolog" => Self::preset(
@@ -210,7 +265,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Disabled,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             _ => return None,
@@ -227,7 +282,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Doubled,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "lua" => Self::preset(
@@ -237,7 +292,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "haskell" | "hs" | "elm" => Self::preset(
@@ -247,7 +302,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Disabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
             "php" => Self::preset(
@@ -257,21 +312,48 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
-            "csharp" | "cs" | "kotlin" | "kt" | "swift" | "dart" | "scala" | "groovy" => {
-                Self::preset(
-                    &["///", "//!", "//"],
-                    &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
-                    NestedBlockMode::Disabled,
-                    DoubleQuoteMode::Backslash,
-                    SingleQuoteMode::Backslash,
-                    BacktickMode::Disabled,
-                    TripleQuoteMode::Enabled,
-                    HashBoundary::Any,
-                )
-            }
+            "csharp" | "cs" | "kotlin" | "kt" | "scala" => Self::preset(
+                &["///", "//!", "//"],
+                &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Disabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::None),
+                    single: None,
+                },
+                HashBoundary::Any,
+            ),
+            "swift" => Self::preset(
+                &["///", "//!", "//"],
+                &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+                NestedBlockMode::Enabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Disabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::Backslash),
+                    single: None,
+                },
+                HashBoundary::Any,
+            ),
+            "dart" | "groovy" => Self::preset(
+                &["///", "//!", "//"],
+                &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
+                NestedBlockMode::Disabled,
+                DoubleQuoteMode::Backslash,
+                SingleQuoteMode::Backslash,
+                BacktickMode::Disabled,
+                TripleQuoteConfig {
+                    double: Some(EscapeStyle::Backslash),
+                    single: Some(EscapeStyle::Backslash),
+                },
+                HashBoundary::Any,
+            ),
             // C-style default (scss, less, jsonc, etc.)
             _ => Self::preset(
                 &["///", "//!", "//"],
@@ -280,7 +362,7 @@ impl LexerProfile {
                 DoubleQuoteMode::Backslash,
                 SingleQuoteMode::Backslash,
                 BacktickMode::Enabled,
-                TripleQuoteMode::Disabled,
+                TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
         }
@@ -303,23 +385,17 @@ pub fn extract_with_fallback(
 
     while pos < len {
         // 1. Triple-quoted strings before single/double quotes.
-        if profile.triple_quotes == TripleQuoteMode::Enabled
-            && let Some(end) = scan_triple_quote(text, pos, "\"\"\"", EscapeStyle::Backslash)
-                .or_else(|| {
-                    (profile.single_quote != SingleQuoteMode::Disabled)
-                        .then(|| {
-                            let escape = match profile.single_quote {
-                                SingleQuoteMode::Literal => EscapeStyle::None,
-                                SingleQuoteMode::Doubled => EscapeStyle::Doubled,
-                                SingleQuoteMode::Backslash | SingleQuoteMode::Disabled => {
-                                    EscapeStyle::Backslash
-                                }
-                            };
-                            scan_triple_quote(text, pos, "'''", escape)
-                        })
-                        .flatten()
-                })
-        {
+        let triple_end = profile
+            .triple_quotes
+            .double
+            .and_then(|esc| scan_triple_quote(text, pos, "\"\"\"", esc))
+            .or_else(|| {
+                profile
+                    .triple_quotes
+                    .single
+                    .and_then(|esc| scan_triple_quote(text, pos, "'''", esc))
+            });
+        if let Some(end) = triple_end {
             push_string(&mut strings, pos..end, text, line_index);
             pos = end;
             continue;
@@ -385,13 +461,6 @@ pub fn extract_with_fallback(
     ExtractedSpans { comments, strings }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EscapeStyle {
-    Backslash,
-    Doubled,
-    None,
-}
-
 fn scan_block_comment_end(
     text: &str,
     start: usize,
@@ -437,13 +506,31 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str, escape: EscapeStyle)
     let bytes = text.as_bytes();
     let mut pos = body_start;
     while pos < bytes.len() {
-        if escape == EscapeStyle::Backslash && bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-            pos = if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
-                pos + 3
-            } else {
-                next_char_boundary(text, pos + 1)
-            };
-            continue;
+        match escape {
+            EscapeStyle::Backslash if bytes[pos] == b'\\' && pos + 1 < bytes.len() => {
+                pos = if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
+                    pos + 3
+                } else {
+                    next_char_boundary(text, pos + 1)
+                };
+                continue;
+            }
+            EscapeStyle::Backtick if bytes[pos] == b'`' && pos + 1 < bytes.len() => {
+                pos = if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
+                    pos + 3
+                } else {
+                    next_char_boundary(text, pos + 1)
+                };
+                continue;
+            }
+            EscapeStyle::Doubled
+                if text[pos..].starts_with(delim)
+                    && text[pos + delim.len()..].starts_with(delim) =>
+            {
+                pos += delim.len() * 2;
+                continue;
+            }
+            _ => {}
         }
         if text[pos..].starts_with(delim) {
             return Some(pos + delim.len());
@@ -456,11 +543,15 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str, escape: EscapeStyle)
 fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<usize> {
     let ch = bytes[pos];
     if ch == b'"' && profile.double_quote != DoubleQuoteMode::Disabled {
+        let escape = match profile.double_quote {
+            DoubleQuoteMode::BacktickEscape => EscapeStyle::Backtick,
+            DoubleQuoteMode::Backslash | DoubleQuoteMode::Disabled => EscapeStyle::Backslash,
+        };
         return scan_delimited_string(
             bytes,
             pos,
             b'"',
-            EscapeStyle::Backslash,
+            escape,
             NewlineBehavior::TerminateOnNewline,
         );
     }
@@ -505,6 +596,14 @@ fn scan_delimited_string(
         }
         match escape {
             EscapeStyle::Backslash if b == b'\\' => {
+                if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
+                    pos += 3;
+                } else {
+                    pos = (pos + 2).min(bytes.len());
+                }
+                continue;
+            }
+            EscapeStyle::Backtick if b == b'`' => {
                 if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
                     pos += 3;
                 } else {
@@ -783,5 +882,45 @@ mod tests {
             },
             "banner //// classified as plain //"
         );
+    }
+
+    #[test]
+    fn handles_raw_triple_quotes_powershell_terraform_and_clojure() {
+        // C# / Kotlin raw triple-quoted string ending with backslash.
+        let cs = "var p = \"\"\"C:\\dir\\\"\"\";\nvar note = \"// fake\";\n// real\n";
+        let cs_idx = LineIndex::new(cs);
+        let cs_out = extract_with_fallback("csharp", cs, &cs_idx);
+        assert_eq!(
+            cs_out.comments.len(),
+            1,
+            "only real C# comment: {:?}",
+            cs_out.comments
+        );
+        assert_eq!(cs_out.comments[0].text, "// real", "exact C# comment");
+
+        // PowerShell block comment <# #>, backtick escape in double quotes, doubled single quotes.
+        let ps = "<# block\ncomment #>\n$s = \"say `\"hi`\" # not comment\"\n$q = 'it''s # fine'\n# real ps\n";
+        let ps_idx = LineIndex::new(ps);
+        let ps_out = extract_with_fallback("powershell", ps, &ps_idx);
+        assert_eq!(
+            ps_out.comments.len(),
+            2,
+            "ps block + line comment: {:?}",
+            ps_out.comments
+        );
+        assert_eq!(ps_out.comments[1].text, "# real ps", "ps line comment");
+
+        // Terraform/HCL supports #, //, and /* */.
+        let tf = "# hash\n// slash\n/* block */\n";
+        let tf_idx = LineIndex::new(tf);
+        let tf_out = extract_with_fallback("terraform", tf, &tf_idx);
+        assert_eq!(tf_out.comments.len(), 3, "terraform supports #, //, /* */");
+
+        // Clojure does not have #| |# block comments.
+        let clj = "(def a #|not-block)\n;; real\n";
+        let clj_idx = LineIndex::new(clj);
+        let clj_out = extract_with_fallback("clojure", clj, &clj_idx);
+        assert_eq!(clj_out.comments.len(), 1, "clojure ignores #| |#");
+        assert_eq!(clj_out.comments[0].text, ";; real", "clojure line comment");
     }
 }

@@ -31,17 +31,18 @@ pub struct StoreKey {
 
 impl StoreKey {
     /// Compute a deterministic length-prefixed BLAKE3 hex key for flat key-value caches.
+    #[cfg(feature = "test-util")]
     pub fn blake3_hex(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         update_len_prefixed(&mut hasher, self.provider_id.as_bytes());
         update_len_prefixed(&mut hasher, self.provider_fingerprint.as_bytes());
         update_len_prefixed(
             &mut hasher,
-            self.source_lang.trim().to_ascii_lowercase().as_bytes(),
+            normalize_lang_tag(&self.source_lang).as_bytes(),
         );
         update_len_prefixed(
             &mut hasher,
-            self.target_lang.trim().to_ascii_lowercase().as_bytes(),
+            normalize_lang_tag(&self.target_lang).as_bytes(),
         );
         update_len_prefixed(&mut hasher, self.glossary_hash.as_bytes());
         update_len_prefixed(&mut hasher, self.mode.as_str().as_bytes());
@@ -50,10 +51,16 @@ impl StoreKey {
     }
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+/// Feed a length-prefixed byte slice into a BLAKE3 hasher to prevent boundary collisions.
+pub(crate) fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(&len.to_le_bytes());
     hasher.update(bytes);
+}
+
+/// Normalize a BCP-47 language tag for cache/dedup key equivalence (`zh_CN` == `zh-cn`).
+pub(crate) fn normalize_lang_tag(lang: &str) -> String {
+    lang.trim().replace('_', "-").to_ascii_lowercase()
 }
 
 /// Entry persisted into a [`TranslationStore`].

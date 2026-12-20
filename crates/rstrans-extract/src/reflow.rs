@@ -133,7 +133,7 @@ fn tokenize(text: &str) -> Vec<(TokenKind, &str)> {
         } else {
             let cluster_end = next_cluster_end(text, pos, ch);
             let cluster = &text[pos..cluster_end];
-            if cluster.width() >= 2 || cluster_end > pos + ch.len_utf8() {
+            if cluster.width() >= 2 {
                 tokens.push((TokenKind::WideChar, cluster));
                 pos = cluster_end;
             } else {
@@ -144,7 +144,7 @@ fn tokenize(text: &str) -> Vec<(TokenKind, &str)> {
                     }
                     let next_end = next_cluster_end(text, end, next_ch);
                     let next_cluster = &text[end..next_end];
-                    if next_cluster.width() >= 2 || next_end > end + next_ch.len_utf8() {
+                    if next_cluster.width() >= 2 {
                         break;
                     }
                     end = next_end;
@@ -207,20 +207,24 @@ fn wrap_paragraph(paragraph: &str, max_width: usize) -> Vec<String> {
                     current_width = tok_w;
                     pending_space = false;
                 } else {
-                    // Single word exceeds max_width: split by char so no content is lost.
+                    // Single word exceeds max_width: split by grapheme cluster so combining marks stay attached.
                     if !current.is_empty() {
                         lines.push(std::mem::take(&mut current));
                         current_width = 0;
                     }
                     pending_space = false;
-                    for ch in token.chars() {
-                        let cw = ch.width().unwrap_or(0);
+                    let mut pos = 0_usize;
+                    while let Some(ch) = token[pos..].chars().next() {
+                        let end = next_cluster_end(token, pos, ch);
+                        let cluster = &token[pos..end];
+                        let cw = cluster.width();
                         if !current.is_empty() && current_width + cw > max_width {
                             lines.push(std::mem::take(&mut current));
                             current_width = 0;
                         }
-                        current.push(ch);
+                        current.push_str(cluster);
                         current_width += cw;
+                        pos = end;
                     }
                 }
             }
@@ -487,5 +491,33 @@ mod tests {
             "third tag on line 5"
         );
         assert_eq!(rendered[6].text, "", "closing */ stays empty");
+    }
+
+    #[test]
+    fn keeps_combining_diacritic_clusters_inside_latin_words() {
+        let tokens = tokenize("visit cafe\u{0301}s now");
+        assert_eq!(
+            tokens,
+            vec![
+                (TokenKind::Word, "visit"),
+                (TokenKind::Space, " "),
+                (TokenKind::Word, "cafe\u{0301}s"),
+                (TokenKind::Space, " "),
+                (TokenKind::Word, "now"),
+            ],
+            "combining accent cluster must stay attached inside Latin word"
+        );
+        let wrapped = wrap_paragraph("visit cafe\u{0301}s now", 8);
+        assert_eq!(
+            wrapped,
+            vec!["visit", "cafe\u{0301}s", "now"],
+            "word with combining mark must wrap as one unit"
+        );
+        let overflow = wrap_paragraph("abcde\u{0301}fg", 5);
+        assert_eq!(
+            overflow,
+            vec!["abcde\u{0301}", "fg"],
+            "overflowing word must not split combining mark from its base letter"
+        );
     }
 }

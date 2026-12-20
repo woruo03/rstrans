@@ -17,11 +17,9 @@ export const RpcMethods = {
   TRANSLATE_VAR_NAME: 'translate/varName',
   TRANSLATE_TEXT: 'translate/text',
   MARKDOWN_RENDER: 'markdown/render',
-  CACHE_STATS: 'cache/stats',
   CACHE_CLEAR: 'cache/clear',
   HISTORY_LIST: 'history/list',
   HISTORY_CLEAR: 'history/clear',
-  PROVIDER_STATUS: 'provider/status',
   PROVIDER_RESET_BREAKERS: 'provider/resetBreakers',
   PROVIDER_TEST: 'provider/test',
 
@@ -379,15 +377,6 @@ export interface MarkdownRenderResponse {
   viewMode: MarkdownViewMode;
   cacheHits: number;
   networkTranslated: number;
-}
-
-export interface CacheStatsResponse {
-  memoryEntries: number;
-  diskEntries: number;
-  hits: number;
-  misses: number;
-  historyEntries: number;
-  dbSizeBytes: number;
 }
 
 export interface HistoryListRequest {

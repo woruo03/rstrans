@@ -5,7 +5,7 @@ use rstrans_engine::error::EngineError;
 use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
 
 /// Convert an engine [`StoreKey`] into a cache [`CacheKey`], isolated per provider fingerprint, mode, and glossary.
-pub(crate) fn to_cache_key(key: &StoreKey) -> CacheKey {
+fn to_cache_key(key: &StoreKey) -> CacheKey {
     CacheKey::new(
         &key.provider_id,
         &key.source_lang,

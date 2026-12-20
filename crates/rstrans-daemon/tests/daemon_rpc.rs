@@ -810,3 +810,178 @@ fn daemon_exits_promptly_on_stdout_broken_pipe() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn daemon_doc_sync_burst_coalesces_without_dropping_close() {
+    let mut client = DaemonClient::spawn("doc-burst");
+    let uri = "file:///burst.rs";
+    for version in 1..=320_i32 {
+        client.send_notification(
+            "doc/sync",
+            &json!({
+                "uri": uri,
+                "version": version,
+                "languageId": "rust",
+                "text": format!("// version {version}\nfn main() {{}}\n"),
+            }),
+        );
+    }
+    let hover = client.request(
+        "translate/viewport",
+        &json!({
+            "uri": uri,
+            "version": 320,
+            "visibleRanges": [{ "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } }]
+        }),
+    );
+    assert!(
+        hover.get("error").is_none(),
+        "latest doc/sync in burst must not be dropped: {hover}"
+    );
+
+    client.send_notification("doc/close", &json!({ "uri": uri }));
+    let after_close = client.request(
+        "translate/viewport",
+        &json!({
+            "uri": uri,
+            "version": 320,
+            "visibleRanges": [{ "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } }]
+        }),
+    );
+    assert_eq!(
+        after_close["error"]["code"], -32001,
+        "doc/close after burst must not be dropped: {after_close}"
+    );
+    let _ = client.request("system/shutdown", &json!({}));
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+}
+
+fn spawn_sequence_mock_server(
+    responses: Vec<(u16, String)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("mock addr");
+    let handle = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let reason = if status == 200 {
+                "OK"
+            } else {
+                "Too Many Requests"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+#[test]
+fn daemon_cooling_viewport_returns_partial_cache_without_double_counting() {
+    let (base_url, server) = spawn_sequence_mock_server(vec![
+        (
+            200,
+            r#"{"choices":[{"message":{"content":"{\"translations\":[\"已缓存\"]}"}}]}"#.to_owned(),
+        ),
+        (429, r#"{"error":"rate limited"}"#.to_owned()),
+    ]);
+    let mut client = DaemonClient::spawn("cooling-viewport");
+    let ws_root = client.temp_dir.to_string_lossy().to_string();
+    let cfg = client.request(
+        "config/update",
+        &json!({
+            "workspaceRoots": [ws_root],
+            "config": {
+                "providers": [{
+                    "id": "mock-oa",
+                    "type": "openaiCompatible",
+                    "enabled": true,
+                    "baseUrl": base_url,
+                    "model": "test-model",
+                    "apiKey": "sk-test"
+                }],
+                "languages": {
+                    "source": "auto",
+                    "target": "zh-CN",
+                    "secondary": "en",
+                    "skipIfTargetLang": true
+                }
+            }
+        }),
+    );
+    assert!(cfg.get("error").is_none(), "config/update ok: {cfg}");
+
+    let uri = "file:///cooldown.rs";
+    client.send_notification(
+        "doc/sync",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "languageId": "rust",
+            "text": "// cached comment\nfn a() {}\n// uncached comment\nfn b() {}\n",
+        }),
+    );
+    let warm = client.request(
+        "translate/viewport",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "visibleRanges": [{ "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } }],
+            "bufferLines": 0
+        }),
+    );
+    assert!(warm.get("error").is_none(), "warm viewport ok: {warm}");
+    assert_eq!(
+        warm["result"]["networkTranslated"], 1,
+        "warm viewport must translate cached comment via mock server: {warm}"
+    );
+
+    let stats_before = client.request("cache/stats", &json!({}));
+    let hits_before = stats_before["result"]["hits"].as_u64().unwrap_or(0);
+
+    // Second viewport hits cached comment (line 0) and misses uncached (line 2 -> 429).
+    let cooled = client.request(
+        "translate/viewport",
+        &json!({
+            "uri": uri,
+            "version": 1,
+            "visibleRanges": [{ "start": { "line": 0, "character": 0 }, "end": { "line": 3, "character": 0 } }],
+            "bufferLines": 0
+        }),
+    );
+    assert_eq!(
+        cooled["result"]["allProvidersCooling"], true,
+        "viewport must report cooling: {cooled}"
+    );
+    assert_eq!(
+        cooled["result"]["cacheHits"], 1,
+        "cached comment must still be returned: {cooled}"
+    );
+    assert_eq!(
+        cooled["result"]["comments"][0]["fullTranslation"], "已缓存",
+        "cached translation text preserved: {cooled}"
+    );
+
+    let stats_after = client.request("cache/stats", &json!({}));
+    let hits_after = stats_after["result"]["hits"].as_u64().unwrap_or(0);
+    assert_eq!(
+        hits_after - hits_before,
+        1,
+        "cache hits must increment by 1 (no double lookup during cooldown)"
+    );
+
+    let _ = client.request("system/shutdown", &json!({}));
+    assert_eq!(client.wait_exit_code(), Some(0), "daemon exits 0");
+    let _ = server.join();
+}

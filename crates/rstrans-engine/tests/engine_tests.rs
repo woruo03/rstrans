@@ -2676,3 +2676,333 @@ fn test_glossary_regex_boundaries_and_precedence() {
         "match_terms should return matched overrides ordered longest-first"
     );
 }
+
+#[tokio::test]
+async fn test_bing_web_status_400_and_403_do_not_refresh_or_misclassify() {
+    let srv = MockServer::start().await;
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_clone = Arc::clone(&auth_hits);
+
+    Mock::given(method("GET"))
+        .and(path("/translator"))
+        .respond_with(move |_req: &wiremock::Request| {
+            auth_hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(
+                    r#"<html><script>var _G={IG:"IG1"};var params_AbusePreventionHelper = [1700000000000,"tok1",3600000];</script><div data-iid="translator.5023"></div></html>"#,
+                )
+        })
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/ttranslatev3"))
+        .respond_with(|req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("bad-request") {
+                ResponseTemplate::new(200).set_body_json(json!({"statusCode": 400}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"statusCode": 403}))
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let provider = rstrans_engine::providers::bing::BingProvider::with_web_url(
+        "bing".to_owned(),
+        format!("{}/translator", srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("build bing provider");
+
+    let err400 = provider
+        .translate_batch(
+            &["bad-request".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("statusCode 400 must fail");
+    assert!(
+        matches!(err400, EngineError::HttpStatus { status: 400, .. }),
+        "expected HttpStatus(400), got {err400:?}"
+    );
+    assert!(
+        err400.trips_circuit().is_none(),
+        "statusCode 400 must not trip circuit breaker"
+    );
+
+    let err403 = provider
+        .translate_batch(
+            &["forbidden".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("statusCode 403 must fail");
+    assert!(
+        matches!(err403, EngineError::QuotaForbidden403),
+        "expected QuotaForbidden403, got {err403:?}"
+    );
+    assert_eq!(
+        auth_hits.load(Ordering::SeqCst),
+        1,
+        "neither 400 nor 403 should refetch /translator"
+    );
+}
+
+#[tokio::test]
+async fn test_openai_reasoning_model_and_400_minimal_fallback() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|req: &wiremock::Request| {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).expect("valid request JSON");
+            if payload["model"] == "o3-mini" {
+                assert!(
+                    payload.get("temperature").is_none()
+                        && payload.get("response_format").is_none(),
+                    "reasoning model must omit temperature and response_format: {payload}"
+                );
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": r#"{"translations":["你好"]}"#}}]
+                }))
+            } else if payload.get("response_format").is_some() {
+                ResponseTemplate::new(400).set_body_string("unsupported parameter: response_format")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": r#"{"translations":["世界"]}"#}}]
+                }))
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let reasoning_cfg = ProviderConfig {
+        id: "r1".to_owned(),
+        r#type: ProviderType::OpenaiCompatible,
+        enabled: true,
+        mirror: None,
+        base_url: Some(format!("{}/v1", srv.uri())),
+        model: Some("o3-mini".to_owned()),
+        api_key: Some("sk-test".to_owned()),
+        api_key_secret: None,
+        api_key_env: None,
+        timeout_ms: None,
+        rate_limit: None,
+        batch: None,
+    };
+    let reasoning =
+        rstrans_engine::providers::openai::OpenAiProvider::from_config(&reasoning_cfg, None, 5_000)
+            .expect("build reasoning provider");
+    let res1 = reasoning
+        .translate_batch(
+            &["Hello".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reasoning model succeeds");
+    assert_eq!(res1, vec!["你好"], "reasoning translation mismatch");
+
+    let mut fallback_cfg = reasoning_cfg;
+    fallback_cfg.model = Some("custom-model".to_owned());
+    let fallback =
+        rstrans_engine::providers::openai::OpenAiProvider::from_config(&fallback_cfg, None, 5_000)
+            .expect("build fallback provider");
+    let res2 = fallback
+        .translate_batch(
+            &["World".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("400 param rejection retries minimal payload");
+    assert_eq!(res2, vec!["世界"], "fallback translation mismatch");
+}
+
+#[tokio::test]
+async fn test_store_key_normalizes_bcp47_underscore_and_case() {
+    let k1 = StoreKey {
+        provider_id: "g".to_owned(),
+        provider_fingerprint: "fp".to_owned(),
+        text: "hello".to_owned(),
+        source_lang: "en".to_owned(),
+        target_lang: "zh-CN".to_owned(),
+        glossary_hash: "gh".to_owned(),
+        mode: rstrans_engine::TranslateMode::Standard,
+    };
+    let mut k2 = k1.clone();
+    k2.target_lang = " ZH_cn ".to_owned();
+    assert_eq!(
+        k1.blake3_hex(),
+        k2.blake3_hex(),
+        "zh-CN and zh_cn must produce identical StoreKey digests"
+    );
+}
+
+#[tokio::test]
+async fn test_providers_success_closes_open_breaker() {
+    let srv = MockServer::start().await;
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = Arc::clone(&call_count);
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = call_count_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "60")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": r#"{"translations":["你好世界"]}"#}}]
+                }))
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let cfg = RuntimeConfig {
+        providers: vec![ProviderConfig {
+            id: "oa".to_owned(),
+            r#type: ProviderType::OpenaiCompatible,
+            enabled: true,
+            mirror: None,
+            base_url: Some(format!("{}/v1", srv.uri())),
+            model: Some("gpt-4o-mini".to_owned()),
+            api_key: Some("sk-test".to_owned()),
+            api_key_secret: None,
+            api_key_env: None,
+            timeout_ms: None,
+            rate_limit: Some(fast_rl()),
+            batch: None,
+        }],
+        ..RuntimeConfig::default()
+    };
+    let engine = TranslationEngine::new(cfg, Arc::new(NoopStore)).expect("build engine");
+    let _ = engine
+        .test_providers(CancellationToken::new())
+        .await
+        .expect("first probe returns report");
+    assert_eq!(
+        engine.status_snapshot().providers[0].state,
+        CircuitBreakerStateKind::Open,
+        "429 probe must open breaker"
+    );
+
+    let report = engine
+        .test_providers(CancellationToken::new())
+        .await
+        .expect("second probe returns report");
+    assert!(report.results[0].ok, "second probe succeeds");
+    assert_eq!(
+        engine.status_snapshot().providers[0].state,
+        CircuitBreakerStateKind::Closed,
+        "successful provider/test must close open breaker"
+    );
+}
+
+#[tokio::test]
+async fn test_google_fallback_chain_continues_past_at_500_and_preserves_retry_after() {
+    let gtx_srv = MockServer::start().await;
+    let c5_srv = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate_a/single"))
+        .and(query_param("client", "gtx"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "45"))
+        .mount(&gtx_srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/translate_a/single"))
+        .and(query_param("client", "at"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .mount(&gtx_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/translate_a/t"))
+        .and(query_param("client", "dict-chrome-ex"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(["兜底成功"])))
+        .mount(&c5_srv)
+        .await;
+
+    let provider = rstrans_engine::providers::google::GoogleProvider::with_at_and_fallback(
+        "google".to_owned(),
+        &gtx_srv.uri(),
+        Some(&c5_srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("build google provider");
+    let ok = provider
+        .translate_batch(
+            &["hello".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("clients5 fallback must run after at 500");
+    assert_eq!(
+        ok,
+        vec!["兜底成功"],
+        "clients5 fallback translation mismatch"
+    );
+
+    let c5_429_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/translate_a/t"))
+        .and(query_param("client", "dict-chrome-ex"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&c5_429_srv)
+        .await;
+
+    let provider_retry = rstrans_engine::providers::google::GoogleProvider::with_at_and_fallback(
+        "google".to_owned(),
+        &gtx_srv.uri(),
+        Some(&c5_429_srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("build google provider for retry_after");
+    let err = provider_retry
+        .translate_batch(
+            &["hello".to_owned()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("all google fallbacks failed");
+    assert!(
+        matches!(
+            err,
+            EngineError::RateLimited429 {
+                retry_after: Some(d)
+            } if d == Duration::from_secs(45)
+        ),
+        "expected gtx Retry-After(45s) preserved, got {err:?}"
+    );
+}

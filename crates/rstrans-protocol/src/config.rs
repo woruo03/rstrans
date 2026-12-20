@@ -696,9 +696,20 @@ fn validate_circuit_breaker(cb: &CircuitBreakerConfig) -> Result<(), ProtocolErr
             "circuitBreaker.failureThreshold must be >= 1".to_owned(),
         ));
     }
-    if !cb.jitter_ratio.is_finite() || !(0.0..=1.0).contains(&cb.jitter_ratio) {
+    if !cb.jitter_ratio.is_finite() || !(0.0..=0.5).contains(&cb.jitter_ratio) {
         return Err(ProtocolError::InvalidConfig(
-            "circuitBreaker.jitterRatio must be finite and within 0.0..=1.0".to_owned(),
+            "circuitBreaker.jitterRatio must be finite and within 0.0..=0.5".to_owned(),
+        ));
+    }
+    if cb.max_cooldown_secs < cb.base_cooldown_secs {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.maxCooldownSecs must be >= circuitBreaker.baseCooldownSecs".to_owned(),
+        ));
+    }
+    if cb.max_cooldown_secs < cb.captcha_base_cooldown_secs {
+        return Err(ProtocolError::InvalidConfig(
+            "circuitBreaker.maxCooldownSecs must be >= circuitBreaker.captchaBaseCooldownSecs"
+                .to_owned(),
         ));
     }
     Ok(())

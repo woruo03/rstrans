@@ -15,10 +15,6 @@ export class Logger implements vscode.Disposable {
     this.level = level;
   }
 
-  getLevel(): LogLevel {
-    return this.level;
-  }
-
   log(level: LogLevel, target: string, message: string): void {
     if (!shouldLogLevel(this.level, level)) {
       return;

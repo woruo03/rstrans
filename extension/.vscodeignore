@@ -10,5 +10,6 @@ tsconfig.test.json
 esbuild.mjs
 pnpm-lock.yaml
 pnpm-workspace.yaml
+media/icon.svg
 **/*.map
 **/*.ts

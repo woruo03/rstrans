@@ -2,6 +2,10 @@ import * as vscode from 'vscode';
 import { getRawProviders } from './config';
 import { getMessages } from './i18n';
 
+interface SecretPickItem extends vscode.QuickPickItem {
+  isCustom?: boolean;
+}
+
 async function pickSecretName(
   placeHolder: string,
   allowCustom: boolean,
@@ -15,7 +19,7 @@ async function pickSecretName(
   }
 
   const msg = getMessages().secrets;
-  const items: vscode.QuickPickItem[] = Array.from(referenced).map((name) => ({
+  const items: SecretPickItem[] = Array.from(referenced).map((name) => ({
     label: name,
     description: msg.referencedDesc,
   }));
@@ -29,6 +33,7 @@ async function pickSecretName(
       label: msg.customSecretLabel,
       description: msg.customSecretDesc,
       alwaysShow: true,
+      isCustom: true,
     });
   }
 
@@ -45,7 +50,7 @@ async function pickSecretName(
   if (!picked) {
     return undefined;
   }
-  if (picked.label.startsWith('$(add)')) {
+  if (picked.isCustom) {
     return vscode.window.showInputBox({
       prompt: msg.promptSecretName,
       placeHolder: msg.promptSecretPlaceholder,

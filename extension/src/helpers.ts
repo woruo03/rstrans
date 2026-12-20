@@ -70,27 +70,35 @@ export class NdjsonLineBuffer {
 // Provider list pure transforms & sanitization
 // ---------------------------------------------------------------------------
 
+function copyOptionalTrimmedFields(
+  src: {
+    mirror?: unknown;
+    baseUrl?: unknown;
+    model?: unknown;
+    apiKeySecret?: unknown;
+    apiKeyEnv?: unknown;
+  },
+  dst: ProviderConfig,
+): void {
+  const assign = (key: 'mirror' | 'baseUrl' | 'model' | 'apiKeySecret' | 'apiKeyEnv', value: unknown) => {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      dst[key] = value.trim();
+    }
+  };
+  assign('mirror', src.mirror);
+  assign('baseUrl', src.baseUrl);
+  assign('model', src.model);
+  assign('apiKeySecret', src.apiKeySecret);
+  assign('apiKeyEnv', src.apiKeyEnv);
+}
+
 export function cloneProvider(provider: ProviderConfig): ProviderConfig {
   const copy: ProviderConfig = {
     id: provider.id,
     type: provider.type,
     enabled: provider.enabled,
   };
-  if (provider.mirror !== undefined && provider.mirror.trim().length > 0) {
-    copy.mirror = provider.mirror.trim();
-  }
-  if (provider.baseUrl !== undefined && provider.baseUrl.trim().length > 0) {
-    copy.baseUrl = provider.baseUrl.trim();
-  }
-  if (provider.model !== undefined && provider.model.trim().length > 0) {
-    copy.model = provider.model.trim();
-  }
-  if (provider.apiKeySecret !== undefined && provider.apiKeySecret.trim().length > 0) {
-    copy.apiKeySecret = provider.apiKeySecret.trim();
-  }
-  if (provider.apiKeyEnv !== undefined && provider.apiKeyEnv.trim().length > 0) {
-    copy.apiKeyEnv = provider.apiKeyEnv.trim();
-  }
+  copyOptionalTrimmedFields(provider, copy);
   if (provider.rateLimit !== undefined) {
     copy.rateLimit = { ...provider.rateLimit };
   }
@@ -135,21 +143,7 @@ export function sanitizeProviders(raw: unknown): ProviderConfig[] {
       enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
     };
 
-    if (typeof rec.mirror === 'string' && rec.mirror.trim().length > 0) {
-      entry.mirror = rec.mirror.trim();
-    }
-    if (typeof rec.baseUrl === 'string' && rec.baseUrl.trim().length > 0) {
-      entry.baseUrl = rec.baseUrl.trim();
-    }
-    if (typeof rec.model === 'string' && rec.model.trim().length > 0) {
-      entry.model = rec.model.trim();
-    }
-    if (typeof rec.apiKeySecret === 'string' && rec.apiKeySecret.trim().length > 0) {
-      entry.apiKeySecret = rec.apiKeySecret.trim();
-    }
-    if (typeof rec.apiKeyEnv === 'string' && rec.apiKeyEnv.trim().length > 0) {
-      entry.apiKeyEnv = rec.apiKeyEnv.trim();
-    }
+    copyOptionalTrimmedFields(rec, entry);
     if (rec.rateLimit && typeof rec.rateLimit === 'object') {
       const rl = rec.rateLimit as Record<string, unknown>;
       if (
@@ -369,7 +363,10 @@ export class HoverReplaceStore {
 // Provider display names & status bar formatting
 // ---------------------------------------------------------------------------
 
-export function formatShortProviderName(id: string, type?: ProviderType): string {
+export function formatShortProviderName(id: string, type?: ProviderType, maxLen = 6): string {
+  if (!id && !type) {
+    return '—';
+  }
   const idLower = id.toLowerCase();
   const typeLower = (type ?? '').toLowerCase();
   if (idLower === 'deepseek') {
@@ -384,7 +381,10 @@ export function formatShortProviderName(id: string, type?: ProviderType): string
   if (typeLower === 'bing' || idLower === 'bing') {
     return 'Bing';
   }
-  return id.length <= 6 ? id : `${id.slice(0, 5)}…`;
+  if (!id) {
+    return '—';
+  }
+  return id.length <= maxLen ? id : `${id.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
 export function formatProviderDisplayName(id: string, type?: ProviderType): string {
@@ -422,12 +422,14 @@ export interface FormatStatusBarOptions {
   daemonConnected: boolean;
 }
 
+function escapeMarkdownInline(raw: string): string {
+  return raw.replace(/([\\[\]()*`])/g, '\\$1');
+}
+
 function truncateErrorSnippet(raw: string, maxLen = 64): string {
   const compact = raw.replace(/\s+/g, ' ').trim();
-  if (compact.length <= maxLen) {
-    return compact;
-  }
-  return `${compact.slice(0, maxLen - 1)}…`;
+  const truncated = compact.length <= maxLen ? compact : `${compact.slice(0, maxLen - 1)}…`;
+  return escapeMarkdownInline(truncated);
 }
 
 export function formatStatusBar(options: FormatStatusBarOptions): StatusBarDisplay {
@@ -525,7 +527,7 @@ function buildProviderTooltipMarkdown(options: {
     sections.push(msg.noProviders);
   } else {
     const providerLines = options.providers.map((p) => {
-      const displayName = formatProviderDisplayName(p.id, p.type);
+      const displayName = escapeMarkdownInline(formatProviderDisplayName(p.id, p.type));
       const showTypeSuffix =
         p.id.toLowerCase() !== p.type.toLowerCase() &&
         p.type !== 'google2' &&
@@ -571,10 +573,6 @@ const LOG_LEVEL_RANK: Record<LogLevel, number> = {
 
 export function shouldLogLevel(current: LogLevel, incoming: LogLevel): boolean {
   return LOG_LEVEL_RANK[incoming] <= LOG_LEVEL_RANK[current];
-}
-
-export function normalizeConfigValue<T>(value: T | undefined, fallback: T): T {
-  return value === undefined ? fallback : value;
 }
 
 export function isSupportedDocumentScheme(scheme: string): boolean {

@@ -6,11 +6,10 @@ use std::sync::Arc;
 use dashmap::mapref::entry::Entry;
 use rstrans_cache::HistoryRecord;
 use rstrans_engine::error::EngineError;
-use rstrans_engine::glossary::Glossary;
 use rstrans_engine::lang::{
     detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
 };
-use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
+use rstrans_engine::pipeline::{BatchTranslateRequest, PartialBatchOutcome, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
 use rstrans_extract::{
     CommentBlock, DocumentSnapshot, ExtractError, MergeLineComments, clean_lsp_markdown,
@@ -37,8 +36,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::glossary_loader::merge_workspace_glossaries;
-use crate::state::{DaemonState, DocCommand, TrackedRequest};
-use crate::store_adapter::to_cache_key;
+use crate::state::{DaemonState, TrackedRequest};
 
 /// Handle a fire-and-forget JSON-RPC notification synchronously on the reader loop
 /// without blocking on tree-sitter parsing or disk I/O.
@@ -46,20 +44,7 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
     match notif.method.as_str() {
         methods::DOC_SYNC => match parse_params::<DocSyncParams>(notif.params) {
             Ok(params) => {
-                let cfg = state.config_snapshot();
-                let extract_cfg = &cfg.extract;
-                let merge_mode = if extract_cfg.merge_adjacent_line_comments {
-                    MergeLineComments::Enabled
-                } else {
-                    MergeLineComments::Disabled
-                };
-                if let Err(err) = state.doc_tx.try_send(DocCommand::Sync {
-                    params,
-                    max_file_size_bytes: extract_cfg.max_file_size_bytes,
-                    merge_mode,
-                }) {
-                    tracing::warn!(error = %err, "failed to enqueue doc/sync");
-                }
+                state.doc_queue.enqueue_sync(params);
             }
             Err(err) => {
                 tracing::warn!(error = %err.message, "invalid doc/sync params");
@@ -67,9 +52,7 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
         },
         methods::DOC_CLOSE => match parse_params::<DocCloseParams>(notif.params) {
             Ok(params) => {
-                if let Err(err) = state.doc_tx.try_send(DocCommand::Close { uri: params.uri }) {
-                    tracing::warn!(error = %err, "failed to enqueue doc/close");
-                }
+                state.doc_queue.enqueue_close(params.uri);
             }
             Err(err) => {
                 tracing::warn!(error = %err.message, "invalid doc/close params");
@@ -124,9 +107,7 @@ pub(crate) async fn handle_request(
         methods::PROVIDER_STATUS => to_value(state.engine.status_snapshot()),
         methods::PROVIDER_RESET_BREAKERS => {
             state.engine.reset_all_breakers();
-            let snapshot = state.engine.status_snapshot();
-            state.emit_status(&snapshot);
-            to_value(snapshot)
+            to_value(state.engine.status_snapshot())
         }
         methods::PROVIDER_TEST => state
             .engine
@@ -222,11 +203,7 @@ async fn handle_hover(
         check_doc_version(doc, req.version)?;
 
         // Priority 1: Non-empty explicit selection within the synced document.
-        if let Some(sel) = req.selection
-            && sel.start != sel.end
-            && let Ok(selected) = doc.slice_range(sel)
-            && !selected.trim().is_empty()
-        {
+        if let Ok(Some((sel, selected))) = extract_selection_range(doc, req.selection) {
             return hover_for_selection(state, &cfg, sel, selected, cancel).await;
         }
 
@@ -644,119 +621,76 @@ async fn handle_viewport(
         mode: TranslateMode::Standard,
     };
 
-    match state.engine.translate_batch(batch_req, cancel).await {
-        Ok(res) => {
-            let mut comments = Vec::with_capacity(candidate_blocks.len());
-            for (block, item) in candidate_blocks.into_iter().zip(res.items) {
-                if item.skipped {
-                    continue;
-                }
-                let lines = reflow_translation(&block, &item.text, max_line_width);
-                comments.push(RenderedComment {
-                    block_range: block.range,
-                    lines,
-                    full_translation: item.text,
-                    provider_id: item.provider_id,
-                    from_cache: item.from_cache,
-                });
-            }
-            to_value(ViewportResponse {
-                comments,
-                skipped_target_lang,
-                cache_hits: res.cache_hits,
-                network_translated: res.network_translated,
-                all_providers_cooling: false,
-                next_retry_after_secs: None,
-            })
-        }
-        Err(EngineError::AllProvidersRateLimited {
+    match state
+        .engine
+        .translate_batch_partial(batch_req, cancel)
+        .await
+    {
+        Ok(PartialBatchOutcome::Complete(res)) => to_value(ViewportResponse {
+            comments: render_viewport_comments(
+                candidate_blocks,
+                res.items.into_iter().map(Some),
+                max_line_width,
+                ViewportRenderMode::AllTranslated,
+            ),
+            skipped_target_lang,
+            cache_hits: res.cache_hits,
+            network_translated: res.network_translated,
+            all_providers_cooling: false,
+            next_retry_after_secs: None,
+        }),
+        Ok(PartialBatchOutcome::RateLimited {
             next_retry_after_secs,
-        }) => {
-            let (comments, cache_hits) =
-                load_cached_viewport_comments(state, &cfg, candidate_blocks, max_line_width).await;
-            to_value(ViewportResponse {
-                comments,
-                skipped_target_lang,
-                cache_hits,
-                network_translated: 0,
-                all_providers_cooling: true,
-                next_retry_after_secs: Some(next_retry_after_secs),
-            })
-        }
+            items,
+            cache_hits,
+            ..
+        }) => to_value(ViewportResponse {
+            comments: render_viewport_comments(
+                candidate_blocks,
+                items.into_iter(),
+                max_line_width,
+                ViewportRenderMode::CacheOnly,
+            ),
+            skipped_target_lang,
+            cache_hits,
+            network_translated: 0,
+            all_providers_cooling: true,
+            next_retry_after_secs: Some(next_retry_after_secs),
+        }),
         Err(err) => Err(map_engine_error(err)),
     }
 }
 
-async fn load_cached_viewport_comments(
-    state: &DaemonState,
-    cfg: &RuntimeConfig,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewportRenderMode {
+    AllTranslated,
+    CacheOnly,
+}
+
+fn render_viewport_comments(
     blocks: Vec<CommentBlock>,
+    items: impl Iterator<Item = Option<rstrans_engine::BatchTranslateItem>>,
     max_line_width: usize,
-) -> (Vec<RenderedComment>, usize) {
-    let glossary = Glossary::from_config(&cfg.glossary);
-    let enabled_ids: Vec<&str> = cfg
-        .providers
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.id.as_str())
-        .collect();
-    if enabled_ids.is_empty() || blocks.is_empty() {
-        return (Vec::new(), 0);
-    }
-
-    let mut resolved: Vec<Option<(String, String)>> = vec![None; blocks.len()];
-    let mut unresolved: Vec<usize> = (0..blocks.len()).collect();
-
-    for provider_id in enabled_ids {
-        if unresolved.is_empty() {
-            break;
-        }
-        let cache_keys: Vec<rstrans_cache::CacheKey> = unresolved
-            .iter()
-            .map(|&idx| {
-                let key = state.engine.build_store_key(
-                    provider_id,
-                    &blocks[idx].clean_text,
-                    &cfg.languages.source,
-                    &cfg.languages.target,
-                    glossary.hash(),
-                    TranslateMode::Standard,
-                );
-                to_cache_key(&key)
-            })
-            .collect();
-
-        let Ok(cached) = state.cache.get_batch(&cache_keys).await else {
-            break;
+    mode: ViewportRenderMode,
+) -> Vec<RenderedComment> {
+    let mut comments = Vec::with_capacity(blocks.len());
+    for (block, maybe_item) in blocks.into_iter().zip(items) {
+        let Some(item) = maybe_item else {
+            continue;
         };
-
-        let mut still_missing = Vec::new();
-        for (idx, hit) in unresolved.into_iter().zip(cached) {
-            if let Some(translated) = hit {
-                resolved[idx] = Some((translated, provider_id.to_owned()));
-            } else {
-                still_missing.push(idx);
-            }
+        if item.skipped || (mode == ViewportRenderMode::CacheOnly && !item.from_cache) {
+            continue;
         }
-        unresolved = still_missing;
+        let lines = reflow_translation(&block, &item.text, max_line_width);
+        comments.push(RenderedComment {
+            block_range: block.range,
+            lines,
+            full_translation: item.text,
+            provider_id: item.provider_id,
+            from_cache: item.from_cache,
+        });
     }
-
-    let mut comments = Vec::new();
-    let mut cache_hits: usize = 0;
-    for (block, entry) in blocks.into_iter().zip(resolved) {
-        if let Some((translated, provider_id)) = entry {
-            cache_hits = cache_hits.saturating_add(1);
-            let lines = reflow_translation(&block, &translated, max_line_width);
-            comments.push(RenderedComment {
-                block_range: block.range,
-                lines,
-                full_translation: translated,
-                provider_id,
-                from_cache: true,
-            });
-        }
-    }
-    (comments, cache_hits)
+    comments
 }
 
 async fn handle_replace(
@@ -833,21 +767,35 @@ struct ReplaceTarget {
     kind: ReplaceTargetKind,
 }
 
+fn extract_selection_range(
+    doc: &DocumentSnapshot,
+    selection: Option<Range>,
+) -> Result<Option<(Range, String)>, ExtractError> {
+    let Some(sel) = selection else {
+        return Ok(None);
+    };
+    if sel.start == sel.end {
+        return Ok(None);
+    }
+    let text = doc.slice_range(sel)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((sel, text)))
+}
+
 fn resolve_replace_target(
     doc: &DocumentSnapshot,
     req: &ReplaceRequest,
 ) -> Result<ReplaceTarget, RpcError> {
-    if let Some(sel) = req.selection
-        && sel.start != sel.end
+    if let Some((sel, text)) =
+        extract_selection_range(doc, req.selection).map_err(map_extract_error)?
     {
-        let text = doc.slice_range(sel).map_err(map_extract_error)?;
-        if !text.trim().is_empty() {
-            return Ok(ReplaceTarget {
-                range: sel,
-                source_text: text,
-                kind: ReplaceTargetKind::Selection,
-            });
-        }
+        return Ok(ReplaceTarget {
+            range: sel,
+            source_text: text,
+            kind: ReplaceTargetKind::Selection,
+        });
     }
 
     if let Some(block) = doc.comment_at(req.position) {

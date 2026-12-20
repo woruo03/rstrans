@@ -1,11 +1,10 @@
-import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import {
   getMarkdownDefaultViewMode,
   updateMarkdownDefaultViewMode,
 } from './config';
 import type { DocSyncManager } from './docSync';
-import { sanitizeNonceBytes, ScrollSyncLock } from './helpers';
+import { ScrollSyncLock } from './helpers';
 import { getMessages, getUiLocale } from './i18n';
 import { buildMarkdownWebviewStrings } from './i18nCore';
 import type { Logger } from './logger';
@@ -17,10 +16,7 @@ import {
   type MarkdownRenderResponse,
   type MarkdownViewMode,
 } from './types';
-
-function createNonce(): string {
-  return sanitizeNonceBytes(randomBytes(24).toString('base64'));
-}
+import { createNonce, escapeHtml, serializeForInlineScript } from './webviewUtils';
 
 interface PreviewWebviewMessage {
   type: 'ready' | 'toggleViewMode' | 'scroll' | 'refresh';
@@ -154,8 +150,10 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       disposeSub.dispose();
       this.cancelPending();
       this.panel = null;
+      this.activeUri = null;
       this.webviewReady = false;
       this.knownBlockHashes = [];
+      this.renderSeq += 1;
     });
   }
 
@@ -289,6 +287,7 @@ export class MarkdownPreviewManager implements vscode.Disposable {
     try {
       const res = await handle.promise;
       if (
+        !this.panel ||
         seq !== this.renderSeq ||
         this.activeUri !== requestedUri ||
         this.viewMode !== requestedViewMode
@@ -333,19 +332,19 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   }
 
   private buildHtml(webview: vscode.Webview, nonce: string): string {
-    const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data: https:;`;
+    const csp = `default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} https:;`;
     const locale = getUiLocale();
     const strings = buildMarkdownWebviewStrings(locale);
-    const serializedStrings = JSON.stringify(strings).replace(/</g, '\\u003c');
+    const serializedStrings = serializeForInlineScript(strings);
 
     return `<!DOCTYPE html>
-<html lang="${locale}">
+<html lang="${escapeHtml(locale)}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${strings.pageTitle}</title>
-  <style>
+  <title>${escapeHtml(strings.pageTitle)}</title>
+  <style nonce="${nonce}">
     :root {
       color-scheme: light dark;
       --rs-surface: color-mix(in srgb, var(--vscode-editor-background) 82%, transparent);
@@ -548,6 +547,9 @@ export class MarkdownPreviewManager implements vscode.Disposable {
       background: var(--vscode-editorWidget-background, rgba(127,127,127,0.12));
       font-weight: 600;
     }
+    .rst-align-left { text-align: left; }
+    .rst-align-center { text-align: center; }
+    .rst-align-right { text-align: right; }
     a {
       color: var(--vscode-textLink-foreground);
     }
@@ -580,17 +582,17 @@ export class MarkdownPreviewManager implements vscode.Disposable {
   <header class="toolbar-shell">
     <div class="toolbar">
       <div class="toolbar-actions">
-        <div id="toolbarGroup" class="segmented" role="group" aria-label="${strings.toolbarAria}">
-          <button id="btnBilingual" class="seg-btn" type="button" aria-pressed="false">${strings.bilingual}</button>
-          <button id="btnReplace" class="seg-btn" type="button" aria-pressed="false">${strings.translationOnly}</button>
+        <div id="toolbarGroup" class="segmented" role="group" aria-label="${escapeHtml(strings.toolbarAria)}">
+          <button id="btnBilingual" class="seg-btn" type="button" aria-pressed="false">${escapeHtml(strings.bilingual)}</button>
+          <button id="btnReplace" class="seg-btn" type="button" aria-pressed="false">${escapeHtml(strings.translationOnly)}</button>
         </div>
-        <button id="btnRefresh" class="toolbar-btn" type="button" title="${strings.refreshTitle}">${strings.refresh}</button>
+        <button id="btnRefresh" class="toolbar-btn" type="button" title="${escapeHtml(strings.refreshTitle)}">${escapeHtml(strings.refresh)}</button>
       </div>
-      <span id="status" class="status">${strings.ready}</span>
+      <span id="status" class="status">${escapeHtml(strings.ready)}</span>
     </div>
   </header>
   <main id="content">
-    <p class="empty">${strings.waiting}</p>
+    <p class="empty">${escapeHtml(strings.waiting)}</p>
   </main>
   <script nonce="${nonce}">
     (() => {
@@ -682,6 +684,8 @@ export class MarkdownPreviewManager implements vscode.Disposable {
           wrapper.dataset.hash = p.hash;
           wrapper.dataset.sourceLine = String(p.startLine);
           wrapper.dataset.endLine = String(p.endLine);
+          // p.html is pre-sanitized by rstrans-markdown (HTML-escaped text/attrs,
+          // no raw HTML, safe URL allowlist, no inline style) and guarded by a nonce-only CSP.
           wrapper.innerHTML = p.unchanged ? (htmlByHash.get(p.hash) || '') : p.html;
           if (existing) {
             contentEl.replaceChild(wrapper, existing);
@@ -789,6 +793,10 @@ export class MarkdownPreviewManager implements vscode.Disposable {
 
   dispose(): void {
     this.cancelPending();
+    this.activeUri = null;
+    this.webviewReady = false;
+    this.knownBlockHashes = [];
+    this.renderSeq += 1;
     if (this.panel) {
       this.panel.dispose();
       this.panel = null;

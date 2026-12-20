@@ -178,7 +178,7 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
         return Ok(results);
     }
 
-    // Alternate nested shape: [[["t1", "t2", ...]]] or [[["t1", "s1"], ["t2", "s2"], ...]]
+    // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
     if outer.len() == 1
         && let Some(inner) = outer.first().and_then(serde_json::Value::as_array)
         && inner.len() == expected_len

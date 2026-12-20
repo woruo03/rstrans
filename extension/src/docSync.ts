@@ -11,6 +11,7 @@ export class DocSyncManager implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
   private readonly syncedVersions = new Map<string, number>();
+  private readonly oversizedUris = new Set<string>();
 
   constructor(
     private readonly rpc: RpcClient,
@@ -38,11 +39,16 @@ export class DocSyncManager implements vscode.Disposable {
 
   resyncAllOpenDocuments(): void {
     this.syncedVersions.clear();
+    this.oversizedUris.clear();
     for (const doc of vscode.workspace.textDocuments) {
       if (this.shouldAutoSync(doc.uri.toString())) {
         this.syncDocument(doc, true);
       }
     }
+  }
+
+  isOversized(uri: string): boolean {
+    return this.oversizedUris.has(uri);
   }
 
   ensureSynced(doc: vscode.TextDocument): boolean {
@@ -87,6 +93,7 @@ export class DocSyncManager implements vscode.Disposable {
     const text = doc.getText();
     const maxBytes = getMaxFileSizeBytes();
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      this.oversizedUris.add(key);
       this.logger.debug(
         'docSync',
         `Skipping ${key} (exceeds maxFileSizeBytes=${maxBytes})`,
@@ -102,6 +109,7 @@ export class DocSyncManager implements vscode.Disposable {
     };
     this.rpc.notify(RpcMethods.DOC_SYNC, params);
     this.syncedVersions.set(key, doc.version);
+    this.oversizedUris.delete(key);
     return true;
   }
 
@@ -112,6 +120,7 @@ export class DocSyncManager implements vscode.Disposable {
       clearTimeout(timer);
       this.debounceTimers.delete(key);
     }
+    this.oversizedUris.delete(key);
     if (!this.syncedVersions.delete(key)) {
       return;
     }
@@ -126,6 +135,7 @@ export class DocSyncManager implements vscode.Disposable {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
+    this.oversizedUris.clear();
     for (const d of this.disposables) {
       d.dispose();
     }

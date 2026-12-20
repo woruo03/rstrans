@@ -20,7 +20,11 @@ blake3.workspace = true
 dashmap.workspace = true
 rand.workspace = true
 
+[features]
+test-util = []
+
 [dev-dependencies]
+rstrans-engine = { path = ".", features = ["test-util"] }
 wiremock.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

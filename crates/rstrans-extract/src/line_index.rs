@@ -245,25 +245,20 @@ impl LineIndex {
     }
 
     fn utf16_to_byte_rel(&self, meta: LineMeta, utf16_rel: u32) -> usize {
-        let wide = &self.wide_chars[meta.wide_start..meta.wide_end];
-        if wide.is_empty() {
-            return usize::try_from(utf16_rel).unwrap_or(meta.byte_content_end - meta.byte_start);
-        }
-        let idx = wide.partition_point(|w| w.utf16_end <= utf16_rel);
-        if let Some(cur) = wide.get(idx)
-            && utf16_rel >= cur.utf16_start
-        {
-            return cur.byte_start;
-        }
-        if idx == 0 {
-            return usize::try_from(utf16_rel).unwrap_or(meta.byte_content_end - meta.byte_start);
-        }
-        let prev = wide[idx - 1];
-        let ascii_after = usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).unwrap_or(0);
-        prev.byte_end + ascii_after
+        self.utf16_to_byte_rel_inner(meta, utf16_rel, SurrogatePolicy::Clamp)
+            .unwrap_or(meta.byte_content_end - meta.byte_start)
     }
 
     fn utf16_to_byte_rel_strict(&self, meta: LineMeta, utf16_rel: u32) -> Option<usize> {
+        self.utf16_to_byte_rel_inner(meta, utf16_rel, SurrogatePolicy::Strict)
+    }
+
+    fn utf16_to_byte_rel_inner(
+        &self,
+        meta: LineMeta,
+        utf16_rel: u32,
+        policy: SurrogatePolicy,
+    ) -> Option<usize> {
         let wide = &self.wide_chars[meta.wide_start..meta.wide_end];
         if wide.is_empty() {
             return usize::try_from(utf16_rel).ok();
@@ -272,15 +267,31 @@ impl LineIndex {
         if let Some(cur) = wide.get(idx)
             && utf16_rel >= cur.utf16_start
         {
-            return (utf16_rel == cur.utf16_start).then_some(cur.byte_start);
+            return match policy {
+                SurrogatePolicy::Clamp => Some(cur.byte_start),
+                SurrogatePolicy::Strict => (utf16_rel == cur.utf16_start).then_some(cur.byte_start),
+            };
         }
         if idx == 0 {
             return usize::try_from(utf16_rel).ok();
         }
         let prev = wide[idx - 1];
-        let ascii_after = usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?;
+        let ascii_after = match policy {
+            SurrogatePolicy::Clamp => {
+                usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).unwrap_or(0)
+            }
+            SurrogatePolicy::Strict => {
+                usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?
+            }
+        };
         Some(prev.byte_end + ascii_after)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurrogatePolicy {
+    Clamp,
+    Strict,
 }
 
 #[cfg(test)]

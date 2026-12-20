@@ -7,6 +7,8 @@ use std::sync::Arc;
 use regex::Regex;
 use rstrans_protocol::config::GlossaryConfig;
 
+use crate::store::update_len_prefixed;
+
 /// Default technical terms preserved verbatim when `use_builtin_tech_terms` is enabled.
 pub const BUILTIN_TECH_DNT: &[&str] = &[
     "borrow checker",
@@ -258,28 +260,13 @@ impl Glossary {
         if !self.inner.enabled {
             return Vec::new();
         }
-        if let Some(re) = &self.inner.terms_regex {
-            let mut matched = HashSet::new();
-            for mat in re.find_iter(text) {
-                matched.insert(mat.as_str().to_lowercase());
-            }
-            if matched.is_empty() {
-                return Vec::new();
-            }
-            return self
-                .inner
-                .terms
-                .iter()
-                .filter(|(src, _)| matched.contains(&src.to_lowercase()))
-                .map(|(src, dst)| (src.as_str(), dst.as_str()))
-                .collect();
-        }
-        self.inner
-            .terms
-            .iter()
-            .filter(|(src, _)| contains_term(text, src))
-            .map(|(src, dst)| (src.as_str(), dst.as_str()))
-            .collect()
+        collect_matching(
+            &self.inner.terms,
+            self.inner.terms_regex.as_ref(),
+            text,
+            |(src, _)| src.as_str(),
+            |(src, dst)| (src.as_str(), dst.as_str()),
+        )
     }
 
     /// Return do-not-translate terms appearing in `text` (case-insensitive boundary check).
@@ -287,28 +274,13 @@ impl Glossary {
         if !self.inner.enabled {
             return Vec::new();
         }
-        if let Some(re) = &self.inner.dnt_regex {
-            let mut matched = HashSet::new();
-            for mat in re.find_iter(text) {
-                matched.insert(mat.as_str().to_lowercase());
-            }
-            if matched.is_empty() {
-                return Vec::new();
-            }
-            return self
-                .inner
-                .do_not_translate
-                .iter()
-                .filter(|term| matched.contains(&term.to_lowercase()))
-                .map(String::as_str)
-                .collect();
-        }
-        self.inner
-            .do_not_translate
-            .iter()
-            .filter(|term| contains_term(text, term))
-            .map(String::as_str)
-            .collect()
+        collect_matching(
+            &self.inner.do_not_translate,
+            self.inner.dnt_regex.as_ref(),
+            text,
+            String::as_str,
+            String::as_str,
+        )
     }
 
     /// Build a concise glossary instruction block for LLM system prompts matching `texts`.
@@ -353,10 +325,32 @@ impl Glossary {
     }
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
+fn collect_matching<'a, T, R>(
+    items: &'a [T],
+    regex: Option<&Regex>,
+    text: &str,
+    key_of: impl Fn(&'a T) -> &'a str,
+    map_item: impl Fn(&'a T) -> R,
+) -> Vec<R> {
+    if let Some(re) = regex {
+        let matched: HashSet<String> = re
+            .find_iter(text)
+            .map(|mat| mat.as_str().to_lowercase())
+            .collect();
+        if matched.is_empty() {
+            return Vec::new();
+        }
+        return items
+            .iter()
+            .filter(|item| matched.contains(&key_of(item).to_lowercase()))
+            .map(map_item)
+            .collect();
+    }
+    items
+        .iter()
+        .filter(|item| contains_term(text, key_of(item)))
+        .map(map_item)
+        .collect()
 }
 
 fn sanitize_prompt_value(raw: &str) -> String {

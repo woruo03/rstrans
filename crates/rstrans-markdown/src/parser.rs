@@ -83,7 +83,7 @@ impl BlockKind {
 /// Top-level parsed Markdown block with line mapping and translatable segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedBlock {
-    /// `blake3` hex digest computed from `kind`, `raw_markdown`, and referenced `link_defs`.
+    /// `blake3` hex digest computed from `kind`, `raw_markdown`, `link_defs`, and list item number.
     pub hash: String,
     /// Zero-based inclusive starting line number in the source document.
     pub start_line: u32,
@@ -91,6 +91,8 @@ pub struct ParsedBlock {
     pub end_line: u32,
     /// Structural block category.
     pub kind: BlockKind,
+    /// Sequential 1-based ordinal for items inside a top-level ordered list (`<ol start="...">`).
+    pub ordered_item_number: Option<u64>,
     /// Exact source slice for this block.
     pub raw_markdown: String,
     /// Document-level link reference definitions referenced by this block.
@@ -179,7 +181,8 @@ pub(crate) fn is_safe_url(url: &str, kind: UrlKind) -> bool {
     if s.starts_with('#') {
         return true;
     }
-    if s.starts_with("//") {
+    if s.starts_with("//") || s.starts_with("/\\") || s.starts_with("\\/") || s.starts_with("\\\\")
+    {
         return false;
     }
 
@@ -274,9 +277,18 @@ pub(crate) fn parse_code_lang(kind: &CodeBlockKind<'_>) -> Option<String> {
     }
 }
 
-fn compute_block_hash(kind: &BlockKind, raw_markdown: &str, link_defs: &str) -> String {
+fn compute_block_hash(
+    kind: &BlockKind,
+    raw_markdown: &str,
+    link_defs: &str,
+    ordered_item_number: Option<u64>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.hash_tag().as_bytes());
+    if let Some(num) = ordered_item_number {
+        hasher.update(b"\0ol\0");
+        hasher.update(&num.to_le_bytes());
+    }
     hasher.update(b"\0");
     hasher.update(raw_markdown.as_bytes());
     if !link_defs.is_empty() {
@@ -310,23 +322,7 @@ fn is_display_math_block(raw: &str) -> bool {
         return false;
     }
     let inner = &trimmed[2..close_start];
-    !inner.trim().is_empty() && !has_unescaped_double_dollar(inner)
-}
-
-fn has_unescaped_double_dollar(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut idx: usize = 0;
-    while idx.saturating_add(1) < bytes.len() {
-        if bytes[idx] == b'\\' {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        if bytes[idx] == b'$' && bytes[idx.saturating_add(1)] == b'$' {
-            return true;
-        }
-        idx = idx.saturating_add(1);
-    }
-    false
+    !inner.trim().is_empty() && find_closing_double_dollar(inner.as_bytes(), 0).is_none()
 }
 
 fn choose_sentinel_prefix(raw: &str) -> String {
@@ -345,9 +341,24 @@ fn count_run(bytes: &[u8], start: usize, needle: u8) -> usize {
     end.saturating_sub(start)
 }
 
+fn is_blank_line_ahead(bytes: &[u8], nl_pos: usize) -> bool {
+    let mut idx = nl_pos.saturating_add(1);
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b' ' | b'\t' | b'>' => idx = idx.saturating_add(1),
+            b'\r' | b'\n' => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn find_closing_backticks(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
     let mut idx = start;
     while idx < bytes.len() {
+        if bytes[idx] == b'\n' && is_blank_line_ahead(bytes, idx) {
+            return None;
+        }
         if bytes[idx] == b'`' {
             let count = count_run(bytes, idx, b'`');
             if count == run_len {
@@ -364,6 +375,9 @@ fn find_closing_backticks(bytes: &[u8], start: usize, run_len: usize) -> Option<
 fn find_closing_double_dollar(bytes: &[u8], start: usize) -> Option<usize> {
     let mut idx = start;
     while idx.saturating_add(1) < bytes.len() {
+        if bytes[idx] == b'\n' && is_blank_line_ahead(bytes, idx) {
+            return None;
+        }
         if bytes[idx] == b'\\' {
             idx = idx.saturating_add(2);
             continue;
@@ -573,6 +587,7 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
     let mut fence: Option<FenceState> = None;
     let mut prev_line_blank = true;
     let mut in_indented_code = false;
+    let mut at_line_start = true;
     let mut pos: usize = 0;
 
     while pos < bytes.len() {
@@ -581,59 +596,68 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
             .position(|&b| b == b'\n')
             .map_or(bytes.len(), |rel| pos.saturating_add(rel));
         let line_end_with_nl = (line_end.saturating_add(1)).min(bytes.len());
-        let (bq_depth, body_start) = strip_blockquote_prefix(bytes, pos, line_end);
 
-        if let Some(active_fence) = fence {
-            out.push_str(&raw[pos..line_end_with_nl]);
-            if bq_depth < active_fence.bq_depth
-                || (bq_depth == active_fence.bq_depth
-                    && is_closing_fence(bytes, body_start, line_end, active_fence))
-            {
-                fence = None;
+        let body_start = if at_line_start {
+            let (bq_depth, stripped) = strip_blockquote_prefix(bytes, pos, line_end);
+
+            if let Some(active_fence) = fence {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                if bq_depth < active_fence.bq_depth
+                    || (bq_depth == active_fence.bq_depth
+                        && is_closing_fence(bytes, stripped, line_end, active_fence))
+                {
+                    fence = None;
+                }
+                pos = line_end_with_nl;
+                prev_line_blank = false;
+                in_indented_code = false;
+                continue;
             }
-            pos = line_end_with_nl;
+
+            if let Some((ch, len)) = parse_opening_fence(bytes, stripped, line_end) {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                fence = Some(FenceState { ch, len, bq_depth });
+                pos = line_end_with_nl;
+                prev_line_blank = false;
+                in_indented_code = false;
+                continue;
+            }
+
+            if is_blank_slice(bytes, stripped, line_end) {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                pos = line_end_with_nl;
+                prev_line_blank = true;
+                in_indented_code = false;
+                continue;
+            }
+
+            let (indent, _) = leading_indent_cols(bytes, stripped, line_end);
+            if indent >= 4 && (prev_line_blank || in_indented_code) {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                pos = line_end_with_nl;
+                prev_line_blank = false;
+                in_indented_code = true;
+                continue;
+            }
+
+            if is_link_def_line(bytes, stripped, line_end) {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                pos = line_end_with_nl;
+                prev_line_blank = false;
+                in_indented_code = false;
+                continue;
+            }
+
             prev_line_blank = false;
             in_indented_code = false;
-            continue;
-        }
-
-        if let Some((ch, len)) = parse_opening_fence(bytes, body_start, line_end) {
-            out.push_str(&raw[pos..line_end_with_nl]);
-            fence = Some(FenceState { ch, len, bq_depth });
-            pos = line_end_with_nl;
+            out.push_str(&raw[pos..stripped]);
+            stripped
+        } else {
+            // Resumed mid-line after multi-line `...` or $$...$$ closed: skip start-of-line checks.
             prev_line_blank = false;
             in_indented_code = false;
-            continue;
-        }
-
-        if is_blank_slice(bytes, body_start, line_end) {
-            out.push_str(&raw[pos..line_end_with_nl]);
-            pos = line_end_with_nl;
-            prev_line_blank = true;
-            in_indented_code = false;
-            continue;
-        }
-
-        let (indent, _) = leading_indent_cols(bytes, body_start, line_end);
-        if indent >= 4 && (prev_line_blank || in_indented_code) {
-            out.push_str(&raw[pos..line_end_with_nl]);
-            pos = line_end_with_nl;
-            prev_line_blank = false;
-            in_indented_code = true;
-            continue;
-        }
-
-        if is_link_def_line(bytes, body_start, line_end) {
-            out.push_str(&raw[pos..line_end_with_nl]);
-            pos = line_end_with_nl;
-            prev_line_blank = false;
-            in_indented_code = false;
-            continue;
-        }
-
-        prev_line_blank = false;
-        in_indented_code = false;
-        out.push_str(&raw[pos..body_start]);
+            pos
+        };
 
         let next_pos = mask_inline_line(
             raw,
@@ -644,6 +668,7 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
             &mut out,
             &mut tokens,
         );
+        at_line_start = next_pos == line_end_with_nl;
         pos = next_pos;
     }
 
@@ -921,7 +946,8 @@ fn format_link_def(label: &str, dest: &str, title: Option<&str>) -> String {
     }
 }
 
-/// Extract referenced link definitions for a single block in deterministic sorted order.
+/// Extract referenced link definitions for a single block in deterministic sorted order,
+/// ignoring bracketed text inside fenced code blocks, indented code blocks, and inline code spans.
 fn extract_block_link_defs(raw_markdown: &str, all_defs: &BTreeMap<String, String>) -> String {
     if all_defs.is_empty() || !raw_markdown.contains('[') {
         return String::new();
@@ -929,10 +955,122 @@ fn extract_block_link_defs(raw_markdown: &str, all_defs: &BTreeMap<String, Strin
 
     let mut matched = BTreeMap::new();
     let bytes = raw_markdown.as_bytes();
-    let mut idx: usize = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'\\' && idx.saturating_add(1) < bytes.len() {
+    let mut fence: Option<FenceState> = None;
+    let mut prev_line_blank = true;
+    let mut in_indented_code = false;
+    let mut at_line_start = true;
+    let mut pos: usize = 0;
+
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| pos.saturating_add(rel));
+        let line_end_with_nl = (line_end.saturating_add(1)).min(bytes.len());
+
+        let body_start = if at_line_start {
+            let Some(stripped) = advance_non_code_line(
+                bytes,
+                pos,
+                line_end,
+                &mut fence,
+                &mut prev_line_blank,
+                &mut in_indented_code,
+            ) else {
+                pos = line_end_with_nl;
+                continue;
+            };
+            stripped
+        } else {
+            prev_line_blank = false;
+            in_indented_code = false;
+            pos
+        };
+
+        let next_pos = scan_link_refs_in_line(
+            raw_markdown,
+            body_start,
+            line_end,
+            line_end_with_nl,
+            all_defs,
+            &mut matched,
+        );
+        at_line_start = next_pos == line_end_with_nl;
+        pos = next_pos;
+    }
+
+    join_matched_link_defs(&matched)
+}
+
+fn advance_non_code_line(
+    bytes: &[u8],
+    pos: usize,
+    line_end: usize,
+    fence: &mut Option<FenceState>,
+    prev_line_blank: &mut bool,
+    in_indented_code: &mut bool,
+) -> Option<usize> {
+    let (bq_depth, stripped) = strip_blockquote_prefix(bytes, pos, line_end);
+    if let Some(active_fence) = *fence {
+        if bq_depth < active_fence.bq_depth
+            || (bq_depth == active_fence.bq_depth
+                && is_closing_fence(bytes, stripped, line_end, active_fence))
+        {
+            *fence = None;
+        }
+        *prev_line_blank = false;
+        *in_indented_code = false;
+        return None;
+    }
+    if let Some((ch, len)) = parse_opening_fence(bytes, stripped, line_end) {
+        *fence = Some(FenceState { ch, len, bq_depth });
+        *prev_line_blank = false;
+        *in_indented_code = false;
+        return None;
+    }
+    if is_blank_slice(bytes, stripped, line_end) {
+        *prev_line_blank = true;
+        *in_indented_code = false;
+        return None;
+    }
+    let (indent, _) = leading_indent_cols(bytes, stripped, line_end);
+    if indent >= 4 && (*prev_line_blank || *in_indented_code) {
+        *prev_line_blank = false;
+        *in_indented_code = true;
+        return None;
+    }
+    *prev_line_blank = false;
+    *in_indented_code = false;
+    Some(stripped)
+}
+
+fn scan_link_refs_in_line<'a>(
+    raw_markdown: &str,
+    body_start: usize,
+    line_end: usize,
+    line_end_with_nl: usize,
+    all_defs: &'a BTreeMap<String, String>,
+    matched: &mut BTreeMap<String, &'a str>,
+) -> usize {
+    let bytes = raw_markdown.as_bytes();
+    let mut idx = body_start;
+    while idx < line_end {
+        if bytes[idx] == b'\\' && idx.saturating_add(1) < line_end {
             idx = next_char_boundary(raw_markdown, idx.saturating_add(1));
+            continue;
+        }
+        if bytes[idx] == b'`' {
+            let run_len = count_run(bytes, idx, b'`');
+            if let Some(close_end) =
+                find_closing_backticks(bytes, idx.saturating_add(run_len), run_len)
+            {
+                if close_end > line_end {
+                    return close_end;
+                }
+                idx = close_end;
+                continue;
+            }
+            idx = idx.saturating_add(run_len);
             continue;
         }
         if bytes[idx] == b'[' {
@@ -955,13 +1093,19 @@ fn extract_block_link_defs(raw_markdown: &str, all_defs: &BTreeMap<String, Strin
                         matched.entry(norm).or_insert_with(|| def.as_str());
                     }
                 }
+                if end >= line_end {
+                    return end.saturating_add(1);
+                }
                 idx = end.saturating_add(1);
                 continue;
             }
         }
         idx = next_char_boundary(raw_markdown, idx);
     }
+    line_end_with_nl
+}
 
+fn join_matched_link_defs(matched: &BTreeMap<String, &str>) -> String {
     if matched.is_empty() {
         return String::new();
     }
@@ -983,20 +1127,28 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
     let mut blocks = Vec::new();
 
     let mut depth: usize = 0;
-    let mut active: Option<(BlockKind, usize)> = None;
+    let mut top_level_ol_next: Option<u64> = None;
+    let mut active: Option<(BlockKind, usize, Option<u64>)> = None;
 
     for (event, range) in parser {
         match event {
             Event::Start(tag) => {
+                if depth == 0 {
+                    top_level_ol_next = next_ol_start(&tag, top_level_ol_next);
+                }
                 if let Some(kind) = start_top_level_block(&tag, depth) {
-                    active = Some((kind, range.start));
+                    let ordered_item_number = take_item_number(&kind, &mut top_level_ol_next);
+                    active = Some((kind, range.start, ordered_item_number));
                 }
                 depth = depth.saturating_add(1);
             }
             Event::End(tag_end) => {
                 depth = depth.saturating_sub(1);
+                if depth == 0 && matches!(tag_end, TagEnd::List(_)) {
+                    top_level_ol_next = None;
+                }
                 if is_matching_block_end(tag_end, depth)
-                    && let Some((raw_kind, start_byte)) = active.take()
+                    && let Some((raw_kind, start_byte, ordered_item_number)) = active.take()
                 {
                     let block = finalize_block(
                         source,
@@ -1005,6 +1157,7 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
                         raw_kind,
                         start_byte,
                         range.end,
+                        ordered_item_number,
                     );
                     blocks.push(block);
                 }
@@ -1017,6 +1170,7 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
                     BlockKind::ThematicBreak,
                     range.start,
                     range.end,
+                    None,
                 ));
             }
             Event::Html(_) if depth == 0 => {
@@ -1027,6 +1181,7 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
                     BlockKind::RawHtml,
                     range.start,
                     range.end,
+                    None,
                 ));
             }
             Event::Text(_) if depth == 0 => {
@@ -1039,6 +1194,7 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
                         BlockKind::Paragraph,
                         range.start,
                         range.end,
+                        None,
                     ));
                 }
             }
@@ -1057,6 +1213,25 @@ pub fn parse_markdown(source: &str) -> Vec<ParsedBlock> {
     }
 
     blocks
+}
+
+fn next_ol_start(tag: &Tag<'_>, current: Option<u64>) -> Option<u64> {
+    match tag {
+        Tag::List(Some(start)) => Some(*start),
+        Tag::List(None) => None,
+        _ => current,
+    }
+}
+
+fn take_item_number(kind: &BlockKind, next_num: &mut Option<u64>) -> Option<u64> {
+    if *kind != BlockKind::ListItem {
+        return None;
+    }
+    let current = *next_num;
+    if let Some(next) = next_num.as_mut() {
+        *next = next.saturating_add(1);
+    }
+    current
 }
 
 fn start_top_level_block(tag: &Tag<'_>, depth: usize) -> Option<BlockKind> {
@@ -1098,6 +1273,7 @@ fn finalize_block(
     raw_kind: BlockKind,
     start_byte: usize,
     end_byte: usize,
+    ordered_item_number: Option<u64>,
 ) -> ParsedBlock {
     let raw_slice = source.get(start_byte..end_byte).unwrap_or("");
     let kind = if raw_kind == BlockKind::Paragraph && is_display_math_block(raw_slice) {
@@ -1112,7 +1288,7 @@ fn finalize_block(
     } else {
         extract_block_link_defs(&raw_markdown, all_link_defs)
     };
-    let hash = compute_block_hash(&kind, &raw_markdown, &link_defs);
+    let hash = compute_block_hash(&kind, &raw_markdown, &link_defs, ordered_item_number);
     let translatable_segments = extract_translatable_segments(&kind, &raw_markdown, &link_defs);
 
     ParsedBlock {
@@ -1120,6 +1296,7 @@ fn finalize_block(
         start_line,
         end_line,
         kind,
+        ordered_item_number,
         raw_markdown,
         link_defs,
         translatable_segments,

@@ -25,6 +25,7 @@ import {
   resolveUiLocale,
 } from '../src/i18nCore';
 import type { ProviderConfig, StatusNotification } from '../src/types';
+import { createNonce, escapeHtml, serializeForInlineScript } from '../src/webviewUtils';
 
 describe('NdjsonLineBuffer', () => {
   it('parses multiple complete lines and ignores empty lines', () => {
@@ -223,6 +224,8 @@ describe('Provider naming helpers', () => {
     assert.equal(formatShortProviderName('deepseek', 'openaiCompatible'), 'DS');
     assert.equal(formatShortProviderName('openai', 'openaiCompatible'), 'openai');
     assert.equal(formatShortProviderName('custom-llm', 'openaiCompatible'), 'custo…');
+    assert.equal(formatShortProviderName('custom-long-id', 'openaiCompatible', 8), 'custom-…');
+    assert.equal(formatShortProviderName(''), '—');
   });
 
   it('formats friendly provider display names', () => {
@@ -495,6 +498,62 @@ describe('Status bar formatting', () => {
     assert.equal(display.text, '$(globe) EN · G2');
     assert.equal(display.command, 'rstrans.openControlCenter');
     assert.match(display.tooltipMarkdown, /\$\(sync\) \*\*Google2\*\* · Probing/);
+  });
+
+  it('escapes Markdown command-link injection in provider errors and ids', () => {
+    const display = formatStatusBar({
+      locale: 'en',
+      targetLang: 'en',
+      targetLangLabel: 'English',
+      targetLangShort: 'EN',
+      hoverEnabled: false,
+      browseActive: false,
+      status: {
+        providers: [
+          {
+            id: 'custom[id](command:workbench.action.terminal.new)',
+            type: 'openaiCompatible',
+            enabled: true,
+            state: 'open',
+            retryAfterSecs: 10,
+            consecutiveFailures: 3,
+            consecutiveTrips: 1,
+            lastError: '[pwn](command:workbench.action.terminal.new)',
+          },
+        ],
+        allCooling: true,
+        nextRetryAfterSecs: 10,
+        activeProviderId: 'custom[id](command:workbench.action.terminal.new)',
+      },
+      primaryProviderId: 'google2',
+      remainingCooldownSecs: 10,
+      daemonConnected: true,
+    });
+    assert.doesNotMatch(display.tooltipMarkdown, /\[pwn\]\(command:/);
+    assert.doesNotMatch(display.tooltipMarkdown, /\[id\]\(command:/);
+    assert.match(display.tooltipMarkdown, /\\\[pwn\\\]\\\(command:workbench\.action\.terminal\.new\\\)/);
+  });
+});
+
+describe('webviewUtils', () => {
+  it('generates alphanumeric unique cryptographic nonces', () => {
+    const n1 = createNonce();
+    const n2 = createNonce();
+    assert.ok(n1.length >= 20);
+    assert.match(n1, /^[A-Za-z0-9]+$/);
+    assert.notEqual(n1, n2);
+  });
+
+  it('escapes HTML special characters', () => {
+    assert.equal(
+      escapeHtml('<script>"\'&</script>'),
+      '&lt;script&gt;&quot;&#39;&amp;&lt;/script&gt;',
+    );
+  });
+
+  it('escapes script-breaking characters when serializing inline JSON', () => {
+    const serialized = serializeForInlineScript('</script>\u2028\u2029');
+    assert.equal(serialized, '"\\u003c/script>\\u2028\\u2029"');
   });
 });
 

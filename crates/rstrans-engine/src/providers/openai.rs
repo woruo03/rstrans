@@ -101,24 +101,105 @@ impl OpenAiProvider {
             EngineError::InvalidResponse(format!("failed to serialize prompt items: {err}"))
         })?;
 
-        let body = json!({
-            "model": self.model,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_payload }
-            ]
-        });
+        let mode = if is_reasoning_model(&self.model) {
+            OpenAiRequestParams::Minimal
+        } else {
+            OpenAiRequestParams::Standard
+        };
 
+        let resp_body = match self
+            .send_chat_request(&system_prompt, &user_payload, mode, cancel)
+            .await
+        {
+            Ok(body) => body,
+            Err(EngineError::HttpStatus { status: 400, body })
+                if mode == OpenAiRequestParams::Standard && is_unsupported_param_400(&body) =>
+            {
+                tracing::debug!(
+                    provider = %self.id,
+                    model = %self.model,
+                    "openai-compatible endpoint rejected optional params with HTTP 400; retrying minimal payload"
+                );
+                self.send_chat_request(
+                    &system_prompt,
+                    &user_payload,
+                    OpenAiRequestParams::Minimal,
+                    cancel,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        extract_assistant_content(&resp_body)
+    }
+
+    async fn send_chat_request(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        params: OpenAiRequestParams,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let body = build_request_body(&self.model, system_prompt, user_payload, params);
         let mut req = self.client.post(&self.endpoint).json(&body);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-
-        let resp_body = send_checked_text(req, cancel).await?;
-        extract_assistant_content(&resp_body)
+        send_checked_text(req, cancel).await
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAiRequestParams {
+    Standard,
+    Minimal,
+}
+
+fn build_request_body(
+    model: &str,
+    system_prompt: &str,
+    user_payload: &str,
+    params: OpenAiRequestParams,
+) -> serde_json::Value {
+    let messages = json!([
+        { "role": "system", "content": system_prompt },
+        { "role": "user", "content": user_payload }
+    ]);
+    match params {
+        OpenAiRequestParams::Standard => json!({
+            "model": model,
+            "temperature": 0.1,
+            "response_format": { "type": "json_object" },
+            "messages": messages,
+        }),
+        OpenAiRequestParams::Minimal => json!({
+            "model": model,
+            "messages": messages,
+        }),
+    }
+}
+
+fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        bare,
+        "o1" | "o3" | "o4" | "gpt-5" | "deepseek-reasoner" | "qwq"
+    ) || ["o1-", "o3-", "o4-", "gpt-5-", "qwq-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+}
+
+fn is_unsupported_param_400(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "temperature",
+        "response_format",
+        "json_object",
+        "unsupported",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 impl TranslationProvider for OpenAiProvider {

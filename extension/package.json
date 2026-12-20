@@ -231,253 +231,470 @@
         }
       ]
     },
-    "configuration": {
-      "title": "RsTrans",
-      "properties": {
-        "rstrans.uiLanguage": {
-          "type": "string",
-          "order": 0,
-          "enum": [
-            "auto",
-            "en",
-            "zh-CN"
-          ],
-          "enumDescriptions": [
-            "%config.uiLanguage.enum.auto%",
-            "%config.uiLanguage.enum.en%",
-            "%config.uiLanguage.enum.zhCN%"
-          ],
-          "default": "auto",
-          "description": "%config.uiLanguage.description%"
-        },
-        "rstrans.languages.target": {
-          "type": "string",
-          "order": 1,
-          "default": "en",
-          "description": "%config.languages.target.description%"
-        },
-        "rstrans.languages.source": {
-          "type": "string",
-          "order": 2,
-          "default": "auto",
-          "description": "%config.languages.source.description%"
-        },
-        "rstrans.languages.secondary": {
-          "type": "string",
-          "order": 3,
-          "default": "zh-CN",
-          "description": "%config.languages.secondary.description%"
-        },
-        "rstrans.languages.skipIfTargetLang": {
-          "type": "boolean",
-          "order": 4,
-          "default": true,
-          "description": "%config.languages.skipIfTargetLang.description%"
-        },
-        "rstrans.providers": {
-          "type": "array",
-          "order": 5,
-          "default": [
-            {
-              "id": "google2",
-              "type": "google2",
-              "enabled": true
-            }
-          ],
-          "description": "%config.providers.description%",
-          "items": {
-            "type": "object",
-            "required": [
-              "id",
-              "type"
+    "configuration": [
+      {
+        "title": "%config.title%",
+        "properties": {
+          "rstrans.uiLanguage": {
+            "type": "string",
+            "order": 1,
+            "enum": [
+              "auto",
+              "en",
+              "zh-CN"
             ],
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1,
-                "description": "%config.providers.id.description%"
-              },
-              "type": {
-                "type": "string",
-                "enum": [
-                  "google2",
-                  "google",
-                  "bing",
-                  "openaiCompatible"
-                ],
-                "description": "%config.providers.type.description%"
-              },
-              "enabled": {
-                "type": "boolean",
-                "default": true,
-                "description": "%config.providers.enabled.description%"
-              },
-              "mirror": {
-                "type": "string",
-                "description": "%config.providers.mirror.description%"
-              },
-              "baseUrl": {
-                "type": "string",
-                "description": "%config.providers.baseUrl.description%"
-              },
-              "model": {
-                "type": "string",
-                "description": "%config.providers.model.description%"
-              },
-              "apiKeySecret": {
-                "type": "string",
-                "description": "%config.providers.apiKeySecret.description%"
-              },
-              "apiKeyEnv": {
-                "type": "string",
-                "description": "%config.providers.apiKeyEnv.description%"
-              },
-              "rateLimit": {
-                "type": "object",
-                "additionalProperties": false,
-                "description": "%config.providers.rateLimit.description%",
-                "properties": {
-                  "maxConcurrency": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 2,
-                    "description": "%config.providers.rateLimit.maxConcurrency.description%"
-                  },
-                  "requestsPerSec": {
-                    "type": "number",
-                    "exclusiveMinimum": 0,
-                    "default": 4,
-                    "description": "%config.providers.rateLimit.requestsPerSec.description%"
-                  },
-                  "burst": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 8,
-                    "description": "%config.providers.rateLimit.burst.description%"
+            "enumDescriptions": [
+              "%config.uiLanguage.enum.auto%",
+              "%config.uiLanguage.enum.en%",
+              "%config.uiLanguage.enum.zhCN%"
+            ],
+            "default": "auto",
+            "description": "%config.uiLanguage.description%"
+          },
+          "rstrans.languages.target": {
+            "type": "string",
+            "order": 2,
+            "default": "en",
+            "description": "%config.languages.target.description%"
+          },
+          "rstrans.languages.source": {
+            "type": "string",
+            "order": 3,
+            "default": "auto",
+            "description": "%config.languages.source.description%"
+          },
+          "rstrans.languages.secondary": {
+            "type": "string",
+            "order": 4,
+            "default": "zh-CN",
+            "description": "%config.languages.secondary.description%"
+          },
+          "rstrans.languages.skipIfTargetLang": {
+            "type": "boolean",
+            "order": 5,
+            "default": true,
+            "description": "%config.languages.skipIfTargetLang.description%"
+          },
+          "rstrans.providers": {
+            "type": "array",
+            "order": 6,
+            "default": [
+              {
+                "id": "google2",
+                "type": "google2",
+                "enabled": true
+              }
+            ],
+            "description": "%config.providers.description%",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "type"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "%config.providers.id.description%"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "google2",
+                    "google",
+                    "bing",
+                    "openaiCompatible"
+                  ],
+                  "description": "%config.providers.type.description%"
+                },
+                "enabled": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "%config.providers.enabled.description%"
+                },
+                "mirror": {
+                  "type": "string",
+                  "description": "%config.providers.mirror.description%"
+                },
+                "baseUrl": {
+                  "type": "string",
+                  "description": "%config.providers.baseUrl.description%"
+                },
+                "model": {
+                  "type": "string",
+                  "description": "%config.providers.model.description%"
+                },
+                "apiKeySecret": {
+                  "type": "string",
+                  "description": "%config.providers.apiKeySecret.description%"
+                },
+                "apiKeyEnv": {
+                  "type": "string",
+                  "description": "%config.providers.apiKeyEnv.description%"
+                },
+                "rateLimit": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "%config.providers.rateLimit.description%",
+                  "properties": {
+                    "maxConcurrency": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 2,
+                      "description": "%config.providers.rateLimit.maxConcurrency.description%"
+                    },
+                    "requestsPerSec": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "default": 4,
+                      "description": "%config.providers.rateLimit.requestsPerSec.description%"
+                    },
+                    "burst": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 8,
+                      "description": "%config.providers.rateLimit.burst.description%"
+                    }
                   }
-                }
-              },
-              "batch": {
-                "type": "object",
-                "additionalProperties": false,
-                "description": "%config.providers.batch.description%",
-                "properties": {
-                  "maxItems": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 20,
-                    "description": "%config.providers.batch.maxItems.description%"
-                  },
-                  "maxChars": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 4000,
-                    "description": "%config.providers.batch.maxChars.description%"
+                },
+                "batch": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "%config.providers.batch.description%",
+                  "properties": {
+                    "maxItems": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 20,
+                      "description": "%config.providers.batch.maxItems.description%"
+                    },
+                    "maxChars": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 4000,
+                      "description": "%config.providers.batch.maxChars.description%"
+                    }
                   }
+                },
+                "timeoutMs": {
+                  "type": "integer",
+                  "minimum": 500,
+                  "description": "%config.providers.timeoutMs.description%"
                 }
-              },
-              "timeoutMs": {
-                "type": "integer",
-                "minimum": 500,
-                "description": "%config.providers.timeoutMs.description%"
               }
             }
+          },
+          "rstrans.network.proxy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "order": 7,
+            "default": null,
+            "description": "%config.network.proxy.description%"
+          },
+          "rstrans.hover.enabled": {
+            "type": "boolean",
+            "order": 8,
+            "default": false,
+            "description": "%config.hover.enabled.description%"
+          },
+          "rstrans.hover.contentMode": {
+            "type": "string",
+            "order": 9,
+            "enum": [
+              "replace",
+              "appendBelow"
+            ],
+            "enumDescriptions": [
+              "%config.hover.contentMode.enum.replace%",
+              "%config.hover.contentMode.enum.appendBelow%"
+            ],
+            "default": "replace",
+            "description": "%config.hover.contentMode.description%"
+          },
+          "rstrans.hover.translateComments": {
+            "type": "boolean",
+            "order": 10,
+            "default": true,
+            "description": "%config.hover.translateComments.description%"
+          },
+          "rstrans.hover.translateStrings": {
+            "type": "boolean",
+            "order": 11,
+            "default": true,
+            "description": "%config.hover.translateStrings.description%"
+          },
+          "rstrans.hover.translateLsp": {
+            "type": "boolean",
+            "order": 12,
+            "default": true,
+            "description": "%config.hover.translateLsp.description%"
+          },
+          "rstrans.hover.translateDiagnostics": {
+            "type": "boolean",
+            "order": 13,
+            "default": true,
+            "description": "%config.hover.translateDiagnostics.description%"
+          },
+          "rstrans.markdown.defaultViewMode": {
+            "type": "string",
+            "order": 14,
+            "enum": [
+              "bilingual",
+              "replace"
+            ],
+            "enumDescriptions": [
+              "%config.markdown.defaultViewMode.enum.bilingual%",
+              "%config.markdown.defaultViewMode.enum.replace%"
+            ],
+            "default": "bilingual",
+            "description": "%config.markdown.defaultViewMode.description%"
+          },
+          "rstrans.cache.enabled": {
+            "type": "boolean",
+            "order": 15,
+            "default": true,
+            "description": "%config.cache.enabled.description%"
+          },
+          "rstrans.glossary.doNotTranslate": {
+            "type": "array",
+            "order": 16,
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "description": "%config.glossary.doNotTranslate.description%"
+          },
+          "rstrans.glossary.terms": {
+            "type": "object",
+            "order": 17,
+            "default": {},
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "%config.glossary.terms.description%"
           }
-        },
-        "rstrans.network.proxy": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "order": 6,
-          "default": null,
-          "description": "%config.network.proxy.description%"
-        },
-        "rstrans.hover.enabled": {
-          "type": "boolean",
-          "order": 7,
-          "default": false,
-          "description": "%config.hover.enabled.description%"
-        },
-        "rstrans.hover.contentMode": {
-          "type": "string",
-          "order": 8,
-          "enum": [
-            "replace",
-            "appendBelow"
-          ],
-          "enumDescriptions": [
-            "%config.hover.contentMode.enum.replace%",
-            "%config.hover.contentMode.enum.appendBelow%"
-          ],
-          "default": "replace",
-          "description": "%config.hover.contentMode.description%"
-        },
-        "rstrans.hover.translateComments": {
-          "type": "boolean",
-          "order": 9,
-          "default": true,
-          "description": "%config.hover.translateComments.description%"
-        },
-        "rstrans.hover.translateStrings": {
-          "type": "boolean",
-          "order": 10,
-          "default": true,
-          "description": "%config.hover.translateStrings.description%"
-        },
-        "rstrans.hover.translateLsp": {
-          "type": "boolean",
-          "order": 11,
-          "default": true,
-          "description": "%config.hover.translateLsp.description%"
-        },
-        "rstrans.hover.translateDiagnostics": {
-          "type": "boolean",
-          "order": 12,
-          "default": true,
-          "description": "%config.hover.translateDiagnostics.description%"
-        },
-        "rstrans.markdown.defaultViewMode": {
-          "type": "string",
-          "order": 15,
-          "enum": [
-            "bilingual",
-            "replace"
-          ],
-          "enumDescriptions": [
-            "%config.markdown.defaultViewMode.enum.bilingual%",
-            "%config.markdown.defaultViewMode.enum.replace%"
-          ],
-          "default": "bilingual",
-          "description": "%config.markdown.defaultViewMode.description%"
-        },
-        "rstrans.cache.enabled": {
-          "type": "boolean",
-          "order": 16,
-          "default": true,
-          "description": "%config.cache.enabled.description%"
-        },
-        "rstrans.glossary.doNotTranslate": {
-          "type": "array",
-          "order": 17,
-          "default": [],
-          "items": {
-            "type": "string"
+        }
+      },
+      {
+        "title": "%config.advanced.title%",
+        "properties": {
+          "rstrans.network.timeoutMs": {
+            "type": "integer",
+            "order": 1,
+            "minimum": 500,
+            "default": 15000,
+            "description": "%config.network.timeoutMs.description%"
           },
-          "description": "%config.glossary.doNotTranslate.description%"
-        },
-        "rstrans.glossary.terms": {
-          "type": "object",
-          "order": 18,
-          "default": {},
-          "additionalProperties": {
-            "type": "string"
+          "rstrans.circuitBreaker.baseCooldownSecs": {
+            "type": "integer",
+            "order": 2,
+            "minimum": 1,
+            "default": 30,
+            "description": "%config.circuitBreaker.baseCooldownSecs.description%"
           },
-          "description": "%config.glossary.terms.description%"
+          "rstrans.circuitBreaker.captchaBaseCooldownSecs": {
+            "type": "integer",
+            "order": 3,
+            "minimum": 1,
+            "default": 60,
+            "description": "%config.circuitBreaker.captchaBaseCooldownSecs.description%"
+          },
+          "rstrans.circuitBreaker.maxCooldownSecs": {
+            "type": "integer",
+            "order": 4,
+            "minimum": 1,
+            "default": 300,
+            "description": "%config.circuitBreaker.maxCooldownSecs.description%"
+          },
+          "rstrans.circuitBreaker.failureThreshold": {
+            "type": "integer",
+            "order": 5,
+            "minimum": 1,
+            "default": 3,
+            "description": "%config.circuitBreaker.failureThreshold.description%"
+          },
+          "rstrans.circuitBreaker.jitterRatio": {
+            "type": "number",
+            "order": 6,
+            "minimum": 0,
+            "maximum": 0.5,
+            "default": 0.1,
+            "description": "%config.circuitBreaker.jitterRatio.description%"
+          },
+          "rstrans.cache.maxMemoryEntries": {
+            "type": "integer",
+            "order": 7,
+            "minimum": 100,
+            "default": 5000,
+            "description": "%config.cache.maxMemoryEntries.description%"
+          },
+          "rstrans.cache.maxDiskEntries": {
+            "type": "integer",
+            "order": 8,
+            "minimum": 100,
+            "default": 100000,
+            "description": "%config.cache.maxDiskEntries.description%"
+          },
+          "rstrans.cache.ttlDays": {
+            "type": "integer",
+            "order": 9,
+            "minimum": 1,
+            "default": 30,
+            "description": "%config.cache.ttlDays.description%"
+          },
+          "rstrans.extract.maxFileSizeBytes": {
+            "type": "integer",
+            "order": 10,
+            "minimum": 1024,
+            "default": 2097152,
+            "description": "%config.extract.maxFileSizeBytes.description%"
+          },
+          "rstrans.extract.mergeAdjacentLineComments": {
+            "type": "boolean",
+            "order": 11,
+            "default": true,
+            "description": "%config.extract.mergeAdjacentLineComments.description%"
+          },
+          "rstrans.extract.filterTrivialStrings": {
+            "type": "boolean",
+            "order": 12,
+            "default": true,
+            "description": "%config.extract.filterTrivialStrings.description%"
+          },
+          "rstrans.hover.debounceMs": {
+            "type": "integer",
+            "order": 13,
+            "minimum": 0,
+            "default": 100,
+            "description": "%config.hover.debounceMs.description%"
+          },
+          "rstrans.hover.showReplaceAction": {
+            "type": "boolean",
+            "order": 14,
+            "default": true,
+            "description": "%config.hover.showReplaceAction.description%"
+          },
+          "rstrans.browse.viewportBufferLines": {
+            "type": "integer",
+            "order": 15,
+            "minimum": 0,
+            "default": 15,
+            "description": "%config.browse.viewportBufferLines.description%"
+          },
+          "rstrans.browse.scrollDebounceMs": {
+            "type": "integer",
+            "order": 16,
+            "minimum": 0,
+            "default": 300,
+            "description": "%config.browse.scrollDebounceMs.description%"
+          },
+          "rstrans.browse.maxLineWidth": {
+            "type": "integer",
+            "order": 17,
+            "minimum": 20,
+            "default": 80,
+            "description": "%config.browse.maxLineWidth.description%"
+          },
+          "rstrans.browse.rememberPerWorkspace": {
+            "type": "boolean",
+            "order": 18,
+            "default": false,
+            "description": "%config.browse.rememberPerWorkspace.description%"
+          },
+          "rstrans.editAssist.bidirectionalReplace": {
+            "type": "boolean",
+            "order": 19,
+            "default": true,
+            "description": "%config.editAssist.bidirectionalReplace.description%"
+          },
+          "rstrans.editAssist.preserveCommentPrefix": {
+            "type": "boolean",
+            "order": 20,
+            "default": true,
+            "description": "%config.editAssist.preserveCommentPrefix.description%"
+          },
+          "rstrans.editAssist.varNameStyles": {
+            "type": "array",
+            "order": 21,
+            "minItems": 1,
+            "uniqueItems": true,
+            "default": [
+              "camelCase",
+              "PascalCase",
+              "snake_case",
+              "SCREAMING_SNAKE_CASE",
+              "kebab-case"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "camelCase",
+                "PascalCase",
+                "snake_case",
+                "SCREAMING_SNAKE_CASE",
+                "kebab-case"
+              ]
+            },
+            "description": "%config.editAssist.varNameStyles.description%"
+          },
+          "rstrans.markdown.editDebounceMs": {
+            "type": "integer",
+            "order": 22,
+            "minimum": 0,
+            "default": 400,
+            "description": "%config.markdown.editDebounceMs.description%"
+          },
+          "rstrans.markdown.syncScroll": {
+            "type": "boolean",
+            "order": 23,
+            "default": true,
+            "description": "%config.markdown.syncScroll.description%"
+          },
+          "rstrans.glossary.enabled": {
+            "type": "boolean",
+            "order": 24,
+            "default": true,
+            "description": "%config.glossary.enabled.description%"
+          },
+          "rstrans.glossary.useBuiltinTechTerms": {
+            "type": "boolean",
+            "order": 25,
+            "default": true,
+            "description": "%config.glossary.useBuiltinTechTerms.description%"
+          },
+          "rstrans.sidebar.historyEnabled": {
+            "type": "boolean",
+            "order": 26,
+            "default": true,
+            "description": "%config.sidebar.historyEnabled.description%"
+          },
+          "rstrans.sidebar.maxHistoryEntries": {
+            "type": "integer",
+            "order": 27,
+            "minimum": 1,
+            "default": 200,
+            "description": "%config.sidebar.maxHistoryEntries.description%"
+          },
+          "rstrans.logging.level": {
+            "type": "string",
+            "order": 28,
+            "enum": [
+              "error",
+              "warn",
+              "info",
+              "debug",
+              "trace"
+            ],
+            "default": "info",
+            "description": "%config.logging.level.description%"
+          }
         }
       }
-    },
+    ],
     "submenus": [
       {
         "id": "rstrans.contextMenu",

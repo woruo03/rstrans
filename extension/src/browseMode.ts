@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import { updateBrowseRememberedUris } from './config';
 import type { DocSyncManager } from './docSync';
 import { formatMarkdownHardBreaks, isSupportedDocumentScheme } from './helpers';
 import { getMessages } from './i18n';
@@ -33,12 +32,13 @@ interface ActiveBrowseState {
   ignoreVisibleRangeUntil: number;
 }
 
+const REMEMBERED_URIS_STATE_KEY = 'rstrans.browse.rememberedUris';
+
 interface CachedBrowseConfig {
   viewportBufferLines: number;
   scrollDebounceMs: number;
   maxLineWidth: number;
   rememberPerWorkspace: boolean;
-  rememberedUris: string[];
 }
 
 function commentKey(c: RenderedComment): string {
@@ -71,20 +71,21 @@ function mergeInterval(intervals: LineInterval[], start: number, end: number): L
 export class BrowseModeController implements vscode.Disposable {
   private readonly states = new Map<string, ActiveBrowseState>();
   private readonly scrollTimers = new Map<string, NodeJS.Timeout>();
+  private readonly catchUpTimers = new Map<string, NodeJS.Timeout>();
   private readonly inFlightCancels = new Map<string, () => void>();
+  private readonly oversizedWarnedUris = new Set<string>();
   private readonly disposables: vscode.Disposable[] = [];
 
   private readonly loadingDecoration: vscode.TextEditorDecorationType;
   private readonly fallbackAfterDecoration: vscode.TextEditorDecorationType;
-  private onActiveChange?: (active: boolean) => void;
 
   private browseConfig: CachedBrowseConfig = {
     viewportBufferLines: 15,
     scrollDebounceMs: 300,
     maxLineWidth: 80,
     rememberPerWorkspace: false,
-    rememberedUris: [],
   };
+  private rememberedUris: string[] = [];
   private wasAllCooling = false;
 
   constructor(
@@ -93,9 +94,11 @@ export class BrowseModeController implements vscode.Disposable {
     private readonly statusBar: StatusBarController,
     private readonly codeLens: PlaceholderCodeLensProvider,
     private readonly logger: Logger,
-    loadingIconPath?: string,
+    loadingIconPath: string | undefined,
+    private readonly workspaceState: vscode.Memento,
   ) {
     this.refreshConfig();
+    this.rememberedUris = this.loadRememberedUris();
 
     this.loadingDecoration = vscode.window.createTextEditorDecorationType(
       loadingIconPath
@@ -134,8 +137,10 @@ export class BrowseModeController implements vscode.Disposable {
         if (!state) {
           return;
         }
-        // Ignore self-inflicted viewport shifts caused by CodeLens insertion/removal.
+        // Ignore self-inflicted viewport shifts caused by CodeLens insertion/removal,
+        // but schedule a trailing catch-up check so genuine rapid scrolling isn't lost.
         if (Date.now() < state.ignoreVisibleRangeUntil) {
+          this.scheduleCatchUpCheck(uri, state.ignoreVisibleRangeUntil);
           return;
         }
         // Skip scanning if all currently visible lines are already covered in cache for this version.
@@ -153,21 +158,50 @@ export class BrowseModeController implements vscode.Disposable {
       vscode.workspace.onDidChangeTextDocument((event) => {
         const uri = event.document.uri.toString();
         const state = this.states.get(uri);
-        if (!state) {
+        if (!state || event.contentChanges.length === 0) {
           return;
         }
-        // Document changed: invalidate scanned coverage so edited lines are re-translated.
+        // Document changed: invalidate scanned coverage and affected comment cache entries.
         state.scannedIntervals = [];
+        const hasLineCountDelta = event.contentChanges.some(
+          (c) => c.range.end.line - c.range.start.line !== c.text.split('\n').length - 1,
+        );
+        let cacheInvalidated = false;
+        if (hasLineCountDelta) {
+          const minStartLine = Math.min(...event.contentChanges.map((c) => c.range.start.line));
+          for (const [key, comment] of state.commentCache) {
+            if (comment.blockRange.end.line >= minStartLine - 1) {
+              state.commentCache.delete(key);
+              cacheInvalidated = true;
+            }
+          }
+        } else {
+          for (const [key, comment] of state.commentCache) {
+            const affected = event.contentChanges.some(
+              (c) =>
+                comment.blockRange.end.line >= c.range.start.line - 1 &&
+                comment.blockRange.start.line <= c.range.end.line + 1,
+            );
+            if (affected) {
+              state.commentCache.delete(key);
+              cacheInvalidated = true;
+            }
+          }
+        }
         const editor = vscode.window.visibleTextEditors.find(
           (e) => e.document.uri.toString() === uri,
         );
         if (editor) {
+          if (cacheInvalidated) {
+            this.applyDecorations(editor);
+          }
           this.scheduleViewportScan(editor, false);
         }
       }),
       vscode.workspace.onDidCloseTextDocument((doc) => {
         const uri = doc.uri.toString();
         this.cancelPending(uri);
+        this.oversizedWarnedUris.delete(uri);
         this.states.delete(uri);
         this.codeLens.clear(uri);
         this.updateContextKeys(vscode.window.activeTextEditor);
@@ -183,21 +217,12 @@ export class BrowseModeController implements vscode.Disposable {
 
   refreshConfig(): void {
     const cfg = vscode.workspace.getConfiguration('rstrans');
-    const rememberedRaw = cfg.get<string[]>('browse.rememberedUris', []);
     this.browseConfig = {
       viewportBufferLines: Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15)),
       scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
       maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
       rememberPerWorkspace: cfg.get<boolean>('browse.rememberPerWorkspace', false),
-      rememberedUris: Array.isArray(rememberedRaw)
-        ? rememberedRaw.filter((s) => typeof s === 'string')
-        : [],
     };
-  }
-
-  setOnActiveChange(listener: (active: boolean) => void): void {
-    this.onActiveChange = listener;
-    this.onActiveChange(this.isActiveForActiveEditor());
   }
 
   isActiveForActiveEditor(): boolean {
@@ -207,10 +232,6 @@ export class BrowseModeController implements vscode.Disposable {
 
   isActiveFor(uri: string): boolean {
     return this.states.has(uri);
-  }
-
-  hasAnyActive(): boolean {
-    return this.states.size > 0;
   }
 
   handleStatusNotification(status: StatusNotification): void {
@@ -235,16 +256,24 @@ export class BrowseModeController implements vscode.Disposable {
     }
   }
 
-  async enable(): Promise<void> {
+  private getSupportedActiveEditor(): vscode.TextEditor | undefined {
     const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      return undefined;
+    }
+    if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
+      vscode.window.showWarningMessage(getMessages().browseMode.unsupportedScheme);
+      return undefined;
+    }
+    return editor;
+  }
+
+  async enable(): Promise<void> {
+    const editor = this.getSupportedActiveEditor();
     if (!editor) {
       return;
     }
     const uri = editor.document.uri.toString();
-    if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage(getMessages().browseMode.unsupportedScheme);
-      return;
-    }
     if (!this.states.has(uri)) {
       this.enableForEditor(editor);
       await this.persistRememberedUri(uri, true);
@@ -264,15 +293,11 @@ export class BrowseModeController implements vscode.Disposable {
   }
 
   async toggle(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
+    const editor = this.getSupportedActiveEditor();
     if (!editor) {
       return;
     }
     const uri = editor.document.uri.toString();
-    if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
-      vscode.window.showWarningMessage(getMessages().browseMode.unsupportedScheme);
-      return;
-    }
 
     if (this.states.has(uri)) {
       this.disableForEditor(editor);
@@ -284,11 +309,14 @@ export class BrowseModeController implements vscode.Disposable {
   }
 
   rescanActiveEditors(): void {
+    for (const state of this.states.values()) {
+      state.commentCache.clear();
+      state.scannedIntervals = [];
+      state.lastRenderedVersion = -1;
+      this.codeLens.clear(state.uri);
+    }
     for (const editor of vscode.window.visibleTextEditors) {
-      const state = this.states.get(editor.document.uri.toString());
-      if (state) {
-        state.commentCache.clear();
-        state.scannedIntervals = [];
+      if (this.states.has(editor.document.uri.toString())) {
         this.scheduleViewportScan(editor, true);
       }
     }
@@ -312,6 +340,7 @@ export class BrowseModeController implements vscode.Disposable {
   private disableForEditor(editor: vscode.TextEditor): void {
     const uri = editor.document.uri.toString();
     this.cancelPending(uri);
+    this.oversizedWarnedUris.delete(uri);
     this.states.delete(uri);
     this.codeLens.clear(uri);
     editor.setDecorations(this.loadingDecoration, []);
@@ -319,12 +348,53 @@ export class BrowseModeController implements vscode.Disposable {
     this.updateContextKeys(vscode.window.activeTextEditor);
   }
 
+  private loadRememberedUris(): string[] {
+    const stored = this.workspaceState.get<string[]>(REMEMBERED_URIS_STATE_KEY);
+    if (Array.isArray(stored)) {
+      return stored.filter((s) => typeof s === 'string');
+    }
+
+    // One-time migration from legacy settings.json `rstrans.browse.rememberedUris`.
+    const cfg = vscode.workspace.getConfiguration('rstrans');
+    const inspected = cfg.inspect<string[]>('browse.rememberedUris');
+    const candidates = [
+      ...(Array.isArray(inspected?.workspaceFolderValue) ? inspected.workspaceFolderValue : []),
+      ...(Array.isArray(inspected?.workspaceValue) ? inspected.workspaceValue : []),
+      ...(Array.isArray(inspected?.globalValue) ? inspected.globalValue : []),
+    ];
+    const migratedSet = new Set<string>();
+    for (const raw of candidates) {
+      if (typeof raw !== 'string') {
+        continue;
+      }
+      try {
+        if (isSupportedDocumentScheme(vscode.Uri.parse(raw).scheme)) {
+          migratedSet.add(raw);
+        }
+      } catch {
+        // Ignore malformed legacy URIs
+      }
+    }
+    const migrated = Array.from(migratedSet);
+    void this.workspaceState.update(REMEMBERED_URIS_STATE_KEY, migrated);
+    if (inspected?.globalValue !== undefined) {
+      void cfg.update('browse.rememberedUris', undefined, vscode.ConfigurationTarget.Global);
+    }
+    if (inspected?.workspaceValue !== undefined) {
+      void cfg.update('browse.rememberedUris', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+    return migrated;
+  }
+
   private maybeRestoreRemembered(editor: vscode.TextEditor): void {
     if (!this.browseConfig.rememberPerWorkspace) {
       return;
     }
+    if (!isSupportedDocumentScheme(editor.document.uri.scheme)) {
+      return;
+    }
     const uri = editor.document.uri.toString();
-    if (this.browseConfig.rememberedUris.includes(uri) && !this.states.has(uri)) {
+    if (this.rememberedUris.includes(uri) && !this.states.has(uri)) {
       this.enableForEditor(editor);
     }
   }
@@ -333,22 +403,52 @@ export class BrowseModeController implements vscode.Disposable {
     if (!this.browseConfig.rememberPerWorkspace) {
       return;
     }
-    const current = new Set(this.browseConfig.rememberedUris);
+    const current = new Set(this.rememberedUris);
     if (active) {
       current.add(uri);
     } else {
       current.delete(uri);
     }
     const next = Array.from(current);
-    this.browseConfig.rememberedUris = next;
-    await updateBrowseRememberedUris(next);
+    this.rememberedUris = next;
+    await this.workspaceState.update(REMEMBERED_URIS_STATE_KEY, next);
   }
 
   private updateContextKeys(editor?: vscode.TextEditor): void {
     const active = editor ? this.states.has(editor.document.uri.toString()) : false;
     void vscode.commands.executeCommand('setContext', 'rstrans.browseModeActive', active);
     this.statusBar.setBrowseActive(active || this.states.size > 0);
-    this.onActiveChange?.(active);
+  }
+
+  private scheduleCatchUpCheck(uri: string, ignoreUntil: number): void {
+    if (this.catchUpTimers.has(uri)) {
+      return;
+    }
+    const delay = Math.max(20, ignoreUntil - Date.now() + 20);
+    const timer = setTimeout(() => {
+      this.catchUpTimers.delete(uri);
+      const state = this.states.get(uri);
+      if (!state) {
+        return;
+      }
+      const liveEditor = vscode.window.visibleTextEditors.find(
+        (e) => e.document.uri.toString() === uri,
+      );
+      if (!liveEditor) {
+        return;
+      }
+      if (
+        state.lastRenderedVersion === liveEditor.document.version &&
+        liveEditor.visibleRanges.length > 0 &&
+        liveEditor.visibleRanges.every((r) =>
+          isRangeCovered(state.scannedIntervals, r.start.line, r.end.line),
+        )
+      ) {
+        return;
+      }
+      this.scheduleViewportScan(liveEditor, false);
+    }, delay);
+    this.catchUpTimers.set(uri, timer);
   }
 
   private scheduleViewportScan(editor: vscode.TextEditor, immediate: boolean): void {
@@ -387,8 +487,13 @@ export class BrowseModeController implements vscode.Disposable {
     state.pausedByCooldown = false;
 
     if (!this.docSync.ensureSynced(editor.document)) {
+      if (this.docSync.isOversized(uri) && !this.oversizedWarnedUris.has(uri)) {
+        this.oversizedWarnedUris.add(uri);
+        vscode.window.showWarningMessage(getMessages().browseMode.oversizedFile);
+      }
       return;
     }
+    this.oversizedWarnedUris.delete(uri);
 
     const prevCancel = this.inFlightCancels.get(uri);
     if (prevCancel) {
@@ -465,6 +570,17 @@ export class BrowseModeController implements vscode.Disposable {
       currentState.pausedByCooldown = true;
     }
 
+    const liveEditor = vscode.window.visibleTextEditors.find(
+      (e) => e.document.uri.toString() === uri,
+    );
+    if (
+      !liveEditor ||
+      docVersion < currentState.lastRenderedVersion ||
+      liveEditor.document.version !== docVersion
+    ) {
+      return;
+    }
+
     // If document version changed since last render, replace cache cleanly; otherwise merge
     // so scrolling never drops already-translated CodeLenses or causes layout thrashing.
     if (currentState.lastRenderedVersion !== docVersion) {
@@ -483,17 +599,14 @@ export class BrowseModeController implements vscode.Disposable {
       }
     }
 
-    const maxLine = Math.max(0, editor.document.lineCount - 1);
+    const maxLine = Math.max(0, liveEditor.document.lineCount - 1);
     for (const r of requestedRanges) {
       const covStart = Math.max(0, r.start.line - bufferLines);
       const covEnd = Math.min(maxLine, r.end.line + bufferLines);
       currentState.scannedIntervals = mergeInterval(currentState.scannedIntervals, covStart, covEnd);
     }
 
-    const liveEditor = vscode.window.visibleTextEditors.find(
-      (e) => e.document.uri.toString() === uri,
-    );
-    if (liveEditor && (cacheChanged || currentState.commentCache.size === 0)) {
+    if (cacheChanged || currentState.commentCache.size === 0) {
       this.applyDecorations(liveEditor);
     }
   }
@@ -557,6 +670,11 @@ export class BrowseModeController implements vscode.Disposable {
       clearTimeout(timer);
       this.scrollTimers.delete(uri);
     }
+    const catchUpTimer = this.catchUpTimers.get(uri);
+    if (catchUpTimer) {
+      clearTimeout(catchUpTimer);
+      this.catchUpTimers.delete(uri);
+    }
     const cancel = this.inFlightCancels.get(uri);
     if (cancel) {
       cancel();
@@ -569,10 +687,15 @@ export class BrowseModeController implements vscode.Disposable {
       clearTimeout(timer);
     }
     this.scrollTimers.clear();
+    for (const timer of this.catchUpTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.catchUpTimers.clear();
     for (const cancel of this.inFlightCancels.values()) {
       cancel();
     }
     this.inFlightCancels.clear();
+    this.oversizedWarnedUris.clear();
     this.states.clear();
     this.loadingDecoration.dispose();
     this.fallbackAfterDecoration.dispose();

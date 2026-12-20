@@ -9,8 +9,10 @@ import {
   JSONRPC_VERSION,
   RpcErrorCodes,
   RpcMethods,
+  type CancelParams,
   type LogLevel,
   type LogNotification,
+  type PingResponse,
   type RequestId,
   type RpcError,
   type RpcNotification,
@@ -102,7 +104,7 @@ export class RpcClient implements vscode.Disposable {
       const msg = getMessages().notifications.daemonBinaryMissing;
       this.options.logger.error('rpc', msg);
       this.setConnected(false);
-      return;
+      throw new Error(msg);
     }
 
     fs.mkdirSync(this.options.cacheDir, { recursive: true });
@@ -122,12 +124,10 @@ export class RpcClient implements vscode.Disposable {
       this.options.logger.error('rpc', `Failed to spawn daemon: ${String(err)}`);
       this.setConnected(false);
       this.scheduleRestart();
-      return;
+      throw err instanceof Error ? err : new Error(String(err));
     }
 
     this.process = child;
-    this.setConnected(true);
-    this.startPingTimer();
 
     child.stdout.on('data', (chunk: Buffer) => {
       this.lastActivityMs = Date.now();
@@ -150,6 +150,16 @@ export class RpcClient implements vscode.Disposable {
 
     child.on('error', (err) => {
       this.options.logger.error('rpc', `Daemon process error: ${err.message}`);
+      if (this.process !== child) {
+        return;
+      }
+      this.process = null;
+      this.stopPingTimer();
+      this.setConnected(false);
+      this.rejectAllPending(new Error(`Daemon process error: ${err.message}`));
+      if (!this.disposed && !this.shuttingDown) {
+        this.scheduleRestart();
+      }
     });
 
     child.on('exit', (code, signal) => {
@@ -174,12 +184,25 @@ export class RpcClient implements vscode.Disposable {
       }
     });
 
-    // Reset backoff counter once the daemon responds to ping
+    // Only transition to connected after SYSTEM_PING succeeds.
     try {
-      await this.request(RpcMethods.SYSTEM_PING, {}, 5000);
+      await this.request<PingResponse>(RpcMethods.SYSTEM_PING, {}, 5000);
       this.restartCount = 0;
+      this.setConnected(true);
+      this.startPingTimer();
     } catch (err) {
       this.options.logger.warn('rpc', `Initial ping failed: ${String(err)}`);
+      if (this.process === child) {
+        await this.stopGracefully();
+      }
+      this.setConnected(false);
+      if (!this.disposed) {
+        this.shuttingDown = false;
+        if (this.restartTimer === null) {
+          this.scheduleRestart();
+        }
+      }
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -289,7 +312,8 @@ export class RpcClient implements vscode.Disposable {
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
           if (this.pending.delete(id)) {
-            this.notify(RpcMethods.CANCEL_REQUEST, { id });
+            const cancelParams: CancelParams = { id };
+        this.notify(RpcMethods.CANCEL_REQUEST, cancelParams);
             reject(new Error(`RPC request timed out: ${method} (${timeoutMs}ms)`));
           }
         }, timeoutMs);
@@ -310,7 +334,8 @@ export class RpcClient implements vscode.Disposable {
         if (pending.timer) {
           clearTimeout(pending.timer);
         }
-        this.notify(RpcMethods.CANCEL_REQUEST, { id });
+        const cancelParams: CancelParams = { id };
+        this.notify(RpcMethods.CANCEL_REQUEST, cancelParams);
         pending.reject(
           new JsonRpcError({
             code: RpcErrorCodes.REQUEST_CANCELLED,
@@ -426,7 +451,12 @@ export class RpcClient implements vscode.Disposable {
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       void (async () => {
-        await this.start();
+        try {
+          await this.start();
+        } catch (err) {
+          this.options.logger.error('rpc', `Daemon restart attempt failed: ${String(err)}`);
+          return;
+        }
         if (this.connected) {
           try {
             await this.options.onRestart();
@@ -483,11 +513,23 @@ export class RpcClient implements vscode.Disposable {
     this.pending.clear();
   }
 
-  dispose(): void {
+  private disposePromise: Promise<void> | null = null;
+
+  async disposeAsync(): Promise<void> {
+    if (this.disposePromise) {
+      return this.disposePromise;
+    }
     this.disposed = true;
     this.clearRestartTimer();
     this.stopPingTimer();
-    this.rejectAllPending(new Error('RpcClient disposed'));
-    void this.stopGracefully();
+    this.disposePromise = (async () => {
+      await this.stopGracefully();
+      this.rejectAllPending(new Error('RpcClient disposed'));
+    })();
+    return this.disposePromise;
+  }
+
+  dispose(): void {
+    void this.disposeAsync();
   }
 }

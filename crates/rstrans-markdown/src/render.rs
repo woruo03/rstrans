@@ -90,6 +90,8 @@ struct FragmentRenderer<'a> {
     table_state: TableState,
     image_state: Option<ImageState>,
     nested_code: Option<NestedCodeState>,
+    list_depth: usize,
+    root_ol_start_override: Option<u64>,
 }
 
 /// Collect translatable segment items for all changed blocks (deduplicated by block hash).
@@ -194,6 +196,7 @@ pub fn render_block_html(
                 &full_text,
                 &masked,
                 TextSource::Original,
+                block.ordered_item_number,
             ));
         } else {
             match view_mode {
@@ -203,6 +206,7 @@ pub fn render_block_html(
                         &full_text,
                         &masked,
                         TextSource::Original,
+                        block.ordered_item_number,
                     ));
                     out.push_str("</div><div class=\"rst-tr\">");
                     out.push_str(&render_masked_fragment(
@@ -212,6 +216,7 @@ pub fn render_block_html(
                             segments: translated_segments,
                             cursor: 0,
                         },
+                        block.ordered_item_number,
                     ));
                     out.push_str("</div>");
                 }
@@ -223,6 +228,7 @@ pub fn render_block_html(
                             segments: translated_segments,
                             cursor: 0,
                         },
+                        block.ordered_item_number,
                     ));
                 }
             }
@@ -294,9 +300,9 @@ fn heading_tag(level: HeadingLevel) -> &'static str {
 fn alignment_attr(alignment: Alignment) -> &'static str {
     match alignment {
         Alignment::None => "",
-        Alignment::Left => " style=\"text-align:left;\"",
-        Alignment::Center => " style=\"text-align:center;\"",
-        Alignment::Right => " style=\"text-align:right;\"",
+        Alignment::Left => " class=\"rst-align-left\"",
+        Alignment::Center => " class=\"rst-align-center\"",
+        Alignment::Right => " class=\"rst-align-right\"",
     }
 }
 
@@ -304,6 +310,7 @@ fn render_masked_fragment(
     full_text: &str,
     masked: &MaskedMarkdown,
     source: TextSource<'_>,
+    root_ol_start_override: Option<u64>,
 ) -> String {
     let parser = Parser::new_ext(full_text, markdown_options());
     let mut renderer = FragmentRenderer {
@@ -314,6 +321,8 @@ fn render_masked_fragment(
         table_state: TableState::None,
         image_state: None,
         nested_code: None,
+        list_depth: 0,
+        root_ol_start_override,
     };
 
     for event in parser {
@@ -454,7 +463,10 @@ impl FragmentRenderer<'_> {
             }
             Tag::BlockQuote(_) => self.out.push_str("<blockquote>"),
             Tag::List(Some(start)) => self.open_ordered_list(*start),
-            Tag::List(None) => self.out.push_str("<ul>"),
+            Tag::List(None) => {
+                self.list_depth = self.list_depth.saturating_add(1);
+                self.out.push_str("<ul>");
+            }
             Tag::Item => self.out.push_str("<li>"),
             Tag::Emphasis => self.out.push_str("<em>"),
             Tag::Strong => self.out.push_str("<strong>"),
@@ -500,10 +512,16 @@ impl FragmentRenderer<'_> {
     }
 
     fn open_ordered_list(&mut self, start: u64) {
-        if start == 1 {
+        let effective = if self.list_depth == 0 {
+            self.root_ol_start_override.unwrap_or(start)
+        } else {
+            start
+        };
+        self.list_depth = self.list_depth.saturating_add(1);
+        if effective == 1 {
             self.out.push_str("<ol>");
         } else {
-            let _ = write!(self.out, "<ol start=\"{start}\">");
+            let _ = write!(self.out, "<ol start=\"{effective}\">");
         }
     }
 
@@ -599,6 +617,7 @@ impl FragmentRenderer<'_> {
             }
             TagEnd::BlockQuote(_) => self.out.push_str("</blockquote>"),
             TagEnd::List(ordered) => {
+                self.list_depth = self.list_depth.saturating_sub(1);
                 if ordered {
                     self.out.push_str("</ol>");
                 } else {

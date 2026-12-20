@@ -129,6 +129,7 @@ impl RateLimiter {
     }
 
     /// Return the duration the next caller would wait without mutating state (for diagnostics/tests).
+    #[cfg(feature = "test-util")]
     pub fn next_wait_estimate(&self) -> Duration {
         let now = self.clock.now();
         let state = lock_bucket(&self.bucket);

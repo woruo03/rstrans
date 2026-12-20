@@ -15,29 +15,32 @@ export function resolveUiLocale(setting: UiLanguageSetting, vscodeLanguage: stri
   return vscodeLanguage.trim().toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 }
 
-const SHORT_TARGET_LANGUAGE_EN = new Map<string, string>([
-  ['zh-CN', 'ZH'],
-  ['zh-TW', 'TW'],
-  ['en', 'EN'],
-  ['ja', 'JA'],
-  ['ko', 'KO'],
-  ['fr', 'FR'],
-  ['de', 'DE'],
-  ['es', 'ES'],
-  ['ru', 'RU'],
-]);
+export interface SupportedLanguageEntry {
+  code: string;
+  label: string;
+  shortEn: string;
+  shortZh: string;
+}
 
-const SHORT_TARGET_LANGUAGE_ZH = new Map<string, string>([
-  ['zh-CN', '中'],
-  ['zh-TW', '繁'],
-  ['en', 'EN'],
-  ['ja', '日'],
-  ['ko', '韩'],
-  ['fr', 'FR'],
-  ['de', 'DE'],
-  ['es', 'ES'],
-  ['ru', 'RU'],
-]);
+export const SUPPORTED_LANGUAGES: readonly SupportedLanguageEntry[] = [
+  { code: 'zh-CN', label: '简体中文', shortEn: 'ZH', shortZh: '中' },
+  { code: 'zh-TW', label: '繁體中文', shortEn: 'TW', shortZh: '繁' },
+  { code: 'en', label: 'English', shortEn: 'EN', shortZh: 'EN' },
+  { code: 'ja', label: '日本語', shortEn: 'JA', shortZh: '日' },
+  { code: 'ko', label: '한국어', shortEn: 'KO', shortZh: '韩' },
+  { code: 'fr', label: 'Français', shortEn: 'FR', shortZh: 'FR' },
+  { code: 'de', label: 'Deutsch', shortEn: 'DE', shortZh: 'DE' },
+  { code: 'es', label: 'Español', shortEn: 'ES', shortZh: 'ES' },
+  { code: 'ru', label: 'Русский', shortEn: 'RU', shortZh: 'RU' },
+];
+
+const SHORT_TARGET_LANGUAGE_EN = new Map<string, string>(
+  SUPPORTED_LANGUAGES.map((entry) => [entry.code, entry.shortEn]),
+);
+
+const SHORT_TARGET_LANGUAGE_ZH = new Map<string, string>(
+  SUPPORTED_LANGUAGES.map((entry) => [entry.code, entry.shortZh]),
+);
 
 export function getShortTargetLanguageLabelForLocale(code: string, locale: UiLocale): string {
   const table = locale === 'zh-CN' ? SHORT_TARGET_LANGUAGE_ZH : SHORT_TARGET_LANGUAGE_EN;
@@ -47,7 +50,6 @@ export function getShortTargetLanguageLabelForLocale(code: string, locale: UiLoc
 export interface SidebarWebviewStrings {
   pageTitle: string;
   providerPillTitle: string;
-  providerPillTitleWithId: (providerId: string) => string;
   providerPillTitleTemplate: string;
   sourceLangAria: string;
   autoDetect: string;
@@ -176,6 +178,7 @@ export interface UiMessages {
   };
   browseMode: {
     unsupportedScheme: string;
+    oversizedFile: string;
     tooltipHeader: string;
     cacheSuffix: string;
   };
@@ -362,6 +365,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
     },
     browseMode: {
       unsupportedScheme: 'RsTrans: Below-line comment contrast only supports local or untitled files.',
+      oversizedFile: 'RsTrans: Below-line comment contrast skipped this file because it exceeds the maximum file size limit.',
       tooltipHeader: 'Original / Translation',
       cacheSuffix: ' · cached',
     },
@@ -460,7 +464,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       webview: {
         pageTitle: 'RsTrans Quick Translate & History',
         providerPillTitle: 'Open RsTrans Control Center',
-        providerPillTitleWithId: (providerId) => `Open RsTrans Control Center (current: ${providerId})`,
         providerPillTitleTemplate: 'Open RsTrans Control Center (current: {id})',
         sourceLangAria: 'Source language',
         autoDetect: 'Auto detect',
@@ -599,6 +602,7 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
     },
     browseMode: {
       unsupportedScheme: 'RsTrans: 注释下行对照仅支持本地文件或未保存文档。',
+      oversizedFile: 'RsTrans: 当前文件超出大小限制，已跳过注释下行对照。',
       tooltipHeader: '原文 / 译文',
       cacheSuffix: ' · 缓存',
     },
@@ -696,7 +700,6 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
       webview: {
         pageTitle: 'RsTrans 快译与历史',
         providerPillTitle: '打开 RsTrans 控制中心',
-        providerPillTitleWithId: (providerId) => `打开 RsTrans 控制中心（当前: ${providerId}）`,
         providerPillTitleTemplate: '打开 RsTrans 控制中心（当前: {id}）',
         sourceLangAria: '源语言',
         autoDetect: '自动检测',
@@ -754,9 +757,8 @@ export const MESSAGES: Record<UiLocale, UiMessages> = {
   },
 };
 
-export function buildSidebarWebviewStrings(locale: UiLocale): Omit<SidebarWebviewStrings, 'providerPillTitleWithId'> {
-  const { providerPillTitleWithId: _unused, ...rest } = MESSAGES[locale].sidebar.webview;
-  return rest;
+export function buildSidebarWebviewStrings(locale: UiLocale): SidebarWebviewStrings {
+  return { ...MESSAGES[locale].sidebar.webview };
 }
 
 export function buildMarkdownWebviewStrings(locale: UiLocale): MarkdownWebviewStrings {

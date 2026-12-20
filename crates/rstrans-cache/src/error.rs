@@ -27,4 +27,7 @@ pub enum CacheError {
     /// Database schema version is newer than this binary supports.
     #[error("unsupported cache schema version: {0}")]
     UnsupportedSchemaVersion(i64),
+    /// Cache shutdown failed on an earlier or concurrent invocation.
+    #[error("cache shutdown failed: {0}")]
+    ShutdownFailed(String),
 }

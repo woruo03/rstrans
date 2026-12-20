@@ -68,6 +68,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       connected: rpc.isConnected(),
       sourceLang: config.languages.source,
       targetLang: config.languages.target,
+      secondaryLang: config.languages.secondary,
     });
 
     if (!rpc.isConnected()) {
@@ -91,6 +92,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           connected: true,
           sourceLang: config.languages.source,
           targetLang: config.languages.target,
+          secondaryLang: config.languages.secondary,
         });
       }
       logger.debug(
@@ -141,6 +143,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     placeholderCodeLens,
     logger,
     context.asAbsolutePath('media/loading.svg'),
+    context.workspaceState,
   );
   statusBar.setOnCooldownExpired(() => {
     browseMode.resumePausedAfterCooldown();
@@ -158,6 +161,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     placeholderCodeLens,
     browseMode,
     markdownPreview,
+    sidebarView,
     vscode.languages.registerCodeLensProvider(
       [{ scheme: 'file' }, { scheme: 'untitled' }],
       placeholderCodeLens,
@@ -428,8 +432,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     vscode.commands.registerCommand('rstrans.restartDaemon', async () => {
-      await rpc.restart();
-      vscode.window.setStatusBarMessage(getMessages().notifications.daemonRestarted, 2500);
+      try {
+        await rpc.restart();
+        vscode.window.setStatusBarMessage(getMessages().notifications.daemonRestarted, 2500);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error('extension', `Failed to restart rstrans-daemon: ${msg}`);
+        vscode.window.showErrorMessage(getMessages().notifications.daemonStartFailed(msg));
+      }
     }),
   );
 
@@ -448,7 +458,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export async function deactivate(): Promise<void> {
   if (activeRpc) {
-    activeRpc.dispose();
+    const rpc = activeRpc;
     activeRpc = undefined;
+    await rpc.disposeAsync();
   }
 }

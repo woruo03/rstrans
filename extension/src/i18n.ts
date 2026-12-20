@@ -12,7 +12,7 @@ export type { UiLanguageSetting, UiLocale, UiMessages };
 
 const SECTION = 'rstrans';
 
-export function getUiLanguageSetting(): UiLanguageSetting {
+function getUiLanguageSetting(): UiLanguageSetting {
   const raw = vscode.workspace.getConfiguration(SECTION).get<unknown>('uiLanguage', 'auto');
   return normalizeUiLanguageSetting(raw);
 }

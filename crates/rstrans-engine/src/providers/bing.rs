@@ -20,16 +20,11 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, send_cancellable_text, send_checked_text,
+    classify_http_error, push_form_component, send_cancellable_text, send_checked_text,
 };
 
 /// Default Bing Web Translator page URL used to obtain `IG`/`IID`/abuse-prevention tokens.
 pub const DEFAULT_WEB_TRANSLATOR_URL: &str = "https://www.bing.com/translator";
-/// Legacy Edge Bing JWT auth endpoint (retired by Microsoft with HTTP 404; kept for custom proxies).
-pub const DEFAULT_AUTH_URL: &str = "https://edge.microsoft.com/translate/auth";
-/// Legacy Edge Bing translation endpoint (kept for custom proxies / tests).
-pub const DEFAULT_TRANSLATE_URL: &str =
-    "https://api-edge.cognitive.microsofttranslator.com/translate";
 
 const DEFAULT_JWT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_WEB_TOKEN_TTL: Duration = Duration::from_secs(3000);
@@ -569,7 +564,12 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
         }
         if let Some(code) = obj.get("statusCode").and_then(serde_json::Value::as_u64) {
             return match code {
-                400 | 401 | 403 => Err(EngineError::Unauthorized401),
+                401 => Err(EngineError::Unauthorized401),
+                403 => Err(EngineError::QuotaForbidden403),
+                400 => Err(EngineError::HttpStatus {
+                    status: 400,
+                    body: body.chars().take(300).collect(),
+                }),
                 429 => Err(EngineError::RateLimited429 { retry_after: None }),
                 other => Err(EngineError::InvalidResponse(format!(
                     "bing ttranslatev3 error statusCode {other}"
@@ -581,7 +581,7 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
         ));
     }
 
-    let mut translated = parse_bing_response(body, 1)?;
+    let mut translated = parse_bing_value(&root, 1)?;
     translated.pop().ok_or_else(|| {
         EngineError::InvalidResponse("bing ttranslatev3 returned empty array".to_owned())
     })
@@ -612,7 +612,13 @@ fn normalize_bing_lang(lang: &str) -> &str {
 fn parse_bing_response(body: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
     let root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid bing JSON: {err}")))?;
+    parse_bing_value(&root, expected_len)
+}
 
+fn parse_bing_value(
+    root: &serde_json::Value,
+    expected_len: usize,
+) -> Result<Vec<String>, EngineError> {
     let entries = root.as_array().ok_or_else(|| {
         EngineError::InvalidResponse("bing response root is not an array".to_owned())
     })?;
@@ -716,19 +722,4 @@ fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
         push_form_component(&mut out, v);
     }
     out
-}
-
-fn push_form_component(out: &mut String, input: &str) {
-    use std::fmt::Write as _;
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(char::from(b));
-            }
-            b' ' => out.push('+'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
 }

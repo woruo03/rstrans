@@ -118,7 +118,18 @@ fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
 }
 
 fn is_indented_code_line(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
+    let mut col = 0_usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => col += 1,
+            '\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+        if col >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -140,15 +151,7 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 }
 
 fn is_list_item(trimmed: &str) -> bool {
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        return true;
-    }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 {
-        let rest = &trimmed[digits..];
-        return rest.starts_with(". ") || rest.starts_with(") ");
-    }
-    false
+    crate::merge::is_markdown_list_item(trimmed)
 }
 
 fn is_standalone_signature(trimmed: &str) -> bool {
@@ -171,8 +174,19 @@ fn has_code_syntax(text: &str) -> bool {
 }
 
 fn looks_like_sentence(text: &str) -> bool {
-    let word_count = text.split_whitespace().count();
-    word_count >= 5 && text.ends_with('.')
+    let ends_like_sentence = matches!(
+        text.chars().next_back(),
+        Some('.' | '?' | '!' | '。' | '？' | '！')
+    );
+    if !ends_like_sentence {
+        return false;
+    }
+    let has_cjk = text.chars().any(crate::filter::is_cjk);
+    if has_cjk {
+        text.chars().count() >= 6
+    } else {
+        text.split_whitespace().count() >= 5
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +304,17 @@ static methods cannot access this
         assert!(
             cleaned.contains("1. Numbered nested item"),
             "indented nested ordered item preserved: {cleaned}"
+        );
+
+        let mixed = "  \tlet x = 1;\n\ntype 参数: 用于配置选项。";
+        let cleaned_mixed = clean_lsp_markdown(mixed);
+        assert!(
+            !cleaned_mixed.contains("let x = 1;"),
+            "mixed space+tab indented code line stripped: {cleaned_mixed}"
+        );
+        assert!(
+            cleaned_mixed.contains("type 参数: 用于配置选项。"),
+            "CJK sentence ending with 。 preserved: {cleaned_mixed}"
         );
     }
 }

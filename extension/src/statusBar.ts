@@ -166,7 +166,16 @@ export class StatusBarController implements vscode.Disposable {
     this.item.command = display.command;
 
     const md = new vscode.MarkdownString(display.tooltipMarkdown, true);
-    md.isTrusted = true;
+    md.isTrusted = {
+      enabledCommands: [
+        'rstrans.openControlCenter',
+        'rstrans.restartDaemon',
+        'rstrans.openSettings',
+        'rstrans.changeTargetLanguage',
+        'rstrans.manageProviders',
+        'rstrans.resetCircuitBreakers',
+      ],
+    };
     md.supportHtml = false;
     this.item.tooltip = md;
 

@@ -9,7 +9,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    normalize_base_url, send_checked_text,
+    encode_form_component, normalize_base_url, send_checked_text,
 };
 
 /// Default base URL for Google Translate.
@@ -69,6 +69,7 @@ impl GoogleProvider {
     }
 
     /// Construct a [`GoogleProvider`] with an explicit optional `clients5` fallback base URL.
+    #[cfg(feature = "test-util")]
     pub fn with_fallback(
         id: String,
         base_url: &str,
@@ -81,6 +82,25 @@ impl GoogleProvider {
             base_url,
             fallback_base_url,
             AtFallback::Disabled,
+            proxy,
+            timeout_ms,
+        )
+    }
+
+    /// Construct a [`GoogleProvider`] with both `client=at` and `clients5` fallbacks enabled.
+    #[cfg(feature = "test-util")]
+    pub fn with_at_and_fallback(
+        id: String,
+        base_url: &str,
+        fallback_base_url: Option<&str>,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        Self::with_options(
+            id,
+            base_url,
+            fallback_base_url,
+            AtFallback::Enabled,
             proxy,
             timeout_ms,
         )
@@ -134,7 +154,7 @@ impl GoogleProvider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let form_body = format!("q={}", encode_query_component(text));
+        let form_body = format!("q={}", encode_form_component(text));
         let req = self
             .client
             .post(&self.endpoint)
@@ -186,7 +206,7 @@ impl GoogleProvider {
             source_lang.trim()
         };
 
-        let first_err = match self.translate_via_gtx(text, src, target_lang, cancel).await {
+        let mut best_err = match self.translate_via_gtx(text, src, target_lang, cancel).await {
             Ok(translated) => return Ok(translated),
             Err(
                 err @ (EngineError::CaptchaDetected
@@ -199,30 +219,34 @@ impl GoogleProvider {
         if self.at_fallback == AtFallback::Enabled {
             tracing::debug!(
                 provider = %self.id,
-                error = %first_err,
+                error = %best_err,
                 "google gtx blocked; trying client=at POST fallback"
             );
             match self.translate_via_at(text, src, target_lang, cancel).await {
                 Ok(translated) => return Ok(translated),
-                Err(
-                    EngineError::CaptchaDetected
-                    | EngineError::RateLimited429 { .. }
-                    | EngineError::QuotaForbidden403,
-                ) => {}
-                Err(err) => return Err(err),
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(at_err) => {
+                    best_err = merge_fallback_error(best_err, at_err);
+                }
             }
         }
 
         if let Some(fallback_url) = self.fallback_endpoint.as_deref() {
             tracing::debug!(
                 provider = %self.id,
-                error = %first_err,
+                error = %best_err,
                 "google falling back to clients5 dict-chrome-ex"
             );
-            self.translate_via_clients5(fallback_url, text, src, target_lang, cancel)
+            match self
+                .translate_via_clients5(fallback_url, text, src, target_lang, cancel)
                 .await
+            {
+                Ok(translated) => Ok(translated),
+                Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+                Err(fallback_err) => Err(merge_fallback_error(best_err, fallback_err)),
+            }
         } else {
-            Err(first_err)
+            Err(best_err)
         }
     }
 }
@@ -366,21 +390,35 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
     Ok(out)
 }
 
-fn encode_query_component(input: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(char::from(b));
-            }
-            b' ' => out.push('+'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
+/// Retain the most informative rate-limit/block error and longest `Retry-After` across fallbacks.
+fn merge_fallback_error(prev: EngineError, next: EngineError) -> EngineError {
+    let best_retry = match (prev.retry_after(), next.retry_after()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let priority = |err: &EngineError| match err {
+        EngineError::RateLimited429 { .. } => 3_u8,
+        EngineError::CaptchaDetected => 2,
+        EngineError::QuotaForbidden403 => 1,
+        _ => 0,
+    };
+
+    if matches!(
+        (&prev, &next),
+        (EngineError::RateLimited429 { .. }, _) | (_, EngineError::RateLimited429 { .. })
+    ) {
+        return EngineError::RateLimited429 {
+            retry_after: best_retry,
+        };
     }
-    out
+    if priority(&next) > priority(&prev) {
+        next
+    } else {
+        prev
+    }
 }
 
 /// Compute the percent-encoded byte length of `text` as sent in an HTTP GET query string.

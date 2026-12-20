@@ -1,8 +1,8 @@
-import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { sanitizeNonceBytes } from './helpers';
+import { getSecondaryLanguage } from './config';
+import { formatShortProviderName } from './helpers';
 import { getMessages, getUiLocale } from './i18n';
-import { buildSidebarWebviewStrings } from './i18nCore';
+import { buildSidebarWebviewStrings, SUPPORTED_LANGUAGES } from './i18nCore';
 import type { Logger } from './logger';
 import { JsonRpcError, type RpcClient } from './rpcClient';
 import {
@@ -13,10 +13,7 @@ import {
   type TextTranslateRequest,
   type TextTranslateResponse,
 } from './types';
-
-function createNonce(): string {
-  return sanitizeNonceBytes(randomBytes(24).toString('base64'));
-}
+import { createNonce, escapeHtml, serializeForInlineScript } from './webviewUtils';
 
 const ALLOWED_SIDEBAR_COMMANDS = new Set([
   'rstrans.openControlCenter',
@@ -29,6 +26,7 @@ export interface SidebarStatusUpdate {
   connected?: boolean;
   sourceLang?: string;
   targetLang?: string;
+  secondaryLang?: string;
 }
 
 interface SidebarMessage {
@@ -49,10 +47,12 @@ interface SidebarMessage {
   command?: string;
 }
 
-export class SidebarViewProvider implements vscode.WebviewViewProvider {
+export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewId = 'rstrans.sidebarView';
   private view: vscode.WebviewView | null = null;
+  private viewDisposables: vscode.Disposable[] = [];
   private activeTranslateCancel: (() => void) | null = null;
+  private activeHistoryQuery = '';
   private translateSeq = 0;
   private historySeq = 0;
   private statusState: {
@@ -61,12 +61,14 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     connected: boolean;
     sourceLang: string;
     targetLang: string;
+    secondaryLang: string;
   } = {
     providerId: 'google2',
     allCooling: false,
     connected: false,
     sourceLang: 'auto',
     targetLang: 'en',
+    secondaryLang: 'zh-CN',
   };
 
   constructor(
@@ -90,6 +92,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     if (update.targetLang !== undefined && update.targetLang.trim().length > 0) {
       this.statusState.targetLang = update.targetLang.trim();
     }
+    if (update.secondaryLang !== undefined && update.secondaryLang.trim().length > 0) {
+      this.statusState.secondaryLang = update.secondaryLang.trim();
+    }
     this.postStatus();
   }
 
@@ -112,10 +117,19 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     void this.view.webview.postMessage({
       type: 'status',
       ...this.statusState,
+      providerShortName: formatShortProviderName(this.statusState.providerId, undefined, 8),
     });
   }
 
+  private disposeViewListeners(): void {
+    for (const d of this.viewDisposables) {
+      d.dispose();
+    }
+    this.viewDisposables = [];
+  }
+
   resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.disposeViewListeners();
     this.view = webviewView;
     webviewView.webview.options = {
       enableScripts: true,
@@ -124,29 +138,45 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     const nonce = createNonce();
     webviewView.webview.html = this.buildHtml(webviewView.webview, nonce);
 
-    webviewView.webview.onDidReceiveMessage((msg: SidebarMessage) => {
-      void this.handleMessage(msg);
-    });
-    webviewView.onDidDispose(() => {
-      if (this.activeTranslateCancel) {
-        this.activeTranslateCancel();
-        this.activeTranslateCancel = null;
-      }
-      if (this.view === webviewView) {
-        this.view = null;
-      }
-    });
+    this.viewDisposables.push(
+      webviewView.webview.onDidReceiveMessage((msg: SidebarMessage) => {
+        void this.handleMessage(msg);
+      }),
+      webviewView.onDidDispose(() => {
+        if (this.activeTranslateCancel) {
+          this.activeTranslateCancel();
+          this.activeTranslateCancel = null;
+        }
+        this.disposeViewListeners();
+        if (this.view === webviewView) {
+          this.view = null;
+        }
+      }),
+    );
+  }
+
+  dispose(): void {
+    if (this.activeTranslateCancel) {
+      this.activeTranslateCancel();
+      this.activeTranslateCancel = null;
+    }
+    this.disposeViewListeners();
+    this.view = null;
   }
 
   async refreshHistory(query?: string): Promise<void> {
+    if (query !== undefined) {
+      this.activeHistoryQuery = query.trim();
+    }
     if (!this.view || !this.rpc.isConnected()) {
       return;
     }
     const cfg = vscode.workspace.getConfiguration('rstrans');
     const maxEntries = Math.max(1, cfg.get<number>('sidebar.maxHistoryEntries', 200));
+    const effectiveQuery = query !== undefined ? query.trim() : this.activeHistoryQuery;
     const params: HistoryListRequest = {
       limit: maxEntries,
-      ...(query && query.trim().length > 0 ? { query: query.trim() } : {}),
+      ...(effectiveQuery.length > 0 ? { query: effectiveQuery } : {}),
     };
     const seq = ++this.historySeq;
     try {
@@ -160,7 +190,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       }
       void this.view.webview.postMessage({
         type: 'history',
-        entries: res.entries,
+        entries: res.entries.map((entry) => ({
+          ...entry,
+          providerShortName: formatShortProviderName(entry.providerId, undefined, 8),
+        })),
       });
     } catch (err) {
       if (seq !== this.historySeq) {
@@ -179,13 +212,17 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       const cfg = vscode.workspace.getConfiguration('rstrans');
       const sourceLang = cfg.get<string>('languages.source', 'auto');
       const targetLang = cfg.get<string>('languages.target', 'en');
+      const secondaryLang = getSecondaryLanguage();
+      this.activeHistoryQuery = '';
       this.statusState.connected = this.rpc.isConnected();
       this.statusState.sourceLang = sourceLang;
       this.statusState.targetLang = targetLang;
+      this.statusState.secondaryLang = secondaryLang;
       void this.view?.webview.postMessage({
         type: 'initLangs',
         sourceLang,
         targetLang,
+        secondaryLang,
       });
       this.postStatus();
       await this.refreshHistory();
@@ -248,7 +285,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (msg.type === 'searchHistory') {
-      await this.refreshHistory(msg.query);
+      await this.refreshHistory(typeof msg.query === 'string' ? msg.query : '');
       return;
     }
 
@@ -316,7 +353,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         }
         void this.view?.webview.postMessage({
           type: 'translateResult',
-          result: res,
+          result: {
+            ...res,
+            providerShortName: formatShortProviderName(res.providerId, undefined, 8),
+          },
         });
         await this.refreshHistory();
       } catch (err) {
@@ -339,19 +379,22 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   }
 
   private buildHtml(webview: vscode.Webview, nonce: string): string {
-    const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+    const csp = `default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';`;
     const locale = getUiLocale();
     const strings = buildSidebarWebviewStrings(locale);
-    const serializedStrings = JSON.stringify(strings).replace(/</g, '\\u003c');
+    const serializedStrings = serializeForInlineScript(strings);
+    const languageOptionsHtml = SUPPORTED_LANGUAGES.map(
+      (lang) => `          <option value="${escapeHtml(lang.code)}">${escapeHtml(lang.label)}</option>`,
+    ).join('\n');
 
     return `<!DOCTYPE html>
-<html lang="${locale}">
+<html lang="${escapeHtml(locale)}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${strings.pageTitle}</title>
-  <style>
+  <title>${escapeHtml(strings.pageTitle)}</title>
+  <style nonce="${nonce}">
     :root {
       --rs-field: var(--vscode-input-background, color-mix(in srgb, var(--vscode-editor-background) 88%, transparent));
       --rs-field-fg: var(--vscode-input-foreground, var(--vscode-foreground));
@@ -897,7 +940,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 <body>
   <header class="top-bar">
     <span class="brand">RsTrans</span>
-    <button id="btnProviderPill" class="status-pill" type="button" title="${strings.providerPillTitle}">
+    <button id="btnProviderPill" class="status-pill" type="button" title="${escapeHtml(strings.providerPillTitle)}">
       <span id="statusDot" class="status-dot"></span>
       <span id="providerLabel" class="status-label">G2</span>
     </button>
@@ -906,73 +949,57 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   <main class="workbench">
     <form id="translateForm" class="translator">
       <div class="lang-bar">
-        <select id="srcLang" aria-label="${strings.sourceLangAria}">
-          <option id="srcAutoOption" value="auto">${strings.autoDetect}</option>
-          <option value="zh-CN">简体中文</option>
-          <option value="zh-TW">繁體中文</option>
-          <option value="en">English</option>
-          <option value="ja">日本語</option>
-          <option value="ko">한국어</option>
-          <option value="fr">Français</option>
-          <option value="de">Deutsch</option>
-          <option value="es">Español</option>
-          <option value="ru">Русский</option>
+        <select id="srcLang" aria-label="${escapeHtml(strings.sourceLangAria)}">
+          <option id="srcAutoOption" value="auto">${escapeHtml(strings.autoDetect)}</option>
+${languageOptionsHtml}
         </select>
-        <button id="btnSwap" class="swap-btn" type="button" title="${strings.swapTitle}" aria-label="${strings.swapAria}">⇄</button>
-        <select id="dstLang" aria-label="${strings.targetLangAria}">
-          <option value="zh-CN">简体中文</option>
-          <option value="zh-TW">繁體中文</option>
-          <option value="en">English</option>
-          <option value="ja">日本語</option>
-          <option value="ko">한국어</option>
-          <option value="fr">Français</option>
-          <option value="de">Deutsch</option>
-          <option value="es">Español</option>
-          <option value="ru">Русский</option>
+        <button id="btnSwap" class="swap-btn" type="button" title="${escapeHtml(strings.swapTitle)}" aria-label="${escapeHtml(strings.swapAria)}">⇄</button>
+        <select id="dstLang" aria-label="${escapeHtml(strings.targetLangAria)}">
+${languageOptionsHtml}
         </select>
       </div>
 
       <div class="field-block">
         <div class="section-row">
-          <label id="sourceLabel" class="section-label" for="inputText">${strings.sourceLabel}</label>
+          <label id="sourceLabel" class="section-label" for="inputText">${escapeHtml(strings.sourceLabel)}</label>
           <div class="section-actions">
-            <button id="btnPullSelection" class="text-action" type="button">${strings.pullSelection}</button>
-            <button id="btnClearInput" class="text-action" type="button">${strings.clearInput}</button>
+            <button id="btnPullSelection" class="text-action" type="button">${escapeHtml(strings.pullSelection)}</button>
+            <button id="btnClearInput" class="text-action" type="button">${escapeHtml(strings.clearInput)}</button>
           </div>
         </div>
-        <textarea id="inputText" rows="3" placeholder="${strings.inputPlaceholder}"></textarea>
+        <textarea id="inputText" rows="3" placeholder="${escapeHtml(strings.inputPlaceholder)}"></textarea>
         <div class="submit-row">
           <span class="shortcut-hint">Ctrl+Enter</span>
-          <button id="btnTranslate" class="btn-primary" type="submit">${strings.translate}</button>
+          <button id="btnTranslate" class="btn-primary" type="submit">${escapeHtml(strings.translate)}</button>
         </div>
       </div>
 
       <div class="result-block">
         <div class="section-row">
-          <span id="resultLabel" class="section-label">${strings.resultLabel}</span>
+          <span id="resultLabel" class="section-label">${escapeHtml(strings.resultLabel)}</span>
           <div class="section-actions">
-            <button id="btnInsert" class="text-action" type="button" title="${strings.writeBackTitle}" disabled>${strings.writeBack}</button>
-            <button id="btnCopy" class="text-action" type="button" disabled>${strings.copy}</button>
+            <button id="btnInsert" class="text-action" type="button" title="${escapeHtml(strings.writeBackTitle)}" disabled>${escapeHtml(strings.writeBack)}</button>
+            <button id="btnCopy" class="text-action" type="button" disabled>${escapeHtml(strings.copy)}</button>
           </div>
         </div>
-        <div id="resultText" class="result-text empty">${strings.resultPlaceholder}</div>
+        <div id="resultText" class="result-text empty">${escapeHtml(strings.resultPlaceholder)}</div>
         <div id="resultMeta" class="result-meta"></div>
       </div>
     </form>
 
-    <section id="historySection" class="history-section" aria-label="${strings.historyAria}">
+    <section id="historySection" class="history-section" aria-label="${escapeHtml(strings.historyAria)}">
       <div class="section-row">
         <div class="history-title-group">
-          <span id="historyLabel" class="section-label">${strings.historyLabel}</span>
+          <span id="historyLabel" class="section-label">${escapeHtml(strings.historyLabel)}</span>
           <span id="historyCount" class="history-count">0</span>
         </div>
-        <button id="btnClearHistory" class="icon-action" type="button" title="${strings.clearHistoryTitle}" aria-label="${strings.clearHistoryAria}" hidden>
+        <button id="btnClearHistory" class="icon-action" type="button" title="${escapeHtml(strings.clearHistoryTitle)}" aria-label="${escapeHtml(strings.clearHistoryAria)}" hidden>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/><path d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/></svg>
         </button>
       </div>
-      <input id="historySearch" class="search-input" type="search" placeholder="${strings.historySearchPlaceholder}" aria-label="${strings.historySearchAria}" />
+      <input id="historySearch" class="search-input" type="search" placeholder="${escapeHtml(strings.historySearchPlaceholder)}" aria-label="${escapeHtml(strings.historySearchAria)}" />
       <div id="historyList" class="history-list">
-        <div class="empty-tip">${strings.historyEmpty}</div>
+        <div class="empty-tip">${escapeHtml(strings.historyEmpty)}</div>
       </div>
     </section>
   </main>
@@ -1010,6 +1037,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       let lastProviderId = '';
       let lastResultState = 'placeholder';
       let lastResultMetaInfo = null;
+      let secondaryLang = 'zh-CN';
       let isTranslating = false;
       let searchTimer = null;
       const copyTimers = new WeakMap();
@@ -1051,7 +1079,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
               ' → ' +
               lastResultMetaInfo.targetLang +
               ' · ' +
-              formatShortProvider(lastResultMetaInfo.providerId) +
+              (lastResultMetaInfo.providerShortName || '—') +
               cacheTag,
           );
         }
@@ -1074,24 +1102,19 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
-      function formatShortProvider(id) {
-        const raw = typeof id === 'string' ? id.trim() : '';
-        const lower = raw.toLowerCase();
-        if (lower === 'google2') return 'G2';
-        if (lower === 'google') return 'G';
-        if (lower === 'bing') return 'Bing';
-        if (lower === 'deepseek') return 'DS';
-        if (!raw) return '—';
-        return raw.length > 8 ? raw.slice(0, 7) + '…' : raw;
+      function hasOption(selectEl, value) {
+        if (typeof value !== 'string' || !value) return false;
+        for (const opt of selectEl.options) {
+          if (opt.value === value) {
+            return true;
+          }
+        }
+        return false;
       }
 
       function setSelectIfValid(selectEl, value) {
-        if (typeof value !== 'string' || !value) return;
-        for (const opt of selectEl.options) {
-          if (opt.value === value) {
-            selectEl.value = value;
-            return;
-          }
+        if (hasOption(selectEl, value)) {
+          selectEl.value = value;
         }
       }
 
@@ -1176,9 +1199,11 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         const prevDst = dstLang.value;
         const nextDst =
           srcLang.value === 'auto'
-            ? prevDst === 'en'
-              ? 'zh-CN'
-              : 'en'
+            ? secondaryLang && secondaryLang !== prevDst && hasOption(dstLang, secondaryLang)
+              ? secondaryLang
+              : prevDst === 'en'
+                ? 'zh-CN'
+                : 'en'
             : srcLang.value;
         setSelectIfValid(srcLang, prevDst);
         setSelectIfValid(dstLang, nextDst);
@@ -1265,7 +1290,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           const meta = document.createElement('div');
           meta.className = 'history-meta';
           const metaLine =
-            item.sourceLang + ' → ' + item.targetLang + ' · ' + formatShortProvider(item.providerId);
+            item.sourceLang + ' → ' + item.targetLang + ' · ' + (item.providerShortName || '—');
           meta.textContent = metaLine;
           meta.title = item.sourceLang + ' → ' + item.targetLang + ' · ' + item.providerId;
 
@@ -1314,13 +1339,16 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (msg.type === 'initLangs') {
           setSelectIfValid(srcLang, msg.sourceLang);
           setSelectIfValid(dstLang, msg.targetLang);
+          if (typeof msg.secondaryLang === 'string' && msg.secondaryLang) {
+            secondaryLang = msg.secondaryLang;
+          }
           return;
         }
 
         if (msg.type === 'status') {
           if (msg.providerId) {
             lastProviderId = msg.providerId;
-            providerLabel.textContent = formatShortProvider(msg.providerId);
+            providerLabel.textContent = msg.providerShortName || '—';
             btnProviderPill.title = I18N.providerPillTitleTemplate.replace('{id}', msg.providerId);
           }
           if (!msg.connected) {
@@ -1332,6 +1360,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           }
           setSelectIfValid(srcLang, msg.sourceLang);
           setSelectIfValid(dstLang, msg.targetLang);
+          if (typeof msg.secondaryLang === 'string' && msg.secondaryLang) {
+            secondaryLang = msg.secondaryLang;
+          }
           return;
         }
 
@@ -1373,7 +1404,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           lastResultMetaInfo = {
             sourceLang: msg.result.detectedSourceLang,
             targetLang: msg.result.targetLang,
-            providerId: msg.result.providerId,
+            providerShortName: msg.result.providerShortName || '—',
             fromCache: Boolean(msg.result.fromCache),
           };
           resultText.className = 'result-text';
@@ -1384,7 +1415,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
               ' → ' +
               msg.result.targetLang +
               ' · ' +
-              formatShortProvider(msg.result.providerId) +
+              (msg.result.providerShortName || '—') +
               cacheTag,
           );
           setResultActionsEnabled(lastTranslated.length > 0);

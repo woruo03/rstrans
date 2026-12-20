@@ -26,6 +26,7 @@ detect_target() {
     MINGW*|MSYS*|CYGWIN*|Windows_NT)
       case "$arch" in
         x86_64|amd64) echo "win32-x64" ;;
+        aarch64|arm64) echo "win32-arm64" ;;
         *) echo "Unsupported Windows arch: $arch" >&2; exit 1 ;;
       esac
       ;;
@@ -59,6 +60,7 @@ if [[ ! -f "$BIN_SRC" ]]; then
 fi
 
 BIN_DEST_DIR="$ROOT_DIR/extension/bin/$TARGET"
+rm -rf "$ROOT_DIR/extension/bin"
 mkdir -p "$BIN_DEST_DIR"
 cp "$BIN_SRC" "$BIN_DEST_DIR/$EXE_NAME"
 if [[ "$TARGET" != win32-* ]]; then

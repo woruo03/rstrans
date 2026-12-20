@@ -507,9 +507,24 @@ impl CircuitBreaker {
     }
 
     /// Reset the breaker to a clean `Closed` state.
+    ///
+    /// Returns [`Transition::Changed`] when the breaker state, failure count, or last error
+    /// was cleared so callers emit a single fresh status snapshot.
     pub fn reset(&self) -> Transition {
         let mut inner = lock_circuit(&self.inner);
-        inner.apply_success()
+        let had_metadata = inner.last_error.is_some()
+            || matches!(
+                inner.state,
+                CircuitState::Closed {
+                    consecutive_failures
+                } if consecutive_failures > 0
+            );
+        let transition = inner.apply_success();
+        if transition == Transition::Unchanged && had_metadata {
+            Transition::Changed(CircuitBreakerStateKind::Closed)
+        } else {
+            transition
+        }
     }
 
     /// Update the breaker's threshold/cooldown configuration in place without losing state.
@@ -519,15 +534,10 @@ impl CircuitBreaker {
     }
 
     /// Return the current state kind.
+    #[cfg(feature = "test-util")]
     pub fn state_kind(&self) -> CircuitBreakerStateKind {
         let inner = lock_circuit(&self.inner);
         inner.state.kind()
-    }
-
-    /// Return a snapshot of the full internal [`CircuitState`].
-    pub fn state_snapshot(&self) -> CircuitState {
-        let inner = lock_circuit(&self.inner);
-        inner.state.clone()
     }
 
     /// Return seconds remaining until the next probe attempt if currently cooling down.

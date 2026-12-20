@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use dashmap::DashMap;
 use rstrans_protocol::types::{DocSyncParams, Position, Range};
@@ -27,6 +28,7 @@ struct DocumentEntry {
     version: i32,
     language_id: String,
     merge_adjacent: MergeLineComments,
+    merge_epoch: u64,
     text: Arc<str>,
     line_index: Arc<LineIndex>,
     comments: Vec<CommentBlock>,
@@ -171,6 +173,7 @@ impl DocumentSnapshot {
 #[derive(Debug, Default)]
 pub struct DocStore {
     docs: DashMap<String, Arc<DocumentEntry>>,
+    merge_epoch: AtomicU64,
 }
 
 impl DocStore {
@@ -213,6 +216,7 @@ impl DocStore {
             }
         }
 
+        let merge_epoch = self.merge_epoch.load(AtomicOrdering::Acquire);
         let text: Arc<str> = Arc::from(params.text);
         let line_index = Arc::new(LineIndex::new(&text));
         let extracted = extract_spans(&params.uri, &params.language_id, &text, &line_index);
@@ -224,24 +228,66 @@ impl DocStore {
             version,
             language_id: params.language_id,
             merge_adjacent,
+            merge_epoch,
             text,
             line_index,
             comments,
             strings: extracted.strings,
         });
+        let mut stale_epoch_fallback: Option<Arc<DocumentEntry>> = None;
         self.docs
-            .entry(params.uri)
+            .entry(params.uri.clone())
             .and_modify(|current| {
-                if version >= current.version {
+                if version > current.version
+                    || (version == current.version && entry.merge_epoch >= current.merge_epoch)
+                {
                     *current = Arc::clone(&entry);
+                } else if version == current.version
+                    && (entry.language_id != current.language_id
+                        || entry.text.as_ref() != current.text.as_ref())
+                {
+                    stale_epoch_fallback = Some(Arc::clone(current));
                 }
             })
-            .or_insert(entry);
+            .or_insert(Arc::clone(&entry));
+        if let Some(current) = stale_epoch_fallback {
+            let remerged = merge_comments_with_options(
+                extract_spans(
+                    &params.uri,
+                    &entry.language_id,
+                    &entry.text,
+                    &entry.line_index,
+                )
+                .comments,
+                &entry.text,
+                &entry.line_index,
+                current.merge_adjacent,
+            );
+            let updated = Arc::new(DocumentEntry {
+                uri: entry.uri.clone(),
+                version: entry.version,
+                language_id: entry.language_id.clone(),
+                merge_adjacent: current.merge_adjacent,
+                merge_epoch: current.merge_epoch,
+                text: Arc::clone(&entry.text),
+                line_index: Arc::clone(&entry.line_index),
+                comments: remerged,
+                strings: entry.strings.clone(),
+            });
+            self.docs.alter(&params.uri, |_, latest| {
+                if latest.version == version && latest.merge_epoch == current.merge_epoch {
+                    updated
+                } else {
+                    latest
+                }
+            });
+        }
         SyncOutcome::Synced
     }
 
     /// Re-extract comments for every synced document whose `merge_adjacent` mode differs.
     pub fn reextract_all(&self, merge_adjacent: MergeLineComments) {
+        let new_epoch = self.merge_epoch.fetch_add(1, AtomicOrdering::AcqRel) + 1;
         let uris_to_update: Vec<Arc<DocumentEntry>> = self
             .docs
             .iter()
@@ -264,6 +310,7 @@ impl DocStore {
                 version: doc.version,
                 language_id: doc.language_id.clone(),
                 merge_adjacent,
+                merge_epoch: new_epoch,
                 text: Arc::clone(&doc.text),
                 line_index: Arc::clone(&doc.line_index),
                 comments,
@@ -688,6 +735,44 @@ mod tests {
         assert!(
             !store.contains("file:///v.rs"),
             "newer oversized v3 evicts v2"
+        );
+    }
+
+    #[test]
+    fn reextract_all_epoch_blocks_stale_rollback_while_keeping_language_change() {
+        let store = DocStore::new();
+        let src = "// first\n// second\nfn main() {}\n";
+        store.sync_with_options(
+            sync_params("file:///m.rs", 1, "rust", src),
+            1024 * 1024,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            store.get_snapshot("file:///m.rs").unwrap().comments().len(),
+            1,
+            "merged into 1 block initially"
+        );
+
+        store.reextract_all(MergeLineComments::Disabled);
+        assert_eq!(
+            store.get_snapshot("file:///m.rs").unwrap().comments().len(),
+            2,
+            "reextract_all splits adjacent comments"
+        );
+
+        // Same-version language change still updates language_id while preserving Disabled mode
+        // when we verify current snapshot via sync_with_options.
+        store.sync_with_options(
+            sync_params("file:///m.rs", 1, "c", src),
+            1024 * 1024,
+            MergeLineComments::Disabled,
+        );
+        let snap = store.get_snapshot("file:///m.rs").unwrap();
+        assert_eq!(snap.language_id(), "c", "same-version languageId updated");
+        assert_eq!(
+            snap.comments().len(),
+            2,
+            "merge_adjacent stays disabled after languageId update"
         );
     }
 }

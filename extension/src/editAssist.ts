@@ -66,7 +66,7 @@ export async function translateAndReplace(
       () => rpc.request<ReplaceResponse>(RpcMethods.TRANSLATE_REPLACE, params, 20_000),
     );
 
-    if (editor.document.version !== startVersion) {
+    if (editor.document.isClosed || editor.document.version !== startVersion) {
       vscode.window.setStatusBarMessage(msg.docModifiedCancelReplace, 3500);
       return;
     }
@@ -77,13 +77,15 @@ export async function translateAndReplace(
       res.range.end.line,
       res.range.end.character,
     );
-    await editor.edit((editBuilder) => {
+    const applied = await editor.edit((editBuilder) => {
       editBuilder.replace(range, res.replacementText);
     });
-    vscode.window.setStatusBarMessage(
-      msg.replaced(res.targetLang, res.providerId, res.fromCache),
-      3000,
-    );
+    if (applied) {
+      vscode.window.setStatusBarMessage(
+        msg.replaced(res.targetLang, res.providerId, res.fromCache),
+        3000,
+      );
+    }
   } catch (err) {
     logger.warn('editAssist', `translateAndReplace failed: ${String(err)}`);
     showRpcError(msg.replaceFailedTitle, err);
@@ -113,7 +115,7 @@ export async function replaceFromHover(
     logger.warn('editAssist', `Target editor not visible for ${payload.uri}`);
     return;
   }
-  if (editor.document.version !== payload.version) {
+  if (editor.document.isClosed || editor.document.version !== payload.version) {
     vscode.window.setStatusBarMessage(msg.hoverDocModified, 3500);
     return;
   }
@@ -193,20 +195,26 @@ export async function toVariableName(rpc: RpcClient, logger: Logger): Promise<vo
     return;
   }
 
-  if (editor) {
+  if (editor && !editor.document.isClosed && vscode.window.visibleTextEditors.includes(editor)) {
     if (replaceRange && replaceStartVersion !== undefined && editor.document.version !== replaceStartVersion) {
       vscode.window.setStatusBarMessage(msg.docModifiedCancelVarName, 3500);
       return;
     }
-    await editor.edit((editBuilder) => {
-      if (replaceRange) {
-        editBuilder.replace(replaceRange, picked.label);
-      } else {
-        editBuilder.insert(editor.selection.active, picked.label);
+    try {
+      const applied = await editor.edit((editBuilder) => {
+        if (replaceRange) {
+          editBuilder.replace(replaceRange, picked.label);
+        } else {
+          editBuilder.insert(editor.selection.active, picked.label);
+        }
+      });
+      if (applied) {
+        return;
       }
-    });
-  } else {
-    await vscode.env.clipboard.writeText(picked.label);
-    vscode.window.showInformationMessage(msg.varNameCopied(picked.label));
+    } catch (err) {
+      logger.debug('editAssist', `toVariableName editor edit failed, falling back to clipboard: ${String(err)}`);
+    }
   }
+  await vscode.env.clipboard.writeText(picked.label);
+  vscode.window.showInformationMessage(msg.varNameCopied(picked.label));
 }

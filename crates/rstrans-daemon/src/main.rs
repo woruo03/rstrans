@@ -149,7 +149,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
                                 None,
                                 RpcError::new(PARSE_ERROR, "invalid UTF-8 sequence in NDJSON line"),
                             );
-                            state.send_response_nonblocking(&resp);
+                            spawn_response_delivery(&state, &mut tasks, resp);
                             continue;
                         };
                         let line = raw_text.trim();
@@ -166,7 +166,7 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
                                 format!("NDJSON line exceeds maximum size ({MAX_LINE_BYTES} bytes)"),
                             ),
                         );
-                        state.send_response_nonblocking(&resp);
+                        spawn_response_delivery(&state, &mut tasks, resp);
                     }
                     Ok(ReadLineOutcome::Eof) => {
                         tracing::info!("stdin closed; shutting down daemon");
@@ -217,7 +217,8 @@ async fn shutdown_daemon(
         tracing::warn!(error = %err, "error while shutting down cache worker");
     }
 
-    // Drop all senders so the doc worker and stdout writer flush queued frames and exit.
+    // Close the doc queue and drop all senders so workers flush and exit cleanly.
+    state.doc_queue.close();
     log_sink.detach();
     drop(log_sink);
     drop(state);
@@ -301,6 +302,17 @@ impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
     }
 }
 
+fn spawn_response_delivery(
+    state: &Arc<DaemonState>,
+    tasks: &mut JoinSet<()>,
+    response: RpcResponse,
+) {
+    let state_clone = Arc::clone(state);
+    tasks.spawn(async move {
+        state_clone.send_response_async(&response).await;
+    });
+}
+
 fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) {
     match IncomingMessage::parse_line(line) {
         Ok(IncomingMessage::Notification(notif)) => {
@@ -314,7 +326,7 @@ fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) 
                     req.id,
                     RpcError::new(INVALID_REQUEST, "duplicate in-flight request id"),
                 );
-                state.send_response_nonblocking(&resp);
+                spawn_response_delivery(state, tasks, resp);
                 return;
             };
             let state_clone = Arc::clone(state);
@@ -334,7 +346,7 @@ fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) 
                 _ => INVALID_REQUEST,
             };
             let resp = RpcResponse::err(None, RpcError::new(code, err.to_string()));
-            state.send_response_nonblocking(&resp);
+            spawn_response_delivery(state, tasks, resp);
         }
     }
 }

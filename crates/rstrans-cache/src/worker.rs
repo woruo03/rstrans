@@ -20,6 +20,9 @@ pub(crate) const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 pub(crate) const COMMAND_QUEUE_CAPACITY: usize = 256;
 /// Maximum number of bind parameters per chunked `IN (...)` lookup query.
 const GET_BATCH_CHUNK_SIZE: usize = 500;
+/// Minimum age (seconds) of an L2 hit's `last_accessed` before rewriting it in a
+/// `BEGIN IMMEDIATE` transaction, avoiding WAL write amplification on frequent reads.
+const LAST_ACCESSED_TOUCH_INTERVAL_SECS: i64 = 60;
 
 /// Storage backend selection for the SQLite L2 tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,7 +391,7 @@ impl DbWorker {
                 if is_expired(created_at, now_secs, ttl_days) {
                     expired_keys.push(cache_key);
                 } else {
-                    if last_accessed < now_secs {
+                    if now_secs.saturating_sub(last_accessed) >= LAST_ACCESSED_TOUCH_INTERVAL_SECS {
                         to_touch.push(cache_key.clone());
                     }
                     if let Some(indices) = indices_by_key.get(cache_key.as_str())

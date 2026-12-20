@@ -516,10 +516,24 @@ mod tests {
         assert!(bad_batch.validate().is_err(), "batch max_chars=0 rejected");
 
         let mut bad_cb = base.clone();
-        bad_cb.circuit_breaker.jitter_ratio = 1.5;
-        assert!(bad_cb.validate().is_err(), "jitter_ratio > 1 rejected");
+        bad_cb.circuit_breaker.jitter_ratio = 0.6;
+        assert!(bad_cb.validate().is_err(), "jitter_ratio > 0.5 rejected");
         bad_cb.circuit_breaker.jitter_ratio = f64::NAN;
         assert!(bad_cb.validate().is_err(), "NaN jitter_ratio rejected");
+        bad_cb.circuit_breaker.jitter_ratio = 0.5;
+        assert!(bad_cb.validate().is_ok(), "jitter_ratio == 0.5 accepted");
+        bad_cb.circuit_breaker.max_cooldown_secs = bad_cb.circuit_breaker.base_cooldown_secs - 1;
+        assert!(
+            bad_cb.validate().is_err(),
+            "max_cooldown_secs < base_cooldown_secs rejected"
+        );
+        bad_cb.circuit_breaker.max_cooldown_secs =
+            bad_cb.circuit_breaker.captcha_base_cooldown_secs - 1;
+        assert!(
+            bad_cb.validate().is_err(),
+            "max_cooldown_secs < captcha_base_cooldown_secs rejected"
+        );
+        bad_cb.circuit_breaker.max_cooldown_secs = base.circuit_breaker.max_cooldown_secs;
         bad_cb.circuit_breaker.jitter_ratio = 0.1;
         bad_cb.circuit_breaker.failure_threshold = 0;
         assert!(bad_cb.validate().is_err(), "failure_threshold=0 rejected");

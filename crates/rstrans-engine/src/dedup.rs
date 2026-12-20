@@ -2,8 +2,7 @@
 //!
 //! When multiple callers request the same key simultaneously, only one upstream task runs.
 //! If *every* waiter cancels before completion, the upstream task's cancellation token is
-//! triggered. If the upstream response arrives despite waiter cancellation, the optional
-//! `on_complete` hook still persists the result to cache.
+//! triggered. Upstream tasks persist completed results to cache before publishing to waiters.
 
 use std::fmt;
 use std::future::Future;

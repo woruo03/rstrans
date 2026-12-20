@@ -87,7 +87,7 @@ Hello **world** and ~~old~~ text.
 
     let table_html = render_block_html(&blocks[8], &[], MarkdownViewMode::Replace);
     assert!(
-        table_html.contains("<table><thead><tr><th style=\"text-align:left;\">Col A</th><th style=\"text-align:right;\">Col B</th></tr></thead><tbody><tr><td style=\"text-align:left;\">Left</td><td style=\"text-align:right;\">Right</td></tr></tbody></table>"),
+        table_html.contains("<table><thead><tr><th class=\"rst-align-left\">Col A</th><th class=\"rst-align-right\">Col B</th></tr></thead><tbody><tr><td class=\"rst-align-left\">Left</td><td class=\"rst-align-right\">Right</td></tr></tbody></table>"),
         "unexpected table html: {table_html}"
     );
 
@@ -597,6 +597,10 @@ fn allowlist_blocks_dangerous_and_custom_schemes() {
 [file](file:///etc/passwd) \
 [vsc](vscode://ms-vscode.foo) \
 [proto](//evil.example/x) \
+[pslash](/\\evil.example/x) \
+[bslash](\\/evil.example/x) \
+[dblbs](\\\\evil.example/x) \
+![protoimg](/\\evil.example/i.png) \
 [nb](ja\u{00A0}vascript:alert(1)) \
 [mail](mailto:hi@example.com) \
 ![mailimg](mailto:hi@example.com) \
@@ -610,6 +614,10 @@ fn allowlist_blocks_dangerous_and_custom_schemes() {
         "href=\"file:",
         "href=\"vscode:",
         "href=\"//evil.example",
+        "href=\"/\\evil.example",
+        "href=\"\\/evil.example",
+        "href=\"\\\\",
+        "src=\"/\\evil.example",
         "href=\"javascript:",
         "src=\"mailto:",
     ] {
@@ -729,5 +737,68 @@ fn duplicate_and_reordered_blocks_and_footnote_kind() {
         diff.changed[0].kind,
         BlockKind::Footnote,
         "footnote changed"
+    );
+}
+
+#[test]
+fn inline_code_stops_at_blank_line_and_midline_resume_skips_sol_checks() {
+    let bq = "> unclosed ` tick\n>\n> Math $a * b * c$ here\n>\n> closing ` tick\n";
+    let blocks = parse_markdown(bq);
+    let html = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        html.contains("math-inline") && html.contains("$a * b * c$"),
+        "unclosed backtick in para 1 must not swallow math in para 2: {html}"
+    );
+
+    let fence_after = "`line1\nline2` ~~~\n$x + y$\n";
+    let blocks2 = parse_markdown(fence_after);
+    let html2 = render_block_html(&blocks2[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        !html2.contains("<pre><code") && html2.contains("$x + y$"),
+        "mid-line ~~~ after multi-line backtick span must not open a fence: {html2}"
+    );
+
+    let indent_after = "`line1\nline2`\n    $x + y$\n";
+    let blocks3 = parse_markdown(indent_after);
+    let html3 = render_block_html(&blocks3[0], &[], MarkdownViewMode::Replace);
+    assert!(
+        html3.contains("math-inline") && html3.contains("$x + y$"),
+        "trailing newline after multi-line backtick span must not trigger indented code: {html3}"
+    );
+}
+
+#[test]
+fn link_def_scan_ignores_inline_and_fenced_code_blocks() {
+    let doc1 = "> Inline `arr[ref]` and code:\n>\n> ```rust\n> let x = [ref];\n> ```\n\n[ref]: https://one.example\n";
+    let doc2 = "> Inline `arr[ref]` and code:\n>\n> ```rust\n> let x = [ref];\n> ```\n\n[ref]: https://two.example\n";
+    let b1 = parse_markdown(doc1);
+    let b2 = parse_markdown(doc2);
+    assert!(
+        b1[0].link_defs.is_empty(),
+        "code references must not pull in link defs: {:?}",
+        b1[0].link_defs
+    );
+    assert_eq!(
+        b1[0].hash, b2[0].hash,
+        "changing unused [ref] definition must not invalidate block hash"
+    );
+}
+
+#[test]
+fn auto_numbered_ordered_list_preserves_sequential_start_numbers() {
+    let doc = "1. First\n1. Second\n1. Third\n";
+    let blocks = parse_markdown(doc);
+    assert_eq!(blocks.len(), 3, "expected 3 list items");
+    let h1 = render_block_html(&blocks[0], &[], MarkdownViewMode::Replace);
+    let h2 = render_block_html(&blocks[1], &[], MarkdownViewMode::Replace);
+    let h3 = render_block_html(&blocks[2], &[], MarkdownViewMode::Replace);
+    assert!(h1.contains("<ol><li>"), "item 1 starts at 1: {h1}");
+    assert!(
+        h2.contains("<ol start=\"2\"><li>"),
+        "item 2 preserves start=2: {h2}"
+    );
+    assert!(
+        h3.contains("<ol start=\"3\"><li>"),
+        "item 3 preserves start=3: {h3}"
     );
 }

@@ -391,11 +391,14 @@ fn unique_token_prefix(text: &str, glossary: &Glossary) -> String {
     prefix
 }
 
-fn apply_url_rule(
+fn apply_rule_to_segments<F>(
     segments: &mut Vec<Segment<'_>>,
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
-) {
+    mut find_next: F,
+) where
+    F: FnMut(&str, usize) -> Option<(usize, usize, String)>,
+{
     let old = std::mem::take(segments);
     segments.reserve(old.len());
 
@@ -404,24 +407,19 @@ fn apply_url_rule(
             Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
             Segment::Plain(text) => {
                 let mut cursor = 0;
-                for mat in RE_URL.find_iter(text) {
-                    let trimmed_len = trim_url_trailing_punct(mat.as_str());
-                    if trimmed_len == 0 {
-                        continue;
+                while let Some((start, end, replacement)) = find_next(text, cursor) {
+                    if start > cursor {
+                        segments.push(Segment::Plain(&text[cursor..start]));
                     }
-                    let mat_end = mat.start() + trimmed_len;
-                    if mat.start() > cursor {
-                        segments.push(Segment::Plain(&text[cursor..mat.start()]));
-                    }
-                    let original = text[mat.start()..mat_end].to_owned();
+                    let original = text[start..end].to_owned();
                     let idx = placeholders.len();
                     placeholders.push(Placeholder {
                         token: format!("{token_prefix}{idx}__"),
-                        replacement: original.clone(),
                         original,
+                        replacement,
                     });
                     segments.push(Segment::Protected(idx));
-                    cursor = mat_end;
+                    cursor = end;
                 }
                 if cursor < text.len() {
                     segments.push(Segment::Plain(&text[cursor..]));
@@ -429,6 +427,25 @@ fn apply_url_rule(
             }
         }
     }
+}
+
+fn apply_url_rule(
+    segments: &mut Vec<Segment<'_>>,
+    placeholders: &mut Vec<Placeholder>,
+    token_prefix: &str,
+) {
+    apply_rule_to_segments(segments, placeholders, token_prefix, |text, cursor| {
+        for mat in RE_URL.find_iter(&text[cursor..]) {
+            let trimmed_len = trim_url_trailing_punct(mat.as_str());
+            if trimmed_len == 0 {
+                continue;
+            }
+            let start = cursor + mat.start();
+            let end = start + trimmed_len;
+            return Some((start, end, text[start..end].to_owned()));
+        }
+        None
+    });
 }
 
 fn trim_url_trailing_punct(raw: &str) -> usize {
@@ -460,45 +477,25 @@ fn apply_printf_rule(
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
 ) {
-    let old = std::mem::take(segments);
-    segments.reserve(old.len());
-
-    for seg in old {
-        match seg {
-            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
-            Segment::Plain(text) => {
-                let mut cursor = 0;
-                for mat in RE_PRINTF.find_iter(text) {
-                    // Reject bare specifiers immediately followed by ASCII letters (e.g. "%done"),
-                    // while allowing qualified format specifiers adjacent to units (e.g. "%.2fms").
-                    let is_bare_single = mat.as_str().len() == 2 && !mat.as_str().ends_with('%');
-                    if is_bare_single
-                        && text[mat.end()..]
-                            .chars()
-                            .next()
-                            .is_some_and(|ch| ch.is_ascii_alphabetic())
-                    {
-                        continue;
-                    }
-                    if mat.start() > cursor {
-                        segments.push(Segment::Plain(&text[cursor..mat.start()]));
-                    }
-                    let original = mat.as_str().to_owned();
-                    let idx = placeholders.len();
-                    placeholders.push(Placeholder {
-                        token: format!("{token_prefix}{idx}__"),
-                        replacement: original.clone(),
-                        original,
-                    });
-                    segments.push(Segment::Protected(idx));
-                    cursor = mat.end();
-                }
-                if cursor < text.len() {
-                    segments.push(Segment::Plain(&text[cursor..]));
-                }
+    apply_rule_to_segments(segments, placeholders, token_prefix, |text, cursor| {
+        for mat in RE_PRINTF.find_iter(&text[cursor..]) {
+            // Reject bare specifiers immediately followed by ASCII letters (e.g. "%done"),
+            // while allowing qualified format specifiers adjacent to units (e.g. "%.2fms").
+            let start = cursor + mat.start();
+            let end = cursor + mat.end();
+            let is_bare_single = mat.as_str().len() == 2 && !mat.as_str().ends_with('%');
+            if is_bare_single
+                && text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+            {
+                continue;
             }
+            return Some((start, end, mat.as_str().to_owned()));
         }
-    }
+        None
+    });
 }
 
 fn apply_regex_rule(
@@ -507,34 +504,10 @@ fn apply_regex_rule(
     re: &Regex,
     token_prefix: &str,
 ) {
-    let old = std::mem::take(segments);
-    segments.reserve(old.len());
-
-    for seg in old {
-        match seg {
-            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
-            Segment::Plain(text) => {
-                let mut cursor = 0;
-                for mat in re.find_iter(text) {
-                    if mat.start() > cursor {
-                        segments.push(Segment::Plain(&text[cursor..mat.start()]));
-                    }
-                    let original = mat.as_str().to_owned();
-                    let idx = placeholders.len();
-                    placeholders.push(Placeholder {
-                        token: format!("{token_prefix}{idx}__"),
-                        replacement: original.clone(),
-                        original,
-                    });
-                    segments.push(Segment::Protected(idx));
-                    cursor = mat.end();
-                }
-                if cursor < text.len() {
-                    segments.push(Segment::Plain(&text[cursor..]));
-                }
-            }
-        }
-    }
+    apply_rule_to_segments(segments, placeholders, token_prefix, |text, cursor| {
+        let mat = re.find_at(text, cursor)?;
+        Some((mat.start(), mat.end(), mat.as_str().to_owned()))
+    });
 }
 
 fn apply_term_regex_rule(
@@ -544,37 +517,14 @@ fn apply_term_regex_rule(
     glossary: &Glossary,
     token_prefix: &str,
 ) {
-    let old = std::mem::take(segments);
-    segments.reserve(old.len());
-
-    for seg in old {
-        match seg {
-            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
-            Segment::Plain(text) => {
-                let mut cursor = 0;
-                for mat in re.find_iter(text) {
-                    if mat.start() > cursor {
-                        segments.push(Segment::Plain(&text[cursor..mat.start()]));
-                    }
-                    let matched = mat.as_str();
-                    let replacement = glossary
-                        .lookup_term_override(matched)
-                        .map_or_else(|| matched.to_owned(), str::to_owned);
-                    let idx = placeholders.len();
-                    placeholders.push(Placeholder {
-                        token: format!("{token_prefix}{idx}__"),
-                        original: matched.to_owned(),
-                        replacement,
-                    });
-                    segments.push(Segment::Protected(idx));
-                    cursor = mat.end();
-                }
-                if cursor < text.len() {
-                    segments.push(Segment::Plain(&text[cursor..]));
-                }
-            }
-        }
-    }
+    apply_rule_to_segments(segments, placeholders, token_prefix, |text, cursor| {
+        let mat = re.find_at(text, cursor)?;
+        let matched = mat.as_str();
+        let replacement = glossary
+            .lookup_term_override(matched)
+            .map_or_else(|| matched.to_owned(), str::to_owned);
+        Some((mat.start(), mat.end(), replacement))
+    });
 }
 
 fn apply_term_rule(
@@ -584,36 +534,12 @@ fn apply_term_rule(
     mode: TermMode<'_>,
     token_prefix: &str,
 ) {
-    let old = std::mem::take(segments);
-    segments.reserve(old.len());
-
-    for seg in old {
-        match seg {
-            Segment::Protected(idx) => segments.push(Segment::Protected(idx)),
-            Segment::Plain(text) => {
-                let mut cursor = 0;
-                while let Some((start, end)) = find_term_span(text, term, cursor) {
-                    if start > cursor {
-                        segments.push(Segment::Plain(&text[cursor..start]));
-                    }
-                    let matched = text[start..end].to_owned();
-                    let replacement = match mode {
-                        TermMode::Override(dst) => dst.to_owned(),
-                        TermMode::PreserveMatched => matched.clone(),
-                    };
-                    let idx = placeholders.len();
-                    placeholders.push(Placeholder {
-                        token: format!("{token_prefix}{idx}__"),
-                        original: matched,
-                        replacement,
-                    });
-                    segments.push(Segment::Protected(idx));
-                    cursor = end;
-                }
-                if cursor < text.len() {
-                    segments.push(Segment::Plain(&text[cursor..]));
-                }
-            }
-        }
-    }
+    apply_rule_to_segments(segments, placeholders, token_prefix, |text, cursor| {
+        let (start, end) = find_term_span(text, term, cursor)?;
+        let replacement = match mode {
+            TermMode::Override(dst) => dst.to_owned(),
+            TermMode::PreserveMatched => text[start..end].to_owned(),
+        };
+        Some((start, end, replacement))
+    });
 }

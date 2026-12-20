@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { cloneProvider, sanitizeProviders } from './helpers';
 import { getMessages, getUiLocale } from './i18n';
-import { getShortTargetLanguageLabelForLocale } from './i18nCore';
+import { getShortTargetLanguageLabelForLocale, SUPPORTED_LANGUAGES } from './i18nCore';
 import {
   DEFAULT_VAR_NAME_STYLES,
   type HoverDisplayMode,
@@ -14,19 +14,9 @@ import {
 
 const SECTION = 'rstrans';
 
-export const TARGET_LANGUAGES: ReadonlyArray<readonly [string, string]> = [
-  ['zh-CN', '简体中文'],
-  ['zh-TW', '繁體中文'],
-  ['en', 'English'],
-  ['ja', '日本語'],
-  ['ko', '한국어'],
-  ['fr', 'Français'],
-  ['de', 'Deutsch'],
-  ['es', 'Español'],
-  ['ru', 'Русский'],
-];
-
-const TARGET_LANGUAGE_MAP = new Map<string, string>(TARGET_LANGUAGES);
+const TARGET_LANGUAGE_MAP = new Map<string, string>(
+  SUPPORTED_LANGUAGES.map((entry) => [entry.code, entry.label]),
+);
 
 export function getTargetLanguageLabel(code: string): string {
   return TARGET_LANGUAGE_MAP.get(code) ?? code;
@@ -39,10 +29,10 @@ export function getShortTargetLanguageLabel(code: string): string {
 export async function selectTargetLanguageInteractive(): Promise<string | undefined> {
   const current = getTargetLanguage();
   const msg = getMessages().targetLangPicker;
-  const items: vscode.QuickPickItem[] = TARGET_LANGUAGES.map(([code, label]) => ({
-    label,
-    description: code,
-    detail: code === current ? msg.currentDetail : undefined,
+  const items: vscode.QuickPickItem[] = SUPPORTED_LANGUAGES.map((entry) => ({
+    label: entry.label,
+    description: entry.code,
+    detail: entry.code === current ? msg.currentDetail : undefined,
   }));
 
   const currentIdx = items.findIndex((i) => i.description === current);
@@ -159,10 +149,16 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
     ? doNotTranslateRaw.filter((s) => typeof s === 'string')
     : [];
 
-  const rememberedRaw = cfg.get<string[]>('browse.rememberedUris', []);
-  const rememberedUris = Array.isArray(rememberedRaw)
-    ? rememberedRaw.filter((s) => typeof s === 'string')
-    : [];
+  const baseCooldownSecs = Math.max(1, cfg.get<number>('circuitBreaker.baseCooldownSecs', 30));
+  const captchaBaseCooldownSecs = Math.max(
+    1,
+    cfg.get<number>('circuitBreaker.captchaBaseCooldownSecs', 60),
+  );
+  const maxCooldownSecs = Math.max(
+    baseCooldownSecs,
+    captchaBaseCooldownSecs,
+    cfg.get<number>('circuitBreaker.maxCooldownSecs', 300),
+  );
 
   return {
     providers,
@@ -177,14 +173,11 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
       timeoutMs: Math.max(500, cfg.get<number>('network.timeoutMs', 15000)),
     },
     circuitBreaker: {
-      baseCooldownSecs: Math.max(1, cfg.get<number>('circuitBreaker.baseCooldownSecs', 30)),
-      captchaBaseCooldownSecs: Math.max(
-        1,
-        cfg.get<number>('circuitBreaker.captchaBaseCooldownSecs', 60),
-      ),
-      maxCooldownSecs: Math.max(1, cfg.get<number>('circuitBreaker.maxCooldownSecs', 300)),
+      baseCooldownSecs,
+      captchaBaseCooldownSecs,
+      maxCooldownSecs,
       failureThreshold: Math.max(1, cfg.get<number>('circuitBreaker.failureThreshold', 3)),
-      jitterRatio: Math.min(1, Math.max(0, cfg.get<number>('circuitBreaker.jitterRatio', 0.1))),
+      jitterRatio: Math.min(0.5, Math.max(0, cfg.get<number>('circuitBreaker.jitterRatio', 0.1))),
     },
     cache: {
       enabled: cfg.get<boolean>('cache.enabled', true),
@@ -212,7 +205,7 @@ export async function readRuntimeConfig(secrets: vscode.SecretStorage): Promise<
       scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
       maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
       rememberPerWorkspace: cfg.get<boolean>('browse.rememberPerWorkspace', false),
-      rememberedUris,
+      rememberedUris: [],
     },
     editAssist: {
       bidirectionalReplace: cfg.get<boolean>('editAssist.bidirectionalReplace', true),
@@ -268,16 +261,16 @@ export async function updateHoverEnabled(enabled: boolean): Promise<void> {
   await updateSetting('hover.enabled', enabled);
 }
 
-export async function updateBrowseRememberedUris(uris: string[]): Promise<void> {
-  await updateSetting('browse.rememberedUris', Array.from(new Set(uris)));
-}
-
 export async function updateMarkdownDefaultViewMode(mode: MarkdownViewMode): Promise<void> {
   await updateSetting('markdown.defaultViewMode', mode);
 }
 
 export function getTargetLanguage(): string {
   return vscode.workspace.getConfiguration(SECTION).get<string>('languages.target', 'en');
+}
+
+export function getSecondaryLanguage(): string {
+  return vscode.workspace.getConfiguration(SECTION).get<string>('languages.secondary', 'zh-CN');
 }
 
 export function getHoverEnabled(): boolean {

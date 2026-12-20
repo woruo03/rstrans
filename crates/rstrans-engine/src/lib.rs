@@ -25,8 +25,8 @@ pub use lang::{
 };
 pub use naming::{format_words, generate_candidates};
 pub use pipeline::{
-    BatchTranslateItem, BatchTranslateRequest, BatchTranslateResult, SkipTargetLang,
-    TranslationEngine,
+    BatchTranslateItem, BatchTranslateRequest, BatchTranslateResult, PartialBatchOutcome,
+    SkipTargetLang, TranslationEngine,
 };
 pub use protect::{Placeholder, ProtectedText, ProtectionStyle, RestoreResult, protect, restore};
 pub use providers::{
