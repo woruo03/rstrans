@@ -2,14 +2,25 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "CommonJS",
-    "moduleResolution": "node",
-    "lib": ["ES2022"],
+    "moduleResolution": "bundler",
+    "lib": [
+      "ES2022"
+    ],
     "outDir": "dist-test",
     "rootDir": ".",
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/types.ts", "src/i18nCore.ts", "src/helpers.ts", "src/webviewUtils.ts", "test/helpers.test.ts"]
+  "include": [
+    "src/types.ts",
+    "src/i18nCore.ts",
+    "src/helpers.ts",
+    "src/webviewUtils.ts",
+    "test/helpers.test.ts"
+  ]
 }
