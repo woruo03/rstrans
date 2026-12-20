@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
-import { cloneProvider, normalizeHoverDisplayMode, sanitizeProviders } from './helpers';
+import { cloneProvider, normalizeBrowseDisplayMode, normalizeHoverDisplayMode, sanitizeProviders } from './helpers';
 import { getMessages, getUiLocale } from './i18n';
 import { getShortTargetLanguageLabelForLocale, SUPPORTED_LANGUAGES } from './i18nCore';
 import {
   DEFAULT_VAR_NAME_STYLES,
+  type BrowseDisplayMode,
   type HoverDisplayMode,
   type LogLevel,
   type MarkdownViewMode,
@@ -294,6 +295,16 @@ export async function updateUiLanguageSetting(lang: 'auto' | 'en' | 'zh-CN'): Pr
 
 export function getBrowseEnabled(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('browse.enabled', false);
+}
+
+export function getBrowseDisplayMode(): BrowseDisplayMode {
+  return normalizeBrowseDisplayMode(
+    vscode.workspace.getConfiguration(SECTION).get<unknown>('browse.displayMode', 'belowLine'),
+  );
+}
+
+export async function updateBrowseDisplayMode(mode: BrowseDisplayMode): Promise<void> {
+  await updateSetting('browse.displayMode', mode);
 }
 
 export function getSkipIfTargetLang(): boolean {

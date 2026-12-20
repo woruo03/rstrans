@@ -137,7 +137,9 @@ fn configure_offline_provider(client: &mut DaemonClient, base_url: &str) -> Valu
 #[test]
 fn daemon_ping_config_glossary_and_shutdown() {
     let mut client = DaemonClient::spawn("config-flow");
-    let glossary_path = client.temp_dir.join(".rstrans-glossary.json");
+    let vscode_dir = client.temp_dir.join(".vscode");
+    std::fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+    let glossary_path = vscode_dir.join(".rstrans-glossary.json");
     std::fs::write(
         &glossary_path,
         r#"{"doNotTranslate":["RsTrans"],"terms":{"daemon":"守护进程"}}"#,

@@ -5,13 +5,16 @@ import {
   formatMarkdownHardBreaks,
   formatProviderDisplayName,
   formatShortProviderName,
+  buildBrowseLinePresentation,
   computeBelowLineIndentPadding,
   computeVisualIndent,
   extractCommentLinePrefix,
   formatBelowLineCommentText,
+  cycleBrowseDisplayMode,
   cycleHoverDisplayMode,
   cycleMarkdownViewMode,
   cycleUiLanguageSetting,
+  normalizeBrowseDisplayMode,
   normalizeHoverDisplayMode,
   providerRequiresApiKey,
   resolveProviderHealthState,
@@ -526,6 +529,52 @@ describe('Below-line comment indentation alignment', () => {
     assert.equal(computeBelowLineIndentPadding('  // header', '    body();', 4), '');
   });
 
+  it('plans browse line rendering across belowLine, belowLineRaw, inlineEnd, and EOF', () => {
+    const aligned = buildBrowseLinePresentation({
+      displayMode: 'belowLine',
+      commentLineText: '    // Hello',
+      nextLineText: '',
+      translatedText: '你好',
+    });
+    assert.deepEqual(aligned, {
+      surface: 'codeLens',
+      text: '\u200B\u00A0\u00A0\u00A0\u00A0// 你好',
+    });
+
+    const raw = buildBrowseLinePresentation({
+      displayMode: 'belowLineRaw',
+      commentLineText: '    // Hello',
+      nextLineText: '',
+      translatedText: '你好',
+    });
+    assert.deepEqual(raw, {
+      surface: 'codeLens',
+      text: '// 你好',
+    });
+
+    const inline = buildBrowseLinePresentation({
+      displayMode: 'inlineEnd',
+      commentLineText: '    // Hello',
+      nextLineText: '    let x = 1;',
+      translatedText: '你好',
+    });
+    assert.deepEqual(inline, {
+      surface: 'inlineEnd',
+      text: '// 你好',
+    });
+
+    const eof = buildBrowseLinePresentation({
+      displayMode: 'belowLine',
+      commentLineText: '    // Last line',
+      nextLineText: undefined,
+      translatedText: '最后一行',
+    });
+    assert.deepEqual(eof, {
+      surface: 'inlineEnd',
+      text: '// 最后一行',
+    });
+  });
+
   it('preserves leading comment prefixes (//, *, /**, #) in below-line translations', () => {
     assert.equal(extractCommentLinePrefix('  // Initialize hash'), '// ');
     assert.equal(extractCommentLinePrefix(' * Constructor for sketch.'), '* ');
@@ -567,6 +616,17 @@ describe('Quick-setting enum cycling & normalization', () => {
     assert.equal(cycleHoverDisplayMode('appendBelow'), 'prependAbove');
     assert.equal(cycleHoverDisplayMode('prependAbove'), 'replace');
     assert.equal(cycleHoverDisplayMode('originalOnly'), 'appendBelow');
+  });
+
+  it('normalizes and cycles browse display mode through 3 modes', () => {
+    assert.equal(normalizeBrowseDisplayMode('belowLine'), 'belowLine');
+    assert.equal(normalizeBrowseDisplayMode('belowLineRaw'), 'belowLineRaw');
+    assert.equal(normalizeBrowseDisplayMode('inlineEnd'), 'inlineEnd');
+    assert.equal(normalizeBrowseDisplayMode('invalid'), 'belowLine');
+
+    assert.equal(cycleBrowseDisplayMode('belowLine'), 'belowLineRaw');
+    assert.equal(cycleBrowseDisplayMode('belowLineRaw'), 'inlineEnd');
+    assert.equal(cycleBrowseDisplayMode('inlineEnd'), 'belowLine');
   });
 
   it('cycles markdown preview mode and UI language', () => {

@@ -244,6 +244,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
+  // Watch workspace glossary files (.vscode/.rstrans-glossary.json and root fallback)
+  const glossaryWatcher = vscode.workspace.createFileSystemWatcher('**/.rstrans-glossary.json');
+  context.subscriptions.push(
+    glossaryWatcher,
+    glossaryWatcher.onDidCreate(() => scheduleSyncConfig()),
+    glossaryWatcher.onDidChange(() => scheduleSyncConfig()),
+    glossaryWatcher.onDidDelete(() => scheduleSyncConfig()),
+  );
+
   // Register commands
   context.subscriptions.push(
     vscode.commands.registerCommand('rstrans.showLogs', () => {
@@ -336,6 +345,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('rstrans.settings.pickSecondaryLang', async () => {
       await settingsTreeView.pickSecondaryLanguage();
+    }),
+    vscode.commands.registerCommand('rstrans.settings.cycleBrowseDisplayMode', async () => {
+      await settingsTreeView.cycleBrowseDisplayMode();
     }),
     vscode.commands.registerCommand('rstrans.settings.pickHoverMode', async () => {
       await settingsTreeView.cycleHoverContentMode();

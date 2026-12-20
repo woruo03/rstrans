@@ -23,7 +23,7 @@ pub use merge::{
     RawComment, StringSpan, block_comment_delimiters, format_comment_replacement,
     line_comment_prefix, merge_comments, merge_comments_with_options,
 };
-pub use reflow::reflow_translation;
+pub use reflow::{reflow_translation, reflow_translation_for_viewport};
 pub use ts_parser::{ExtractedSpans, TsLanguage, extract_with_tree_sitter};
 
 // Compile-time guarantee that DocStore and DocumentSnapshot can be shared across threads.

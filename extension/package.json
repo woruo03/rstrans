@@ -239,6 +239,10 @@
       {
         "command": "rstrans.settings.cycleUiLanguage",
         "title": "%command.settings.cycleUiLanguage.title%"
+      },
+      {
+        "command": "rstrans.settings.cycleBrowseDisplayMode",
+        "title": "%command.settings.cycleBrowseDisplayMode.title%"
       }
     ],
     "keybindings": [
@@ -345,6 +349,10 @@
         },
         {
           "command": "rstrans.settings.cycleUiLanguage",
+          "when": "false"
+        },
+        {
+          "command": "rstrans.settings.cycleBrowseDisplayMode",
           "when": "false"
         }
       ],
@@ -673,36 +681,52 @@
             "description": "%config.browse.enabled.description%",
             "order": 1
           },
+          "rstrans.browse.displayMode": {
+            "type": "string",
+            "enum": [
+              "belowLine",
+              "belowLineRaw",
+              "inlineEnd"
+            ],
+            "enumDescriptions": [
+              "%config.browse.displayMode.belowLine%",
+              "%config.browse.displayMode.belowLineRaw%",
+              "%config.browse.displayMode.inlineEnd%"
+            ],
+            "default": "belowLine",
+            "order": 2,
+            "description": "%config.browse.displayMode.description%"
+          },
           "rstrans.browse.viewportBufferLines": {
             "type": "integer",
-            "order": 2,
+            "order": 3,
             "minimum": 0,
             "default": 15,
             "description": "%config.browse.viewportBufferLines.description%"
           },
           "rstrans.browse.scrollDebounceMs": {
             "type": "integer",
-            "order": 3,
+            "order": 4,
             "minimum": 0,
             "default": 300,
             "description": "%config.browse.scrollDebounceMs.description%"
           },
           "rstrans.browse.maxLineWidth": {
             "type": "integer",
-            "order": 4,
+            "order": 5,
             "minimum": 20,
             "default": 80,
             "description": "%config.browse.maxLineWidth.description%"
           },
           "rstrans.hover.enabled": {
             "type": "boolean",
-            "order": 5,
+            "order": 6,
             "default": false,
             "description": "%config.hover.enabled.description%"
           },
           "rstrans.hover.contentMode": {
             "type": "string",
-            "order": 6,
+            "order": 7,
             "enum": [
               "replace",
               "appendBelow",
@@ -718,38 +742,38 @@
           },
           "rstrans.hover.debounceMs": {
             "type": "integer",
-            "order": 7,
+            "order": 8,
             "minimum": 0,
             "default": 100,
             "description": "%config.hover.debounceMs.description%"
           },
           "rstrans.hover.translateComments": {
             "type": "boolean",
-            "order": 8,
+            "order": 9,
             "default": true,
             "description": "%config.hover.translateComments.description%"
           },
           "rstrans.hover.translateStrings": {
             "type": "boolean",
-            "order": 9,
+            "order": 10,
             "default": true,
             "description": "%config.hover.translateStrings.description%"
           },
           "rstrans.hover.translateLsp": {
             "type": "boolean",
-            "order": 10,
+            "order": 11,
             "default": true,
             "description": "%config.hover.translateLsp.description%"
           },
           "rstrans.hover.translateDiagnostics": {
             "type": "boolean",
-            "order": 11,
+            "order": 12,
             "default": true,
             "description": "%config.hover.translateDiagnostics.description%"
           },
           "rstrans.hover.showReplaceAction": {
             "type": "boolean",
-            "order": 12,
+            "order": 13,
             "default": true,
             "description": "%config.hover.showReplaceAction.description%"
           }

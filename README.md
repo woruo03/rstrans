@@ -17,14 +17,14 @@ A VS Code code translation extension backed by a Rust daemon (`rstrans-daemon`) 
 ## Key Features
 
 - **Hover Translation (`Alt+Shift+H`)**: Disabled by default; enable on demand. Translates selections, code comments, non-trivial string literals, LSP hover prose, and diagnostics. Supports `replace`, `appendBelow`, and `prependAbove` display modes; LSP and diagnostic translations always appear below the original content.
-- **Global Below-Line Comment Contrast (`Alt+Shift+Z`)**: Persistent global toggle (`rstrans.browse.enabled`) that applies automatically as you open or switch between supported files. Translates viewport comments lazily with CJK-aware wrapping and renders each line directly below the original comment via native CodeLens, keeping original comment markers (`//`, `*`, `/**`, etc.) and aligning indentation. See **Notes** below for font and alignment settings.
+- **Global Comment Contrast (`Alt+Shift+Z`)**: Persistent global toggle (`rstrans.browse.enabled`) that applies automatically as you open or switch between supported files. Translates viewport comments lazily with CJK-aware wrapping, preserves original comment markers (`//`, `*`, `/**`, etc.), and supports three display modes via `rstrans.browse.displayMode` (or Quick Settings): `belowLine` (native CodeLens below line with indent padding, default), `belowLineRaw` (native CodeLens without indent padding), and `inlineEnd` (inline end-of-line Decoration that scrolls horizontally with code).
 - **Native Sidebar**: Two collapsible native TreeView panels in the Activity Bar:
   - **Translation Providers**: Runs a silent connectivity check on startup for enabled, configured providers and shows real latency, cooldown, or error status; disabled or missing-key providers are labeled directly without sending requests. Inline hover actions configure keys, remove, enable/disable, and reorder providers; expanded rows let you edit models and endpoints / Base URLs. Displays a native view badge when all enabled providers are unavailable.
   - **Quick Settings**: Organizes common options into three collapsible groups (`Core Toggles`, `Hover Scope` collapsed by default, and `Language & Display`). Click a toggle row to flip it, and click small enum items (`Hover Display Mode`, `Markdown Preview Mode`, `UI Language`) to cycle directly to the next value. Title-bar buttons open settings, clear cache, restart the daemon, and show logs.
 - **Bilingual UI**: Manifest and setting descriptions follow VS Code's display language via `package.nls.json` and `package.nls.zh-cn.json`; runtime UI strings can switch between `auto`, `zh-CN`, and `en` from the sidebar or `rstrans.uiLanguage`.
 - **Edit Assist (`Alt+Shift+T` / `Alt+Shift+N`)**: Bidirectional inline translation replacement (`target <-> secondary`) preserving indentation and comment prefixes, plus English variable-name generation (`camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`).
 - **Incremental Markdown Preview**: Toggles between bilingual and translation-only views, re-translating only modified blocks while leaving code blocks, LaTeX math, and raw HTML untouched.
-- **Project Glossary**: Automatically loads `<workspace_root>/.rstrans-glossary.json` (`doNotTranslate` and `terms`) when present and merges it with user settings.
+- **Project Glossary**: Loads `<workspace_root>/.vscode/.rstrans-glossary.json` by default (with fallback to `<workspace_root>/.rstrans-glossary.json`; precedence: `settings.json` > `.vscode/.rstrans-glossary.json` > workspace root), merges `doNotTranslate` and `terms`, and reloads automatically on save.
 - **6-Layer Anti-429 Protection**: Local noise and target-language skipping, Cache-Before-Circuit, single-flight deduplication, per-provider concurrency bulkhead with a cancellable token bucket, a 3-state circuit breaker (`Closed` / `Open` / `HalfOpen`) with single-probe recovery and jittered exponential backoff, and ordered failover across enabled providers.
 
 ## Supported Languages & File Types
@@ -83,6 +83,7 @@ Providers are configured as an ordered array in `rstrans.providers`, defaulting 
     "rstrans.languages.secondary": "zh-CN",
     "rstrans.languages.skipIfTargetLang": true,
     "rstrans.browse.enabled": false,
+    "rstrans.browse.displayMode": "belowLine",
     "rstrans.hover.enabled": false,
     "rstrans.hover.contentMode": "replace",
     "rstrans.markdown.defaultViewMode": "bilingual",
@@ -92,7 +93,7 @@ Providers are configured as an ordered array in `rstrans.providers`, defaulting 
 }
 ```
 
-Optional workspace glossary file (`.rstrans-glossary.json`):
+Optional workspace glossary file (default `.vscode/.rstrans-glossary.json`; also supports `<workspace_root>/.rstrans-glossary.json`):
 
 ```json
 {

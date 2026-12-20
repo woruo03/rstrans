@@ -17,14 +17,14 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
 ## 核心功能
 
 - **悬停翻译（`Alt+Shift+H`）**：默认关闭，按需开启。可翻译选中文本、代码注释、非平凡字符串字面量，以及 LSP 文档说明和报错诊断。支持 `replace`（仅译文）、`appendBelow`（原文 + 下方译文）和 `prependAbove`（原文 + 上方译文）三种排版；LSP 与诊断译文固定追加在原文下方。
-- **全局注释下行对照（`Alt+Shift+Z`）**：开关（`rstrans.browse.enabled`）全局持久化，切换或新打开支持的文件时自动生效。按当前视口懒加载翻译并适配 CJK 换行，通过 VS Code 原生 CodeLens 将译文显示在原注释正下方，保留 `//`、`*`、`/**` 等原注释前缀并自动对齐缩进。字体与缩进对齐建议见下方「注意事项」。
+- **全局注释对照（`Alt+Shift+Z`）**：开关（`rstrans.browse.enabled`）全局持久化，切换或新打开支持的文件时自动生效。按当前视口懒加载翻译并适配 CJK 换行，保留 `//`、`*`、`/**` 等原注释前缀，并支持在 `rstrans.browse.displayMode`（或侧边栏「快捷设置」）中一键切换三种显示模式：`belowLine`（正下方 CodeLens + 缩进补齐，默认）、`belowLineRaw`（正下方纯原生 CodeLens，不补空格）、`inlineEnd`（行尾内联 Decoration，跟随缩进与横向滚动）。
 - **原生侧边栏管理**：左侧活动栏提供两个原生 TreeView 折叠面板：
   - **翻译引擎**：连接守护进程后自动对已启用且密钥就绪的引擎做一次静默连通性检测，直接展示延迟、冷却或报错状态；禁用项与缺密钥项会直接标明，不发无效请求。悬停行内按钮可配置密钥、删除、启停和调整优先级，展开节点可直接修改模型和端点 / Base URL；当所有已启用引擎都不可用时自动在视图上显示角标。
   - **快捷设置**：按「核心开关」「悬停范围（默认折叠）」「语言与偏好」三组收纳常用选项。开关项点整行即切，悬停显示模式、Markdown 预览模式和界面语言点一次直接切到下一项；标题栏提供打开设置、清空缓存、重启守护进程和查看日志按钮。
 - **中英双语界面**：清单和设置说明通过 `package.nls.json` / `package.nls.zh-cn.json` 跟随 VS Code 语言，运行期可在侧边栏或 `rstrans.uiLanguage` 中在 `auto`、`zh-CN`、`en` 之间切换。
 - **编辑辅助（`Alt+Shift+T` / `Alt+Shift+N`）**：支持 `target <-> secondary` 双向原位翻译替换，保留原有注释前缀和缩进；选中文本可直接生成英文变量名（`camelCase`、`PascalCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`）。
 - **增量 Markdown 预览**：支持双语对照与仅译文切换，只重新翻译变更过的文本块；代码块、LaTeX 公式和原生 HTML 保持不变。
-- **项目术语表**：工作区根目录存在 `.rstrans-glossary.json` 时，自动读取其中的 `doNotTranslate` 和 `terms`，并与用户设置合并。
+- **项目术语表**：默认读取工作区 `.vscode/.rstrans-glossary.json`（同时兼容根目录 `.rstrans-glossary.json`，同名条目优先级为 `settings.json` > `.vscode/.rstrans-glossary.json` > 根目录），自动合并其中的 `doNotTranslate` 和 `terms`，修改保存后自动同步。
 - **6 层防 429 保护**：依次经过噪声与目标语言本地跳过、Cache-Before-Circuit、单飞去重、每引擎并发舱壁与可取消令牌桶、带单探针 `HalfOpen` 和抖动指数退避的三态熔断器（`Closed` / `Open` / `HalfOpen`），以及按引擎列表顺序自动降级。
 
 ## 支持翻译注释的语言与文件类型
@@ -83,6 +83,7 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
     "rstrans.languages.secondary": "zh-CN",
     "rstrans.languages.skipIfTargetLang": true,
     "rstrans.browse.enabled": false,
+    "rstrans.browse.displayMode": "belowLine",
     "rstrans.hover.enabled": false,
     "rstrans.hover.contentMode": "replace",
     "rstrans.markdown.defaultViewMode": "bilingual",
@@ -92,7 +93,7 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
 }
 ```
 
-可选的工作区术语表文件（`.rstrans-glossary.json`）：
+可选的工作区术语表文件（默认 `.vscode/.rstrans-glossary.json`，也兼容工作区根目录 `.rstrans-glossary.json`）：
 
 ```json
 {

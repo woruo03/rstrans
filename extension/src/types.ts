@@ -152,6 +152,8 @@ export interface HoverConfig {
   showReplaceAction: boolean;
 }
 
+export type BrowseDisplayMode = 'belowLine' | 'belowLineRaw' | 'inlineEnd';
+
 export interface BrowseConfig {
   enabled: boolean;
   viewportBufferLines: number;

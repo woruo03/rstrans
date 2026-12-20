@@ -113,5 +113,10 @@
   "command.settings.pickMarkdownMode.title": "Change Markdown Preview Mode",
   "command.settings.editProxy.title": "Configure Network Proxy",
   "config.hover.contentMode.enum.prependAbove": "Display translation above the original text",
-  "command.settings.cycleUiLanguage.title": "Cycle UI Language"
+  "command.settings.cycleUiLanguage.title": "Cycle UI Language",
+  "command.settings.cycleBrowseDisplayMode.title": "Cycle Comment Contrast Mode",
+  "config.browse.displayMode.description": "Display layout for global comment contrast translations.",
+  "config.browse.displayMode.belowLine": "Below each comment via native CodeLens with indent padding for blank lines and closing braces.",
+  "config.browse.displayMode.belowLineRaw": "Below each comment via native CodeLens without indent padding (stays flush left on horizontal scroll).",
+  "config.browse.displayMode.inlineEnd": "Inline at the end of each comment line via native editor decoration (scrolls horizontally with code)."
 }

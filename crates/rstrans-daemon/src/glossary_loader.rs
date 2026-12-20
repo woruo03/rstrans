@@ -1,4 +1,4 @@
-//! Workspace glossary loader merging `.rstrans-glossary.json` into `GlossaryConfig`.
+//! Workspace glossary loader merging `.vscode/.rstrans-glossary.json` (and root fallback) into `GlossaryConfig`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -8,8 +8,11 @@ use std::path::Path;
 use rstrans_protocol::config::GlossaryConfig;
 use serde::Deserialize;
 
-/// Optional project-level glossary file name checked under each workspace root.
+/// Optional project-level glossary file name.
 pub(crate) const GLOSSARY_FILE_NAME: &str = ".rstrans-glossary.json";
+
+/// Default subdirectory under each workspace root checked first for the glossary file.
+const VSCODE_DIR_NAME: &str = ".vscode";
 
 /// Maximum accepted size for a workspace `.rstrans-glossary.json` file (1 MiB).
 const MAX_GLOSSARY_FILE_BYTES: u64 = 1_048_576;
@@ -21,7 +24,8 @@ struct WorkspaceGlossaryFile {
     terms: BTreeMap<String, String>,
 }
 
-/// Load optional `<workspace_root>/.rstrans-glossary.json` files and merge them
+/// Load optional `<workspace_root>/.vscode/.rstrans-glossary.json` (default) and
+/// `<workspace_root>/.rstrans-glossary.json` (fallback) files and merge them
 /// with the user's configured [`GlossaryConfig`].
 ///
 /// Missing files are ignored silently. Symlinks, special files, files exceeding
@@ -29,7 +33,8 @@ struct WorkspaceGlossaryFile {
 /// without failing configuration updates.
 ///
 /// Precedence: explicit user `settings.json` `glossary.terms` entries take
-/// precedence over workspace glossary entries.
+/// precedence over `.vscode/.rstrans-glossary.json`, which takes precedence over
+/// root `.rstrans-glossary.json`.
 pub(crate) fn merge_workspace_glossaries(
     base: &GlossaryConfig,
     workspace_roots: &[String],
@@ -38,34 +43,41 @@ pub(crate) fn merge_workspace_glossaries(
     let mut seen_dnt: BTreeSet<String> = merged.do_not_translate.iter().cloned().collect();
 
     for root in workspace_roots {
-        let path = Path::new(root).join(GLOSSARY_FILE_NAME);
-        let Some(contents) = read_regular_glossary_file(&path) else {
-            continue;
-        };
+        let root_path = Path::new(root);
+        let candidates = [
+            root_path.join(VSCODE_DIR_NAME).join(GLOSSARY_FILE_NAME),
+            root_path.join(GLOSSARY_FILE_NAME),
+        ];
 
-        let file_glossary: WorkspaceGlossaryFile = match serde_json::from_str(&contents) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "ignoring malformed workspace glossary"
-                );
+        for path in candidates {
+            let Some(contents) = read_regular_glossary_file(&path) else {
                 continue;
-            }
-        };
+            };
 
-        for term in file_glossary.do_not_translate {
-            let trimmed = term.trim();
-            if !trimmed.is_empty() && seen_dnt.insert(trimmed.to_owned()) {
-                merged.do_not_translate.push(trimmed.to_owned());
-            }
-        }
+            let file_glossary: WorkspaceGlossaryFile = match serde_json::from_str(&contents) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring malformed workspace glossary"
+                    );
+                    continue;
+                }
+            };
 
-        for (src, dst) in file_glossary.terms {
-            let src_trimmed = src.trim();
-            if !src_trimmed.is_empty() {
-                merged.terms.entry(src_trimmed.to_owned()).or_insert(dst);
+            for term in file_glossary.do_not_translate {
+                let trimmed = term.trim();
+                if !trimmed.is_empty() && seen_dnt.insert(trimmed.to_owned()) {
+                    merged.do_not_translate.push(trimmed.to_owned());
+                }
+            }
+
+            for (src, dst) in file_glossary.terms {
+                let src_trimmed = src.trim();
+                if !src_trimmed.is_empty() {
+                    merged.terms.entry(src_trimmed.to_owned()).or_insert(dst);
+                }
             }
         }
     }
@@ -139,4 +151,69 @@ fn read_regular_glossary_file(path: &Path) -> Option<String> {
     }
 
     Some(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_vscode_glossary_over_root_and_respects_user_base() {
+        let dir_name = format!("rstrans-glossary-test-{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = fs::remove_dir_all(&temp_dir);
+        let vscode_dir = temp_dir.join(VSCODE_DIR_NAME);
+        fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+
+        fs::write(
+            vscode_dir.join(GLOSSARY_FILE_NAME),
+            r#"{"doNotTranslate":["RsTrans"],"terms":{"daemon":"守护进程","shared":"vscode版"}}"#,
+        )
+        .expect("write .vscode glossary");
+
+        fs::write(
+            temp_dir.join(GLOSSARY_FILE_NAME),
+            r#"{"doNotTranslate":["RootTerm"],"terms":{"shared":"root版","rootOnly":"根目录"}}"#,
+        )
+        .expect("write root glossary");
+
+        let mut base = GlossaryConfig::default();
+        base.terms.insert("daemon".to_owned(), "用户覆盖".to_owned());
+
+        let roots = vec![temp_dir.to_string_lossy().into_owned()];
+        let merged = merge_workspace_glossaries(&base, &roots);
+
+        assert_eq!(merged.terms.get("daemon").map(String::as_str), Some("用户覆盖"));
+        assert_eq!(merged.terms.get("shared").map(String::as_str), Some("vscode版"));
+        assert_eq!(merged.terms.get("rootOnly").map(String::as_str), Some("根目录"));
+        assert!(merged.do_not_translate.iter().any(|t| t == "RsTrans"));
+        assert!(merged.do_not_translate.iter().any(|t| t == "RootTerm"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn malformed_vscode_glossary_still_loads_valid_root_fallback() {
+        let dir_name = format!("rstrans-glossary-malformed-{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = fs::remove_dir_all(&temp_dir);
+        let vscode_dir = temp_dir.join(VSCODE_DIR_NAME);
+        fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+
+        fs::write(vscode_dir.join(GLOSSARY_FILE_NAME), "{ bad json")
+            .expect("write malformed .vscode glossary");
+        fs::write(
+            temp_dir.join(GLOSSARY_FILE_NAME),
+            r#"{"doNotTranslate":["FallbackTerm"],"terms":{"rpc":"远程调用"}}"#,
+        )
+        .expect("write valid root glossary");
+
+        let roots = vec![temp_dir.to_string_lossy().into_owned()];
+        let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
+
+        assert_eq!(merged.terms.get("rpc").map(String::as_str), Some("远程调用"));
+        assert!(merged.do_not_translate.iter().any(|t| t == "FallbackTerm"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

@@ -113,5 +113,10 @@
   "command.settings.pickMarkdownMode.title": "切换 Markdown 预览模式",
   "command.settings.editProxy.title": "配置网络代理",
   "config.hover.contentMode.enum.prependAbove": "在原文上方显示译文",
-  "command.settings.cycleUiLanguage.title": "切换界面语言"
+  "command.settings.cycleUiLanguage.title": "切换界面语言",
+  "command.settings.cycleBrowseDisplayMode.title": "切换注释对照模式",
+  "config.browse.displayMode.description": "全局注释对照译文的显示方式。",
+  "config.browse.displayMode.belowLine": "正下方对照（对齐）：使用原生 CodeLens 显示在注释正下方，并在空行或闭合括号上方补齐缩进。",
+  "config.browse.displayMode.belowLineRaw": "正下方对照（原生）：使用原生 CodeLens 显示在注释正下方，不补齐缩进空格，横向滚动时统一贴左。",
+  "config.browse.displayMode.inlineEnd": "行尾内联：使用原生编辑器装饰显示在原注释行尾，完全跟随代码缩进与横向滚动。"
 }

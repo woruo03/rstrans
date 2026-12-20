@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { getBrowseEnabled, updateBrowseEnabled } from './config';
 import type { DocSyncManager } from './docSync';
-import { computeBelowLineIndentPadding, formatBelowLineCommentText, formatMarkdownHardBreaks, isSupportedDocumentScheme } from './helpers';
+import { buildBrowseLinePresentation, formatMarkdownHardBreaks, isSupportedDocumentScheme, normalizeBrowseDisplayMode } from './helpers';
 import { getMessages } from './i18n';
 import type { Logger } from './logger';
 import type { CodeLensLineItem, PlaceholderCodeLensProvider } from './placeholderCodeLens';
@@ -10,6 +10,7 @@ import type { CooldownTracker } from './cooldownTracker';
 import {
   RpcErrorCodes,
   RpcMethods,
+  type BrowseDisplayMode,
   type RenderedComment,
   type StatusNotification,
   type ViewportRequest,
@@ -37,6 +38,7 @@ interface CachedBrowseConfig {
   viewportBufferLines: number;
   scrollDebounceMs: number;
   maxLineWidth: number;
+  displayMode: BrowseDisplayMode;
 }
 
 function commentKey(c: RenderedComment): string {
@@ -81,6 +83,7 @@ export class BrowseModeController implements vscode.Disposable {
     viewportBufferLines: 15,
     scrollDebounceMs: 300,
     maxLineWidth: 80,
+    displayMode: 'belowLine',
   };
   private globalEnabled = false;
   private wasAllCooling = false;
@@ -228,14 +231,27 @@ export class BrowseModeController implements vscode.Disposable {
 
   refreshConfig(): void {
     const cfg = vscode.workspace.getConfiguration('rstrans');
+    const prevDisplayMode = this.browseConfig.displayMode;
+    const nextDisplayMode = normalizeBrowseDisplayMode(
+      cfg.get<unknown>('browse.displayMode', 'belowLine'),
+    );
     this.browseConfig = {
       viewportBufferLines: Math.max(0, cfg.get<number>('browse.viewportBufferLines', 15)),
       scrollDebounceMs: Math.max(0, cfg.get<number>('browse.scrollDebounceMs', 300)),
       maxLineWidth: Math.max(20, cfg.get<number>('browse.maxLineWidth', 80)),
+      displayMode: nextDisplayMode,
     };
     const nextEnabled = cfg.get<boolean>('browse.enabled', false);
     if (nextEnabled !== this.globalEnabled) {
       this.applyGlobalEnabled(nextEnabled);
+      return;
+    }
+    if (nextDisplayMode !== prevDisplayMode && this.globalEnabled) {
+      for (const editor of vscode.window.visibleTextEditors) {
+        if (this.states.has(editor.document.uri.toString())) {
+          this.applyDecorations(editor);
+        }
+      }
     }
   }
 
@@ -317,6 +333,7 @@ export class BrowseModeController implements vscode.Disposable {
     }
     for (const editor of vscode.window.visibleTextEditors) {
       if (this.states.has(editor.document.uri.toString())) {
+        editor.setDecorations(this.fallbackAfterDecoration, []);
         this.scheduleViewportScan(editor, true);
       }
     }
@@ -565,6 +582,9 @@ export class BrowseModeController implements vscode.Disposable {
     const codeLensItems: CodeLensLineItem[] = [];
     const fallbackOptions: vscode.DecorationOptions[] = [];
 
+    const displayMode = this.browseConfig.displayMode;
+    const tabSize = typeof editor.options.tabSize === 'number' ? editor.options.tabSize : 4;
+
     for (const comment of state.commentCache.values()) {
       let fallbackHover: vscode.MarkdownString | undefined;
       for (const line of comment.lines) {
@@ -572,13 +592,21 @@ export class BrowseModeController implements vscode.Disposable {
           continue;
         }
         const commentLineText = editor.document.lineAt(line.line).text;
-        const formattedText = formatBelowLineCommentText(commentLineText, line.text);
         const nextLine = line.line + 1;
-        if (nextLine < editor.document.lineCount) {
-          const tabSize = typeof editor.options.tabSize === 'number' ? editor.options.tabSize : 4;
-          const nextLineText = editor.document.lineAt(nextLine).text;
-          const pad = computeBelowLineIndentPadding(commentLineText, nextLineText, tabSize);
-          codeLensItems.push({ line: nextLine, text: `${pad}${formattedText}` });
+        const nextLineText =
+          nextLine < editor.document.lineCount ? editor.document.lineAt(nextLine).text : undefined;
+        const rendered = buildBrowseLinePresentation({
+          displayMode,
+          commentLineText,
+          nextLineText,
+          translatedText: line.text,
+          tabSize,
+        });
+        if (!rendered) {
+          continue;
+        }
+        if (rendered.surface === 'codeLens') {
+          codeLensItems.push({ line: nextLine, text: rendered.text });
         } else {
           if (!fallbackHover) {
             const formattedFull = formatMarkdownHardBreaks(comment.fullTranslation);
@@ -594,7 +622,7 @@ export class BrowseModeController implements vscode.Disposable {
             hoverMessage: fallbackHover,
             renderOptions: {
               after: {
-                contentText: formattedText,
+                contentText: rendered.text,
               },
             },
           });

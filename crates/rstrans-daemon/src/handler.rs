@@ -14,7 +14,7 @@ use rstrans_engine::providers::TranslateMode;
 use rstrans_extract::{
     CommentBlock, DocumentSnapshot, ExtractError, MergeLineComments, clean_lsp_markdown,
     format_comment_replacement, format_string_replacement_for_language, is_meaningful_string,
-    reflow_translation,
+    reflow_translation_for_viewport,
 };
 use rstrans_markdown::{build_render_response, collect_translatable_items, parse_markdown};
 use rstrans_protocol::config::{HoverDisplayMode, RuntimeConfig};
@@ -681,7 +681,7 @@ fn render_viewport_comments(
         if item.skipped || (mode == ViewportRenderMode::CacheOnly && !item.from_cache) {
             continue;
         }
-        let lines = reflow_translation(&block, &item.text, max_line_width);
+        let lines = reflow_translation_for_viewport(&block, &item.text, max_line_width);
         comments.push(RenderedComment {
             block_range: block.range,
             lines,

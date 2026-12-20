@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import {
+  getBrowseDisplayMode,
   getGlossaryEnabled,
   getHoverContentMode,
   getHoverTranslateComments,
@@ -11,6 +12,7 @@ import {
   getSecondaryLanguage,
   getSkipIfTargetLang,
   getTargetLanguageLabel,
+  updateBrowseDisplayMode,
   updateGlossaryEnabled,
   updateHoverContentMode,
   updateHoverTranslateComments,
@@ -23,9 +25,11 @@ import {
   updateSkipIfTargetLang,
 } from './config';
 import {
+  cycleBrowseDisplayMode,
   cycleHoverDisplayMode,
   cycleMarkdownViewMode,
   cycleUiLanguageSetting,
+  normalizeBrowseDisplayMode,
   normalizeHoverDisplayMode,
 } from './helpers';
 import {
@@ -35,7 +39,7 @@ import {
   updateUiLanguageSetting,
 } from './i18n';
 import { SUPPORTED_LANGUAGES } from './i18nCore';
-import type { HoverDisplayMode, MarkdownViewMode } from './types';
+import type { BrowseDisplayMode, HoverDisplayMode, MarkdownViewMode } from './types';
 
 export type SettingGroupId = 'core' | 'hoverScope' | 'preferences';
 
@@ -68,6 +72,17 @@ function toggleIcon(enabled: boolean): vscode.ThemeIcon {
   return enabled
     ? new vscode.ThemeIcon('pass-filled', new vscode.ThemeColor('testing.iconPassed'))
     : new vscode.ThemeIcon('circle-outline', new vscode.ThemeColor('disabledForeground'));
+}
+
+function formatBrowseModeLabel(mode: BrowseDisplayMode, zh: boolean): string {
+  switch (mode) {
+    case 'belowLine':
+      return zh ? '正下方（对齐）' : 'Below Line (Aligned)';
+    case 'belowLineRaw':
+      return zh ? '正下方（原生）' : 'Below Line (Native)';
+    case 'inlineEnd':
+      return zh ? '行尾内联' : 'Inline End';
+  }
 }
 
 function formatHoverModeLabel(mode: HoverDisplayMode, zh: boolean): string {
@@ -157,6 +172,11 @@ export class SettingsTreeViewProvider
     if (picked?.description) {
       await updateSecondaryLanguage(picked.description);
     }
+  }
+
+  async cycleBrowseDisplayMode(): Promise<void> {
+    const next = cycleBrowseDisplayMode(getBrowseDisplayMode());
+    await updateBrowseDisplayMode(next);
   }
 
   async cycleHoverContentMode(): Promise<void> {
@@ -376,6 +396,9 @@ export class SettingsTreeViewProvider
     // preferences group
     const targetLang = cfg.get<string>('languages.target', 'en');
     const secondaryLang = cfg.get<string>('languages.secondary', 'zh-CN');
+    const browseMode = normalizeBrowseDisplayMode(
+      cfg.get<unknown>('browse.displayMode', 'belowLine'),
+    );
     const hoverMode = normalizeHoverDisplayMode(cfg.get<unknown>('hover.contentMode', 'replace'));
     const mdMode = cfg.get<MarkdownViewMode>('markdown.defaultViewMode', 'bilingual');
     const proxyRaw = cfg.get<string | null>('network.proxy', null);
@@ -418,6 +441,20 @@ export class SettingsTreeViewProvider
         command: {
           command: 'rstrans.settings.cycleUiLanguage',
           title: zh ? '切换界面语言' : 'Cycle UI Language',
+        },
+      },
+      {
+        kind: 'setting',
+        id: 'browseMode',
+        label: zh ? '注释对照模式' : 'Comment Contrast Mode',
+        description: formatBrowseModeLabel(browseMode, zh),
+        tooltip: zh
+          ? '点击直接切换：正下方（对齐） → 正下方（原生） → 行尾内联'
+          : 'Click to cycle: Below Line (Aligned) → Below Line (Native) → Inline End',
+        icon: new vscode.ThemeIcon('list-flat'),
+        command: {
+          command: 'rstrans.settings.cycleBrowseDisplayMode',
+          title: zh ? '切换注释对照模式' : 'Cycle Comment Contrast Mode',
         },
       },
       {

@@ -5,6 +5,7 @@
 import type { UiLanguageSetting } from './i18nCore';
 import {
   DEFAULT_PROVIDERS,
+  type BrowseDisplayMode,
   type HoverDisplayMode,
   type LogLevel,
   type MarkdownViewMode,
@@ -567,6 +568,44 @@ export function formatBelowLineCommentText(
   return `${prefix}${text}`;
 }
 
+export interface BrowseLinePresentationInput {
+  displayMode: BrowseDisplayMode;
+  commentLineText: string;
+  nextLineText: string | undefined;
+  translatedText: string;
+  tabSize?: number;
+}
+
+export interface BrowseLinePresentation {
+  surface: 'codeLens' | 'inlineEnd';
+  text: string;
+}
+
+/**
+ * Pure presentation planner for global comment contrast lines across all 3
+ * display modes (`belowLine`, `belowLineRaw`, `inlineEnd`) and EOF fallback.
+ */
+export function buildBrowseLinePresentation(
+  input: BrowseLinePresentationInput,
+): BrowseLinePresentation | undefined {
+  const formattedText = formatBelowLineCommentText(input.commentLineText, input.translatedText);
+  if (formattedText.length === 0) {
+    return undefined;
+  }
+  if (input.displayMode === 'inlineEnd' || input.nextLineText === undefined) {
+    return { surface: 'inlineEnd', text: formattedText };
+  }
+  const pad =
+    input.displayMode === 'belowLine'
+      ? computeBelowLineIndentPadding(
+          input.commentLineText,
+          input.nextLineText,
+          input.tabSize ?? 4,
+        )
+      : '';
+  return { surface: 'codeLens', text: `${pad}${formattedText}` };
+}
+
 const LOG_LEVEL_RANK: Record<LogLevel, number> = {
   error: 0,
   warn: 1,
@@ -630,6 +669,12 @@ export function formatMarkdownHardBreaks(text: string): string {
 // Quick-setting enum normalization & direct click-to-cycle helpers
 // ---------------------------------------------------------------------------
 
+const BROWSE_DISPLAY_MODES: readonly BrowseDisplayMode[] = [
+  'belowLine',
+  'belowLineRaw',
+  'inlineEnd',
+];
+
 const HOVER_DISPLAY_MODES: readonly HoverDisplayMode[] = [
   'replace',
   'appendBelow',
@@ -657,6 +702,19 @@ export function cycleMarkdownViewMode(current: unknown): MarkdownViewMode {
   const normalized: MarkdownViewMode = current === 'replace' ? 'replace' : 'bilingual';
   const idx = MARKDOWN_VIEW_MODES.indexOf(normalized);
   return MARKDOWN_VIEW_MODES[(idx + 1) % MARKDOWN_VIEW_MODES.length];
+}
+
+export function normalizeBrowseDisplayMode(raw: unknown): BrowseDisplayMode {
+  if (raw === 'belowLineRaw' || raw === 'inlineEnd' || raw === 'belowLine') {
+    return raw;
+  }
+  return 'belowLine';
+}
+
+export function cycleBrowseDisplayMode(current: unknown): BrowseDisplayMode {
+  const normalized = normalizeBrowseDisplayMode(current);
+  const idx = BROWSE_DISPLAY_MODES.indexOf(normalized);
+  return BROWSE_DISPLAY_MODES[(idx + 1) % BROWSE_DISPLAY_MODES.length];
 }
 
 export function cycleUiLanguageSetting(current: UiLanguageSetting): UiLanguageSetting {

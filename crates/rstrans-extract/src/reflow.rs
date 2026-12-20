@@ -6,6 +6,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::merge::{CommentBlock, CommentLineRole};
 
 const ELLIPSIS: char = '…';
+const MIN_VIEWPORT_CONTENT_WIDTH: usize = 20;
+const MIN_ORIGINAL_LINE_CAP: usize = 24;
 
 /// Reflow translated comment prose to fit `block.original_lines.len()` lines
 /// within `max_line_width` display columns (CJK = width 2, ASCII = width 1).
@@ -25,23 +27,7 @@ pub fn reflow_translation(
     }
     let width = max_line_width.max(1);
 
-    let mut wrapped: Vec<String> = Vec::new();
-    let mut prev_blank = false;
-    for raw_line in translated.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
-        if line.is_empty() {
-            if !wrapped.is_empty() && !prev_blank {
-                wrapped.push(String::new());
-                prev_blank = true;
-            }
-        } else {
-            prev_blank = false;
-            wrapped.extend(wrap_paragraph(line, width));
-        }
-    }
-    while wrapped.last().is_some_and(String::is_empty) {
-        wrapped.pop();
-    }
+    let wrapped = wrap_translated_lines(translated, width);
 
     let content_indices: Vec<usize> = block
         .original_lines
@@ -70,6 +56,127 @@ pub fn reflow_translation(
             text,
         })
         .collect()
+}
+
+/// Reflow translated comment prose for below-line viewport display (`CodeLens`).
+///
+/// Accounts for leading indentation and comment marker width (`// `, `* `, etc.)
+/// so the total rendered line stays within `max_line_width` columns and avoids
+/// editor horizontal-overflow clamping. For multi-line comment blocks, also
+/// respects the original comment's own line width when the translation fits
+/// cleanly without truncation.
+#[must_use]
+pub fn reflow_translation_for_viewport(
+    block: &CommentBlock,
+    translated: &str,
+    max_line_width: usize,
+) -> Vec<RenderedCommentLine> {
+    let content_metas: Vec<&crate::merge::CommentLineMeta> = block
+        .original_lines
+        .iter()
+        .filter(|meta| meta.role == CommentLineRole::Content)
+        .collect();
+    let content_count = if content_metas.is_empty() {
+        block.original_lines.len()
+    } else {
+        content_metas.len()
+    };
+
+    let chosen_width = if content_count >= 2 {
+        let max_overhead = block
+            .original_lines
+            .iter()
+            .filter(|meta| content_metas.is_empty() || meta.role == CommentLineRole::Content)
+            .map(|meta| {
+                let indent_w = visual_indent_width(&meta.indent);
+                let prefix_w = if meta.prefix.is_empty() {
+                    0
+                } else {
+                    meta.prefix.width() + 1
+                };
+                indent_w + prefix_w
+            })
+            .max()
+            .unwrap_or(0);
+        let floor = MIN_VIEWPORT_CONTENT_WIDTH.min(max_line_width.max(1));
+        let available_width = max_line_width.saturating_sub(max_overhead).max(floor);
+
+        let orig_max_content = content_metas
+            .iter()
+            .copied()
+            .filter_map(original_line_content_width)
+            .max()
+            .unwrap_or(0);
+
+        if orig_max_content >= MIN_ORIGINAL_LINE_CAP && orig_max_content < available_width {
+            let candidate = wrap_translated_lines(translated, orig_max_content);
+            if candidate.len() <= content_count {
+                orig_max_content
+            } else {
+                available_width
+            }
+        } else {
+            available_width
+        }
+    } else {
+        let orig_content = content_metas
+            .first()
+            .copied()
+            .or_else(|| block.original_lines.first())
+            .and_then(original_line_content_width)
+            .unwrap_or(0);
+        max_line_width.max(orig_content).max(1)
+    };
+
+    reflow_translation(block, translated, chosen_width)
+}
+
+fn original_line_content_width(meta: &crate::merge::CommentLineMeta) -> Option<usize> {
+    let span = meta
+        .range
+        .end
+        .character
+        .saturating_sub(meta.range.start.character);
+    let span_usize = usize::try_from(span).ok()?;
+    let prefix_w = if meta.prefix.is_empty() {
+        0
+    } else {
+        meta.prefix.width() + 1
+    };
+    Some(span_usize.saturating_sub(prefix_w))
+}
+
+fn visual_indent_width(indent: &str) -> usize {
+    let mut col = 0_usize;
+    for ch in indent.chars() {
+        if ch == '\t' {
+            col += 4 - (col % 4);
+        } else {
+            col += ch.width().unwrap_or(1);
+        }
+    }
+    col
+}
+
+fn wrap_translated_lines(translated: &str, width: usize) -> Vec<String> {
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in translated.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
+            if !wrapped.is_empty() && !prev_blank {
+                wrapped.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            prev_blank = false;
+            wrapped.extend(wrap_paragraph(line, width));
+        }
+    }
+    while wrapped.last().is_some_and(String::is_empty) {
+        wrapped.pop();
+    }
+    wrapped
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +637,112 @@ mod tests {
         assert!(
             out.is_empty(),
             "zero target_count must return empty Vec without underflow"
+        );
+    }
+
+    #[test]
+    fn viewport_reflow_accounts_for_indent_prefix_and_original_line_width() {
+        let line1 = concat!(
+            "            // Never accept malformed JSON envelopes ",
+            "(e.g. {\"error\":\"...\"}"
+        );
+        let line2 = "            // wrong-length arrays) as literal translated text.";
+        let src = format!("{line1}\n{line2}");
+        let idx = crate::line_index::LineIndex::new(&src);
+        let raw = vec![
+            crate::merge::RawComment {
+                byte_range: 12..line1.len(),
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: line1[12..].to_owned(),
+            },
+            crate::merge::RawComment {
+                byte_range: (line1.len() + 1 + 12)..src.len(),
+                start_line: 1,
+                end_line: 1,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: line2[12..].to_owned(),
+            },
+        ];
+        let blocks = crate::merge::merge_comments(raw, &src, &idx);
+        let translated = "永远不要将格式错误的JSON信封（例如 {\"error\":\"...\"} 或长度错误的数组）作为字面翻译文本。";
+        let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
+        assert_eq!(rendered.len(), 2);
+        assert!(
+            12 + 3 + rendered[0].text.width() <= line1.len(),
+            "first translated line must not exceed original comment column: {:?}",
+            rendered[0].text
+        );
+        assert!(
+            !rendered[1].text.ends_with('…'),
+            "second line must not truncate when fitting in 2 lines: {:?}",
+            rendered[1].text
+        );
+    }
+
+    #[test]
+    fn viewport_reflow_does_not_truncate_single_line_shorter_than_original() {
+        let line = concat!(
+            "        /// Trigger `reextract_all` serialized behind ",
+            "pending `doc/sync`/`doc/close` operations."
+        );
+        let idx = crate::line_index::LineIndex::new(line);
+        let raw = vec![crate::merge::RawComment {
+            byte_range: 8..line.len(),
+            start_line: 0,
+            end_line: 0,
+            kind: CommentKind::Line {
+                prefix: "///".to_owned(),
+            },
+            text: line[8..].to_owned(),
+        }];
+        let blocks = crate::merge::merge_comments(raw, line, &idx);
+        let translated =
+            "触发`reextract_all`，该序列化操作位于待处理的`doc/sync` / `doc/close`操作之后。";
+        let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].text, translated);
+    }
+
+    #[test]
+    fn viewport_reflow_falls_back_to_available_width_when_original_cap_would_truncate() {
+        let line1 = "\t\t// Short first line here";
+        let line2 = "\t\t// Short second line";
+        let src = format!("{line1}\n{line2}");
+        let idx = crate::line_index::LineIndex::new(&src);
+        let raw = vec![
+            crate::merge::RawComment {
+                byte_range: 2..line1.len(),
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: line1[2..].to_owned(),
+            },
+            crate::merge::RawComment {
+                byte_range: (line1.len() + 1 + 2)..src.len(),
+                start_line: 1,
+                end_line: 1,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: line2[2..].to_owned(),
+            },
+        ];
+        let blocks = crate::merge::merge_comments(raw, &src, &idx);
+        let translated =
+            "这是一段比原来两行注释加起来更长的译文内容，应当回退到可用宽度以避免被提前截断。";
+        let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
+        assert_eq!(rendered.len(), 2);
+        assert!(
+            !rendered[1].text.ends_with('…'),
+            "fallback to available_width must avoid truncation: {rendered:?}"
         );
     }
 }
