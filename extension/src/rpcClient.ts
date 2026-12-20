@@ -84,12 +84,20 @@ export class RpcClient implements vscode.Disposable {
       path.join(this.options.extensionPath, '..', 'target', 'debug', exeName),
     ];
 
+    let bestPath: string | undefined;
+    let bestMtimeMs = -1;
     for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
+      try {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.mtimeMs > bestMtimeMs) {
+          bestMtimeMs = stat.mtimeMs;
+          bestPath = candidate;
+        }
+      } catch {
+        // Candidate does not exist or is unreadable.
       }
     }
-    return undefined;
+    return bestPath;
   }
 
   async start(): Promise<void> {

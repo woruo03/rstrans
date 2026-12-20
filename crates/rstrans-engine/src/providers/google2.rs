@@ -157,59 +157,30 @@ impl TranslationProvider for Google2Provider {
 
 /// Parse Google `translateHtml` JSON response `[[["translated1", ...], ...]]` or `[["t1", ...]]`.
 fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
-    let root: serde_json::Value = serde_json::from_str(body)
+    let mut root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid google2 JSON: {err}")))?;
 
     let outer = root
-        .get(0)
-        .and_then(serde_json::Value::as_array)
+        .get_mut(0)
+        .and_then(serde_json::Value::as_array_mut)
         .ok_or_else(|| {
             EngineError::InvalidResponse("google2 response missing outer array at [0]".to_owned())
         })?;
 
-    // Standard payload shape: [[["translated", ...], ...]] or [["translated1", "translated2"]]
-    let mut results = Vec::with_capacity(expected_len);
-    if outer.len() == expected_len && outer.iter().all(serde_json::Value::is_string) {
-        for val in outer {
-            results.push(val.as_str().unwrap_or_default().to_owned());
-        }
+    // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
+    if outer.len() == 1
+        && let Some(inner) = outer.first_mut().and_then(serde_json::Value::as_array_mut)
+        && inner.len() == expected_len
+        && let Some(results) = take_google2_entries(inner)
+    {
         return Ok(results);
     }
 
-    // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
-    if outer.len() == 1
-        && let Some(inner) = outer.first().and_then(serde_json::Value::as_array)
-        && inner.len() == expected_len
+    // Flat string array `[["t1", "t2"]]` or per-item array `[[["t1", ...], ["t2", ...]]]`
+    if outer.len() == expected_len
+        && let Some(results) = take_google2_entries(outer)
     {
-        let mut nested_results = Vec::with_capacity(expected_len);
-        let mut ok = true;
-        for entry in inner {
-            if let Some(s) = extract_google2_entry(entry) {
-                nested_results.push(s.to_owned());
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Ok(nested_results);
-        }
-    }
-
-    // Per-item array shape: [[["t1", ...], ["t2", ...]]]
-    if outer.len() == expected_len {
-        let mut ok = true;
-        for entry in outer {
-            if let Some(s) = extract_google2_entry(entry) {
-                results.push(s.to_owned());
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Ok(results);
-        }
+        return Ok(results);
     }
 
     Err(EngineError::InvalidResponse(format!(
@@ -217,13 +188,108 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
     )))
 }
 
-fn extract_google2_entry(entry: &serde_json::Value) -> Option<&str> {
-    if let Some(s) = entry.as_str() {
-        Some(s)
-    } else {
-        entry
+fn take_google2_entries(entries: &mut [serde_json::Value]) -> Option<Vec<String>> {
+    if !entries.iter().all(is_valid_google2_entry) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            serde_json::Value::String(s) => out.push(std::mem::take(s)),
+            serde_json::Value::Array(arr) => {
+                if let Some(serde_json::Value::String(s)) = arr.first_mut() {
+                    out.push(std::mem::take(s));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_valid_google2_entry(entry: &serde_json::Value) -> bool {
+    entry.is_string()
+        || entry
             .as_array()
             .and_then(|arr| arr.first())
-            .and_then(serde_json::Value::as_str)
+            .is_some_and(serde_json::Value::is_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_google2_response_supports_flat_nested_and_per_item_shapes() {
+        assert_eq!(
+            parse_google2_response(r#"[["你好", "世界"]]"#, 2).expect("flat shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "flat string array should parse"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[[["你好", "en"], ["世界", "en"]]]]"#, 2)
+                .expect("alternate nested shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "alternate nested array shape (outer.len() == 1) should parse"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[["你好", "en"], ["世界", "en"]]]"#, 2)
+                .expect("per-item array shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "per-item array shape should extract first string of each item"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[["单一结果", "en"]]]"#, 1).expect("single nested"),
+            vec!["单一结果".to_owned()],
+            "single-element nested array should parse"
+        );
+    }
+
+    #[test]
+    fn parse_google2_response_rejects_malformed_and_mismatched_payloads() {
+        for (body, expected) in [
+            ("not json", 1),
+            ("{}", 1),
+            ("[[]]", 1),
+            (r#"[["only-one"]]"#, 2),
+            ("[[123]]", 1),
+        ] {
+            assert!(
+                parse_google2_response(body, expected).is_err(),
+                "invalid google2 payload should fail: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn google2_provider_requires_non_empty_api_key_and_redacts_debug() {
+        assert!(
+            Google2Provider::new("g2".to_owned(), DEFAULT_BASE_URL, None, None, 3000).is_err(),
+            "missing api key must fail"
+        );
+        assert!(
+            Google2Provider::new(
+                "g2".to_owned(),
+                DEFAULT_BASE_URL,
+                Some("   ".to_owned()),
+                None,
+                3000,
+            )
+            .is_err(),
+            "whitespace-only api key must fail"
+        );
+        let provider = Google2Provider::new(
+            "g2".to_owned(),
+            DEFAULT_BASE_URL,
+            Some("secret-key-123".to_owned()),
+            None,
+            3000,
+        )
+        .expect("valid provider");
+        let dbg = format!("{provider:?}");
+        assert!(
+            !dbg.contains("secret-key-123") && dbg.contains("[REDACTED]"),
+            "Debug output must redact API key: {dbg}"
+        );
     }
 }

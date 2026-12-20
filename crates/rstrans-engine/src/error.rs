@@ -165,3 +165,107 @@ pub(crate) fn ceil_secs(duration: Duration) -> u64 {
         duration.as_secs()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{EngineError, TripReason, ceil_secs};
+
+    #[test]
+    fn trip_reason_immediate_classification() {
+        assert!(TripReason::RateLimited429.trips_immediately());
+        assert!(TripReason::CaptchaDetected.trips_immediately());
+        assert!(TripReason::QuotaForbidden403.trips_immediately());
+        assert!(!TripReason::ConsecutiveFailures.trips_immediately());
+    }
+
+    #[test]
+    fn engine_error_retryable_and_circuit_classification() {
+        assert!(EngineError::Timeout.is_retryable());
+        assert!(EngineError::Network("reset".to_owned()).is_retryable());
+        assert!(
+            EngineError::HttpStatus {
+                status: 503,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            !EngineError::HttpStatus {
+                status: 501,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            !EngineError::HttpStatus {
+                status: 505,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            !EngineError::HttpStatus {
+                status: 400,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(!EngineError::RateLimited429 { retry_after: None }.is_retryable());
+        assert!(!EngineError::Cancelled.is_retryable());
+
+        assert_eq!(
+            EngineError::RateLimited429 { retry_after: None }.trips_circuit(),
+            Some(TripReason::RateLimited429)
+        );
+        assert_eq!(
+            EngineError::CaptchaDetected.trips_circuit(),
+            Some(TripReason::CaptchaDetected)
+        );
+        assert_eq!(
+            EngineError::Unauthorized401.trips_circuit(),
+            Some(TripReason::QuotaForbidden403)
+        );
+        assert_eq!(
+            EngineError::HttpStatus {
+                status: 408,
+                body: String::new()
+            }
+            .trips_circuit(),
+            Some(TripReason::ConsecutiveFailures)
+        );
+        assert_eq!(
+            EngineError::HttpStatus {
+                status: 404,
+                body: String::new()
+            }
+            .trips_circuit(),
+            None
+        );
+        assert_eq!(EngineError::Cancelled.trips_circuit(), None);
+        assert_eq!(EngineError::Config("bad".to_owned()).trips_circuit(), None);
+        assert_eq!(EngineError::Store("io".to_owned()).trips_circuit(), None);
+    }
+
+    #[test]
+    fn retry_after_and_ceil_secs_edge_cases() {
+        assert_eq!(ceil_secs(Duration::ZERO), 0);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::from_secs(3)), 3);
+        assert_eq!(ceil_secs(Duration::from_millis(3001)), 4);
+
+        let err_429 = EngineError::RateLimited429 {
+            retry_after: Some(Duration::from_millis(1500)),
+        };
+        assert_eq!(err_429.retry_after(), Some(Duration::from_millis(1500)));
+        assert!(err_429.to_string().contains("retry after 2s"));
+
+        let err_open = EngineError::CircuitOpen {
+            provider_id: "google".to_owned(),
+            retry_after_secs: 30,
+        };
+        assert_eq!(err_open.retry_after(), Some(Duration::from_secs(30)));
+        assert_eq!(EngineError::Timeout.retry_after(), None);
+    }
+}

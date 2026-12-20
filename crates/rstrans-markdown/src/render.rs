@@ -99,8 +99,8 @@ pub fn collect_translatable_items(
     known_hashes: &[String],
 ) -> Vec<TranslationItem> {
     let diff = crate::diff::diff_blocks(blocks, known_hashes);
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
+    let mut seen = HashSet::with_capacity(diff.changed.len());
+    let mut items = Vec::with_capacity(diff.changed.len());
 
     for block in diff.changed {
         if !seen.insert(block.hash.as_str()) {
@@ -128,7 +128,8 @@ pub fn build_render_response<S: std::hash::BuildHasher>(
     translated_map: &HashMap<String, Vec<String>, S>,
     view_mode: MarkdownViewMode,
 ) -> MarkdownRenderResponse {
-    let known: HashSet<&str> = known_hashes.iter().map(String::as_str).collect();
+    let mut known: HashSet<&str> = HashSet::with_capacity(known_hashes.len());
+    known.extend(known_hashes.iter().map(String::as_str));
     let mut block_order = Vec::with_capacity(blocks.len());
     let mut patches = Vec::with_capacity(blocks.len());
 

@@ -136,7 +136,7 @@ impl CircuitInner {
         let computed = if jitter_ratio > 0.0 {
             let unit = random_unit_signed();
             let base_f64 = u64_to_f64_lossy(exp_secs);
-            let jittered = (base_f64 * (1.0 + unit * jitter_ratio)).round();
+            let jittered = (base_f64 * unit.mul_add(jitter_ratio, 1.0)).round();
             let max_f64 = u64_to_f64_lossy(max_secs);
             let clamped = jittered.clamp(1.0, max_f64);
             Duration::from_secs_f64(clamped)
@@ -737,12 +737,12 @@ fn lock_circuit<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn u64_to_f64_lossy(value: u64) -> f64 {
     let high = u32::try_from(value >> 32).unwrap_or(u32::MAX);
     let low = u32::try_from(value & 0xFFFF_FFFF).unwrap_or(u32::MAX);
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+    f64::from(high).mul_add(4_294_967_296.0, f64::from(low))
 }
 
 /// Generate a uniform value in `[-1.0, 1.0]` for jitter calculation.
 fn random_unit_signed() -> f64 {
     let raw: u32 = rand::random();
     let normalized = f64::from(raw) / f64::from(u32::MAX);
-    normalized * 2.0 - 1.0
+    normalized.mul_add(2.0, -1.0)
 }

@@ -3018,3 +3018,62 @@ async fn test_google_fallback_chain_continues_past_at_500_and_preserves_retry_af
         "expected gtx Retry-After(45s) preserved, got {err:?}"
     );
 }
+
+#[test]
+fn test_is_target_language_ignores_doc_tags_inline_code_and_urls() {
+    let doxygen_zh = "@brief 获取物品的估计数量\n\n@param item 要查找的项目\n@return 估计计数";
+    assert!(
+        is_target_language(doxygen_zh, "zh-CN"),
+        "Chinese Doxygen block with @brief/@param/@return must be detected as zh-CN"
+    );
+    assert_eq!(detect_language(doxygen_zh), "zh");
+
+    let doxygen_en = "@brief Resets the sketch to initial empty state\n@param item target item";
+    assert!(
+        !is_target_language(doxygen_en, "zh-CN"),
+        "English Doxygen block must not be skipped for zh-CN"
+    );
+    assert_eq!(detect_language(doxygen_en), "en");
+
+    let doxygen_dir_cjk_colon = "@param[in,out] item：要查找的项目";
+    assert!(
+        is_target_language(doxygen_dir_cjk_colon, "zh-CN"),
+        "Doxygen direction modifier and full-width CJK colon must still detect as zh-CN"
+    );
+
+    let jsdoc_zh = "@param {string} [userName] 用户名\n@returns {boolean} 是否有效";
+    assert!(
+        is_target_language(jsdoc_zh, "zh-CN"),
+        "JSDoc typed params with Chinese descriptions must be detected as zh-CN"
+    );
+
+    let backticks_and_url = "使用 `HashMap::insert` 和 `Option::unwrap_or_default` 更新缓存，详见 [文档](https://doc.rust-lang.org/std/collections/struct.HashMap.html)";
+    assert!(
+        is_target_language(backticks_and_url, "zh-CN"),
+        "inline code spans and URLs must not skew Chinese script ratio"
+    );
+
+    assert!(
+        !is_target_language("Fetch 用户信息", "zh-CN"),
+        "genuine mixed English-Chinese prose must still be translated"
+    );
+    assert!(
+        is_target_language(
+            "参见https://example.com/very/long/english/path，这里说明核心逻辑",
+            "zh-CN"
+        ),
+        "URL adjacent to CJK text and full-width punctuation must not swallow Chinese prose"
+    );
+    assert!(
+        !is_target_language(
+            "See https://example.com/docs，说明如下 but mostly English words here for check",
+            "zh-CN"
+        ),
+        "English-dominant prose after CJK-terminated URL must still be translated"
+    );
+    assert_eq!(
+        detect_language("`hello world`"),
+        "en",
+        "pure inline-code text should fall back to raw script detection"
+    );
+}

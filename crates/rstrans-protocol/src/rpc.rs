@@ -385,3 +385,113 @@ pub struct CancelParams {
     /// Request identifier to cancel.
     pub id: RequestId,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_line_handles_requests_notifications_and_rejects_invalid_envelopes() {
+        let num_req = IncomingMessage::parse_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"system/ping","params":{}}"#,
+        )
+        .expect("numeric request should parse");
+        assert_eq!(
+            num_req,
+            IncomingMessage::Request(RpcRequest::new(
+                RequestId::Number(7),
+                methods::SYSTEM_PING,
+                json!({}),
+            )),
+            "numeric ID request should match"
+        );
+
+        let str_req =
+            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","id":"req-1","method":"cache/clear"}"#)
+                .expect("string request without params should parse");
+        assert_eq!(
+            str_req,
+            IncomingMessage::Request(RpcRequest::new(
+                RequestId::String("req-1".to_owned()),
+                methods::CACHE_CLEAR,
+                Value::Null,
+            )),
+            "missing params should default to Value::Null"
+        );
+
+        let notif = IncomingMessage::parse_line(
+            r#"{"jsonrpc":"2.0","method":"doc/close","params":{"uri":"file:///a.rs"}}"#,
+        )
+        .expect("notification should parse");
+        assert_eq!(
+            notif,
+            IncomingMessage::Notification(RpcNotification::new(
+                methods::DOC_CLOSE,
+                json!({"uri": "file:///a.rs"}),
+            )),
+            "message without id must parse as notification"
+        );
+
+        for invalid in [
+            "not json",
+            "[]",
+            r#"{"method":"system/ping"}"#,
+            r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"system/ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"system/ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"system/ping"}"#,
+        ] {
+            assert!(
+                IncomingMessage::parse_line(invalid).is_err(),
+                "invalid envelope must be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_response_deserialization_enforces_result_error_xor_and_version() {
+        let ok_null: RpcResponse =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
+                .expect("explicit null result is valid JSON-RPC 2.0");
+        assert_eq!(
+            ok_null.result,
+            Some(Value::Null),
+            "explicit null result must deserialize as Some(Value::Null)"
+        );
+
+        let err_resp: RpcResponse = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":"x","error":{"code":-32600,"message":"bad"}}"#,
+        )
+        .expect("valid error response should parse");
+        assert_eq!(
+            err_resp.error.as_ref().map(|e| e.code),
+            Some(-32600),
+            "error code should round-trip"
+        );
+
+        for invalid in [
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"both"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
+            r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RpcResponse>(invalid).is_err(),
+                "malformed RpcResponse must fail deserialization: {invalid}"
+            );
+        }
+
+        assert_eq!(
+            RequestId::Number(42).to_string(),
+            "42",
+            "numeric RequestId Display"
+        );
+        assert_eq!(
+            RequestId::String("abc".to_owned()).to_string(),
+            "abc",
+            "string RequestId Display"
+        );
+    }
+}

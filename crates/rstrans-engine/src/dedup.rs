@@ -195,3 +195,170 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn concurrent_callers_share_single_upstream_execution() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sf = sf.clone();
+            let runs = Arc::clone(&runs);
+            let gate = Arc::clone(&gate);
+            let cancel = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                sf.execute(
+                    "same-key".to_owned(),
+                    &cancel,
+                    move |_upstream| async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                        Ok("translated".to_owned())
+                    },
+                )
+                .await
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.notify_waiters();
+
+        for handle in handles {
+            let res = handle
+                .await
+                .expect("join waiter")
+                .expect("single-flight result");
+            assert_eq!(res, "translated", "all waiters must receive shared output");
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "upstream work must execute exactly once for concurrent identical keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_caller_returns_immediately_without_running_work() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_bg = Arc::clone(&runs);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = sf
+            .execute("k".to_owned(), &cancel, move |_| async move {
+                runs_bg.fetch_add(1, Ordering::SeqCst);
+                Ok("never".to_owned())
+            })
+            .await
+            .expect_err("pre-cancelled call must fail");
+
+        assert!(
+            matches!(err, EngineError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "pre-cancelled call must not spawn upstream work"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_sole_waiter_cancels_upstream_and_evicts_key() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let upstream_cancelled = Arc::new(Notify::new());
+        let upstream_cancelled_bg = Arc::clone(&upstream_cancelled);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel_trigger.cancel();
+        });
+
+        let err = sf
+            .execute("evict-me".to_owned(), &cancel, move |upstream| async move {
+                upstream.cancelled().await;
+                upstream_cancelled_bg.notify_one();
+                Err(EngineError::Cancelled)
+            })
+            .await
+            .expect_err("cancelled sole waiter must return error");
+        assert!(
+            matches!(err, EngineError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), upstream_cancelled.notified())
+            .await
+            .expect("upstream token must be cancelled when last waiter leaves");
+
+        let fresh = sf
+            .execute(
+                "evict-me".to_owned(),
+                &CancellationToken::new(),
+                |_| async { Ok("fresh-run".to_owned()) },
+            )
+            .await
+            .expect("subsequent call after eviction must succeed");
+        assert_eq!(
+            fresh, "fresh-run",
+            "key must be reusable after cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_of_two_waiters_keeps_upstream_alive() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let started = Arc::new(Notify::new());
+        let started_bg = Arc::clone(&started);
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+
+        let sf_a = sf.clone();
+        let cancel_a_task = cancel_a.clone();
+        let task_a = tokio::spawn(async move {
+            sf_a.execute("shared".to_owned(), &cancel_a_task, move |upstream| async move {
+                started_bg.notify_one();
+                tokio::select! {
+                    () = upstream.cancelled() => Err(EngineError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(40)) => Ok("completed".to_owned()),
+                }
+            })
+            .await
+        });
+
+        started.notified().await;
+        let sf_b = sf.clone();
+        let task_b = tokio::spawn(async move {
+            sf_b.execute("shared".to_owned(), &cancel_b, |_| async {
+                Ok("should-not-run".to_owned())
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel_a.cancel();
+
+        let res_a = task_a.await.expect("join a");
+        assert!(
+            matches!(res_a, Err(EngineError::Cancelled)),
+            "cancelled waiter a should receive Cancelled, got {res_a:?}"
+        );
+        let res_b = task_b.await.expect("join b").expect("waiter b succeeds");
+        assert_eq!(
+            res_b, "completed",
+            "remaining waiter b must still receive upstream result"
+        );
+    }
+}

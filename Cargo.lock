@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-cache"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "lru",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "dashmap",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-extract"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dashmap",
  "regex",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-markdown"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "html-escape",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "rstrans-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -24,9 +24,9 @@ pub enum SyncOutcome {
 
 #[derive(Debug)]
 struct DocumentEntry {
-    uri: String,
+    uri: Arc<str>,
     version: i32,
-    language_id: String,
+    language_id: Arc<str>,
     merge_adjacent: MergeLineComments,
     merge_epoch: u64,
     text: Arc<str>,
@@ -209,7 +209,7 @@ impl DocStore {
                 return SyncOutcome::Synced;
             }
             if existing.version == params.version
-                && existing.language_id == params.language_id
+                && existing.language_id.as_ref() == params.language_id
                 && existing.merge_adjacent == merge_adjacent
             {
                 return SyncOutcome::Synced;
@@ -224,9 +224,9 @@ impl DocStore {
             merge_comments_with_options(extracted.comments, &text, &line_index, merge_adjacent);
         let version = params.version;
         let entry = Arc::new(DocumentEntry {
-            uri: params.uri.clone(),
+            uri: Arc::from(params.uri.as_str()),
             version,
-            language_id: params.language_id,
+            language_id: Arc::from(params.language_id),
             merge_adjacent,
             merge_epoch,
             text,
@@ -264,9 +264,9 @@ impl DocStore {
                 current.merge_adjacent,
             );
             let updated = Arc::new(DocumentEntry {
-                uri: entry.uri.clone(),
+                uri: Arc::clone(&entry.uri),
                 version: entry.version,
-                language_id: entry.language_id.clone(),
+                language_id: Arc::clone(&entry.language_id),
                 merge_adjacent: current.merge_adjacent,
                 merge_epoch: current.merge_epoch,
                 text: Arc::clone(&entry.text),
@@ -306,9 +306,9 @@ impl DocStore {
                 merge_adjacent,
             );
             let updated = Arc::new(DocumentEntry {
-                uri: doc.uri.clone(),
+                uri: Arc::clone(&doc.uri),
                 version: doc.version,
-                language_id: doc.language_id.clone(),
+                language_id: Arc::clone(&doc.language_id),
                 merge_adjacent,
                 merge_epoch: new_epoch,
                 text: Arc::clone(&doc.text),
@@ -317,7 +317,7 @@ impl DocStore {
                 strings: extracted.strings,
             });
             // Only replace if no newer document version or merge mode raced ahead during re-extraction.
-            self.docs.alter(&doc.uri, |_, current| {
+            self.docs.alter(doc.uri.as_ref(), |_, current| {
                 if current.version == doc.version
                     && current.language_id == doc.language_id
                     && current.merge_adjacent != merge_adjacent

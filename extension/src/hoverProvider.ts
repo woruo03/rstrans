@@ -5,6 +5,7 @@ import {
   formatProviderDisplayName,
   HoverReplaceStore,
   isSupportedDocumentScheme,
+  isUnchangedTranslation,
   makeHoverLockKey,
   normalizeHoverDisplayMode,
 } from './helpers';
@@ -240,7 +241,8 @@ export class RsTransHoverProvider implements vscode.HoverProvider, vscode.Dispos
     if (
       document.version !== startVersion ||
       response.skipped ||
-      response.translatedText.trim().length === 0
+      response.translatedText.trim().length === 0 ||
+      isUnchangedTranslation(response.originalText, response.translatedText)
     ) {
       return undefined;
     }

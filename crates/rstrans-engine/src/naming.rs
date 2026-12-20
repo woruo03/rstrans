@@ -1,5 +1,6 @@
 //! Variable-name candidate generation from translated English phrases.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use rstrans_protocol::config::NamingStyle;
@@ -93,9 +94,10 @@ pub fn format_words<S: AsRef<str>>(words: &[S], style: NamingStyle) -> String {
         return String::new();
     }
 
+    let total_len: usize = words.iter().map(|w| w.as_ref().len()).sum();
     match style {
         NamingStyle::CamelCase => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(total_len);
             for (idx, word) in words.iter().enumerate() {
                 let w = word.as_ref();
                 if idx == 0 {
@@ -107,15 +109,15 @@ pub fn format_words<S: AsRef<str>>(words: &[S], style: NamingStyle) -> String {
             out
         }
         NamingStyle::PascalCase => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(total_len);
             for word in words {
                 capitalize_into(&mut out, word.as_ref());
             }
             out
         }
-        NamingStyle::SnakeCase => join_words(words, '_'),
+        NamingStyle::SnakeCase => join_words(words, '_', total_len),
         NamingStyle::ScreamingSnakeCase => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(total_len + words.len().saturating_sub(1));
             for (idx, word) in words.iter().enumerate() {
                 if idx > 0 {
                     out.push('_');
@@ -128,12 +130,12 @@ pub fn format_words<S: AsRef<str>>(words: &[S], style: NamingStyle) -> String {
             }
             out
         }
-        NamingStyle::KebabCase => join_words(words, '-'),
+        NamingStyle::KebabCase => join_words(words, '-', total_len),
     }
 }
 
-fn join_words<S: AsRef<str>>(words: &[S], sep: char) -> String {
-    let mut out = String::new();
+fn join_words<S: AsRef<str>>(words: &[S], sep: char, total_len: usize) -> String {
+    let mut out = String::with_capacity(total_len + words.len().saturating_sub(1));
     for (idx, word) in words.iter().enumerate() {
         if idx > 0 {
             out.push(sep);
@@ -153,19 +155,95 @@ pub fn generate_candidates(phrase: &str, styles: &[NamingStyle]) -> Vec<VarNameC
         return Vec::new();
     }
 
-    let requested = if styles.is_empty() {
-        NamingStyle::default_styles()
+    let requested: Cow<'_, [NamingStyle]> = if styles.is_empty() {
+        Cow::Owned(NamingStyle::default_styles())
     } else {
-        styles.to_vec()
+        Cow::Borrowed(styles)
     };
 
     let mut seen = HashSet::new();
     let mut candidates = Vec::with_capacity(requested.len());
-    for style in requested {
+    for &style in requested.as_ref() {
         let name = format_words(&words, style);
         if !name.is_empty() && seen.insert(name.clone()) {
             candidates.push(VarNameCandidate { style, name });
         }
     }
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_words, generate_candidates};
+    use rstrans_protocol::config::NamingStyle;
+
+    #[test]
+    fn format_words_covers_all_styles_and_empty() {
+        let empty: [&str; 0] = [];
+        assert_eq!(format_words(&empty, NamingStyle::CamelCase), "");
+
+        let words = ["get", "http", "server", "2"];
+        assert_eq!(
+            format_words(&words, NamingStyle::CamelCase),
+            "getHttpServer2"
+        );
+        assert_eq!(
+            format_words(&words, NamingStyle::PascalCase),
+            "GetHttpServer2"
+        );
+        assert_eq!(
+            format_words(&words, NamingStyle::SnakeCase),
+            "get_http_server_2"
+        );
+        assert_eq!(
+            format_words(&words, NamingStyle::ScreamingSnakeCase),
+            "GET_HTTP_SERVER_2"
+        );
+        assert_eq!(
+            format_words(&words, NamingStyle::KebabCase),
+            "get-http-server-2"
+        );
+    }
+
+    #[test]
+    fn splits_acronyms_camel_and_digit_boundaries() {
+        let cands = generate_candidates("parseJSON2XML HTTPServer", &[NamingStyle::SnakeCase]);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].name, "parse_json_2_xml_http_server");
+    }
+
+    #[test]
+    fn keeps_words_when_all_are_stop_words_and_deduplicates_single_word() {
+        let stop_only = generate_candidates("to be or in", &[NamingStyle::SnakeCase]);
+        assert_eq!(stop_only.len(), 1);
+        assert_eq!(stop_only[0].name, "to_be_or_in");
+
+        let single = generate_candidates(
+            "cache",
+            &[
+                NamingStyle::CamelCase,
+                NamingStyle::SnakeCase,
+                NamingStyle::KebabCase,
+                NamingStyle::PascalCase,
+            ],
+        );
+        // camelCase, snake_case, and kebab-case all produce "cache" -> deduplicated.
+        assert_eq!(single.len(), 2);
+        assert_eq!(single[0].name, "cache");
+        assert_eq!(single[1].name, "Cache");
+    }
+
+    #[test]
+    fn empty_or_punctuation_only_returns_no_candidates() {
+        assert_eq!(
+            generate_candidates("", &[]).len(),
+            0,
+            "empty input should yield no candidates"
+        );
+        assert_eq!(
+            generate_candidates("   ---!!!...  ", &[]).len(),
+            0,
+            "punctuation-only input should yield no candidates"
+        );
+    }
 }

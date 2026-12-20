@@ -402,3 +402,90 @@ fn spawn_status_forwarder(state: Arc<DaemonState>) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync_params(uri: &str, version: i32, text: &str) -> DocSyncParams {
+        DocSyncParams {
+            uri: uri.to_owned(),
+            language_id: "rust".to_owned(),
+            version,
+            text: text.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_queue_coalesces_same_uri_and_preserves_fifo_across_uris() {
+        let queue = DocQueue::default();
+        queue.enqueue_sync(sync_params("file:///a.rs", 1, "v1"));
+        queue.enqueue_sync(sync_params("file:///b.rs", 1, "b1"));
+        queue.enqueue_sync(sync_params("file:///a.rs", 2, "v2"));
+        queue.enqueue_close("file:///b.rs".to_owned());
+
+        let first = queue.next_work().await.expect("first work item");
+        match first {
+            PoppedDocWork::Sync(p) => {
+                assert_eq!(p.uri, "file:///a.rs", "first URI should keep FIFO slot");
+                assert_eq!(p.version, 2, "same-URI sync should coalesce to latest");
+            }
+            other => panic!("expected Sync for a.rs, got {other:?}"),
+        }
+
+        let second = queue.next_work().await.expect("second work item");
+        match second {
+            PoppedDocWork::Close { uri } => {
+                assert_eq!(
+                    uri, "file:///b.rs",
+                    "close should override pending sync for b.rs in the same batch"
+                );
+            }
+            other => panic!("expected Close for b.rs, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_queue_preserves_barrier_and_reextract_ordering_boundaries() {
+        let queue = DocQueue::default();
+        queue.enqueue_sync(sync_params("file:///a.rs", 1, "before"));
+        let _barrier_rx = queue.enqueue_barrier();
+        queue.enqueue_sync(sync_params("file:///a.rs", 2, "after-barrier"));
+        let _reextract_rx = queue.enqueue_reextract(MergeLineComments::Disabled);
+        queue.close();
+
+        // Post-close enqueues must be ignored.
+        queue.enqueue_sync(sync_params("file:///ignored.rs", 1, "ignored"));
+
+        let w1 = queue.next_work().await.expect("sync before barrier");
+        assert!(
+            matches!(w1, PoppedDocWork::Sync(ref p) if p.version == 1),
+            "sync before barrier must not coalesce with sync after barrier: {w1:?}"
+        );
+        let w2 = queue.next_work().await.expect("barrier");
+        assert!(
+            matches!(w2, PoppedDocWork::Barrier { .. }),
+            "expected Barrier second, got {w2:?}"
+        );
+        let w3 = queue.next_work().await.expect("sync after barrier");
+        assert!(
+            matches!(w3, PoppedDocWork::Sync(ref p) if p.version == 2),
+            "expected v2 sync third, got {w3:?}"
+        );
+        let w4 = queue.next_work().await.expect("reextract");
+        assert!(
+            matches!(
+                w4,
+                PoppedDocWork::ReextractAll {
+                    merge_mode: MergeLineComments::Disabled,
+                    ..
+                }
+            ),
+            "expected ReextractAll fourth, got {w4:?}"
+        );
+        assert!(
+            queue.next_work().await.is_none(),
+            "closed drained queue must yield None"
+        );
+    }
+}

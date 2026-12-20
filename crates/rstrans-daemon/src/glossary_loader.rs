@@ -40,7 +40,11 @@ pub(crate) fn merge_workspace_glossaries(
     workspace_roots: &[String],
 ) -> GlossaryConfig {
     let mut merged = base.clone();
-    let mut seen_dnt: BTreeSet<String> = merged.do_not_translate.iter().cloned().collect();
+    let mut seen_dnt: BTreeSet<String> = merged
+        .do_not_translate
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .collect();
 
     for root in workspace_roots {
         let root_path = Path::new(root);
@@ -75,8 +79,12 @@ pub(crate) fn merge_workspace_glossaries(
 
             for (src, dst) in file_glossary.terms {
                 let src_trimmed = src.trim();
-                if !src_trimmed.is_empty() {
-                    merged.terms.entry(src_trimmed.to_owned()).or_insert(dst);
+                let dst_trimmed = dst.trim();
+                if !src_trimmed.is_empty() && !dst_trimmed.is_empty() {
+                    merged
+                        .terms
+                        .entry(src_trimmed.to_owned())
+                        .or_insert_with(|| dst_trimmed.to_owned());
                 }
             }
         }
@@ -226,6 +234,79 @@ mod tests {
             Some("远程调用")
         );
         assert!(merged.do_not_translate.iter().any(|t| t == "FallbackTerm"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn skips_blank_translation_targets_and_deduplicates_trimmed_dnt() {
+        let dir_name = format!("rstrans_glossary_blank_dedup_{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = fs::remove_dir_all(&temp_dir);
+        let vscode_dir = temp_dir.join(VSCODE_DIR_NAME);
+        fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+        fs::write(
+            vscode_dir.join(GLOSSARY_FILE_NAME),
+            r#"{"doNotTranslate":["RsTrans","  "],"terms":{"blank":"   ","valid":"  有效  "}}"#,
+        )
+        .expect("write vscode glossary");
+
+        let mut base = GlossaryConfig::default();
+        base.do_not_translate.push(" RsTrans ".to_owned());
+
+        let roots = vec![temp_dir.to_string_lossy().into_owned()];
+        let merged = merge_workspace_glossaries(&base, &roots);
+
+        assert_eq!(merged.do_not_translate.len(), 1);
+        assert!(!merged.terms.contains_key("blank"));
+        assert_eq!(merged.terms.get("valid").map(String::as_str), Some("有效"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn ignores_missing_and_oversized_glossary_files() {
+        let dir_name = format!("rstrans_glossary_oversized_{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = fs::remove_dir_all(&temp_dir);
+        let vscode_dir = temp_dir.join(VSCODE_DIR_NAME);
+        fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+
+        // Write a file exceeding MAX_GLOSSARY_FILE_BYTES (1 MiB)
+        let big = format!("{{\"terms\":{{\"k\":\"{}\"}}}}", "x".repeat(1_050_000));
+        fs::write(vscode_dir.join(GLOSSARY_FILE_NAME), big).expect("write oversized glossary");
+
+        let roots = vec![
+            temp_dir.to_string_lossy().into_owned(),
+            temp_dir
+                .join("does_not_exist")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
+        assert!(merged.terms.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_symlinked_glossary_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir_name = format!("rstrans_glossary_symlink_{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = fs::remove_dir_all(&temp_dir);
+        let vscode_dir = temp_dir.join(VSCODE_DIR_NAME);
+        fs::create_dir_all(&vscode_dir).expect("create .vscode dir");
+
+        let real_file = temp_dir.join("target.json");
+        fs::write(&real_file, r#"{"terms":{"sym":"不应加载"}}"#).expect("write target");
+        symlink(&real_file, vscode_dir.join(GLOSSARY_FILE_NAME)).expect("create symlink");
+
+        let roots = vec![temp_dir.to_string_lossy().into_owned()];
+        let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
+        assert!(!merged.terms.contains_key("sym"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

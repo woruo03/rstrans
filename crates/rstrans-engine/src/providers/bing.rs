@@ -578,19 +578,16 @@ fn parse_bing_web_auth(
         DEFAULT_WEB_TOKEN_TTL
     } else {
         let raw_secs = expiry_ms / 1000;
-        let adjusted = Duration::from_secs(raw_secs).saturating_sub(JWT_EXPIRY_MARGIN);
-        if adjusted < MIN_JWT_TTL {
-            MIN_JWT_TTL
-        } else {
-            adjusted
-        }
+        Duration::from_secs(raw_secs)
+            .saturating_sub(JWT_EXPIRY_MARGIN)
+            .max(MIN_JWT_TTL)
     };
 
     Ok((ig, iid, key, token, ttl))
 }
 
 fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
-    let root: serde_json::Value = serde_json::from_str(body)
+    let mut root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid bing JSON: {err}")))?;
 
     if let Some(obj) = root.as_object() {
@@ -620,7 +617,7 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
         ));
     }
 
-    let mut translated = parse_bing_value(&root, 1)?;
+    let mut translated = parse_bing_value(&mut root, 1)?;
     translated.pop().ok_or_else(|| {
         EngineError::InvalidResponse("bing ttranslatev3 returned empty array".to_owned())
     })
@@ -649,16 +646,16 @@ fn normalize_bing_lang(lang: &str) -> &str {
 }
 
 fn parse_bing_response(body: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
-    let root: serde_json::Value = serde_json::from_str(body)
+    let mut root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid bing JSON: {err}")))?;
-    parse_bing_value(&root, expected_len)
+    parse_bing_value(&mut root, expected_len)
 }
 
 fn parse_bing_value(
-    root: &serde_json::Value,
+    root: &mut serde_json::Value,
     expected_len: usize,
 ) -> Result<Vec<String>, EngineError> {
-    let entries = root.as_array().ok_or_else(|| {
+    let entries = root.as_array_mut().ok_or_else(|| {
         EngineError::InvalidResponse("bing response root is not an array".to_owned())
     })?;
 
@@ -671,16 +668,17 @@ fn parse_bing_value(
 
     let mut out = Vec::with_capacity(expected_len);
     for entry in entries {
-        let text = entry
-            .get("translations")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|obj| obj.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                EngineError::InvalidResponse("bing entry missing translations[0].text".to_owned())
-            })?;
-        out.push(text.to_owned());
+        let Some(serde_json::Value::String(text)) = entry
+            .get_mut("translations")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|arr| arr.first_mut())
+            .and_then(|obj| obj.get_mut("text"))
+        else {
+            return Err(EngineError::InvalidResponse(
+                "bing entry missing translations[0].text".to_owned(),
+            ));
+        };
+        out.push(std::mem::take(text));
     }
     Ok(out)
 }
@@ -751,7 +749,8 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 }
 
 fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
-    let mut out = String::new();
+    let cap: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
     for (idx, (k, v)) in pairs.iter().enumerate() {
         if idx > 0 {
             out.push('&');
@@ -799,6 +798,145 @@ mod tests {
         assert!(
             !web_dbg.contains("secret_bing_web_token") && !web_dbg.contains("secret_bing_web_key"),
             "CachedWebAuth Debug must not leak token or key: {web_dbg}"
+        );
+    }
+
+    #[test]
+    fn normalize_bing_lang_maps_chinese_variants_and_preserves_others() {
+        for simplified in ["zh-CN", "zh_cn", "zh-SG", "zh_sg", "zh", " ZH "] {
+            assert_eq!(
+                normalize_bing_lang(simplified),
+                "zh-Hans",
+                "simplified Chinese tag {simplified:?} should map to zh-Hans"
+            );
+        }
+        for traditional in ["zh-TW", "zh_tw", "zh-HK", "zh_hk", "zh-MO", "zh_mo"] {
+            assert_eq!(
+                normalize_bing_lang(traditional),
+                "zh-Hant",
+                "traditional Chinese tag {traditional:?} should map to zh-Hant"
+            );
+        }
+        assert_eq!(
+            normalize_bing_lang("  en  "),
+            "en",
+            "non-Chinese tags should be trimmed verbatim"
+        );
+    }
+
+    #[test]
+    fn parse_bing_web_auth_extracts_tokens_and_clamps_ttl() {
+        let html = r#"
+            <script>IG:"ABCDEF123456"</script>
+            <div data-iid="translator.9999"></div>
+            <script>var params_AbusePreventionHelper = [1700000000000,"tok_secret",3600000];</script>
+        "#;
+        let (ig, iid, key, token, ttl) =
+            parse_bing_web_auth(html).expect("valid bing web auth HTML");
+        assert_eq!(ig, "ABCDEF123456", "IG token mismatch");
+        assert_eq!(iid, "translator.9999", "IID token mismatch");
+        assert_eq!(key, "1700000000000", "abuse key mismatch");
+        assert_eq!(token, "tok_secret", "abuse token mismatch");
+        assert_eq!(
+            ttl,
+            Duration::from_secs(3600).saturating_sub(JWT_EXPIRY_MARGIN),
+            "TTL should subtract expiry safety margin"
+        );
+
+        let fallback_html = r#"IG:"IG1" params_AbusePreventionHelper = [1,"t",5000]"#;
+        let (_, fallback_iid, _, _, clamped_ttl) =
+            parse_bing_web_auth(fallback_html).expect("fallback IID & short TTL");
+        assert_eq!(
+            fallback_iid, DEFAULT_BING_IID,
+            "missing data-iid should fall back to DEFAULT_BING_IID"
+        );
+        assert_eq!(
+            clamped_ttl, MIN_JWT_TTL,
+            "very short expiry should clamp to MIN_JWT_TTL"
+        );
+
+        assert!(
+            parse_bing_web_auth("<html>no tokens</html>").is_err(),
+            "HTML missing IG must fail"
+        );
+    }
+
+    #[test]
+    fn parse_bing_web_and_edge_responses_classify_errors_and_extract_text() {
+        assert_eq!(
+            parse_bing_web_response(r#"[{"translations":[{"text":"你好"}]}]"#)
+                .expect("valid web response"),
+            "你好",
+            "valid single web translation should parse"
+        );
+        assert!(
+            matches!(
+                parse_bing_web_response(r#"{"ShowCaptcha":true}"#),
+                Err(EngineError::CaptchaDetected)
+            ),
+            "ShowCaptcha object must map to CaptchaDetected"
+        );
+        assert!(
+            matches!(
+                parse_bing_web_response(r#"{"statusCode":401}"#),
+                Err(EngineError::Unauthorized401)
+            ),
+            "statusCode 401 must map to Unauthorized401"
+        );
+        assert!(
+            matches!(
+                parse_bing_web_response(r#"{"statusCode":429}"#),
+                Err(EngineError::RateLimited429 { retry_after: None })
+            ),
+            "statusCode 429 must map to RateLimited429"
+        );
+        assert_eq!(
+            parse_bing_response(
+                r#"[{"translations":[{"text":"一"}]},{"translations":[{"text":"二"}]}]"#,
+                2
+            )
+            .expect("batch response"),
+            vec!["一".to_owned(), "二".to_owned()],
+            "batch response should extract all translations in order"
+        );
+        assert!(
+            parse_bing_response(r#"[{"translations":[]}]"#, 1).is_err(),
+            "missing translations[0].text must fail"
+        );
+    }
+
+    #[test]
+    fn base64url_jwt_ttl_form_encoding_and_url_origin_work() {
+        assert_eq!(
+            decode_base64url("SGVsbG8").expect("base64url decode"),
+            b"Hello",
+            "unpadded base64url should decode accurately"
+        );
+        assert!(
+            decode_base64url("invalid*char").is_none(),
+            "invalid base64url characters must return None"
+        );
+        assert_eq!(
+            compute_jwt_ttl("not-a-jwt"),
+            DEFAULT_JWT_TTL,
+            "malformed JWT should fall back to DEFAULT_JWT_TTL"
+        );
+        assert_eq!(
+            encode_form_urlencoded(&[("fromLang", "auto-detect"), ("text", "a b+c")]),
+            "fromLang=auto-detect&text=a+b%2Bc",
+            "form encoder should percent-encode special chars and spaces"
+        );
+        let u1 = reqwest::Url::parse("https://cn.bing.com/translator").expect("url1");
+        assert_eq!(
+            url_origin(&u1).as_deref(),
+            Some("https://cn.bing.com"),
+            "default-port URL origin should omit port"
+        );
+        let u2 = reqwest::Url::parse("http://127.0.0.1:8080/t").expect("url2");
+        assert_eq!(
+            url_origin(&u2).as_deref(),
+            Some("http://127.0.0.1:8080"),
+            "custom-port URL origin should include port"
         );
     }
 }

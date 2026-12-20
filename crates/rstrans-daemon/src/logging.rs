@@ -228,3 +228,56 @@ pub(crate) fn init_tracing(level: LogLevel, sink: Arc<LogSink>) -> LogController
         min_level,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LogSink, MessageVisitor};
+    use rstrans_protocol::config::LogLevel;
+    use rstrans_protocol::types::LogNotification;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn message_visitor_formats_message_and_fields() {
+        let mut v1 = MessageVisitor::new();
+        v1.message = "started".to_owned();
+        assert_eq!(v1.finish(), "started");
+
+        let mut v2 = MessageVisitor::new();
+        v2.push_kv("port", "8080");
+        v2.push_kv("ok", "true");
+        assert_eq!(v2.finish(), "port=8080, ok=true");
+
+        let mut v3 = MessageVisitor::new();
+        v3.message = "synced".to_owned();
+        v3.push_kv("count", "3");
+        assert_eq!(v3.finish(), "synced (count=3)");
+    }
+
+    #[test]
+    fn log_sink_forwards_drops_under_backpressure_and_detaches() {
+        let sink = LogSink::new();
+        let note = LogNotification {
+            level: LogLevel::Info,
+            target: "rstrans".to_owned(),
+            message: "hello".to_owned(),
+        };
+
+        // Emitting while detached is a safe no-op.
+        sink.emit(&note);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        sink.attach(tx);
+        sink.emit(&note);
+        // Second emit exceeds channel capacity 1 and must drop without blocking.
+        sink.emit(&note);
+
+        let first = rx.try_recv().expect("first log notification");
+        assert!(first.contains(r#""rstrans/log""#));
+        assert!(first.contains("hello"));
+        assert!(rx.try_recv().is_err());
+
+        sink.detach();
+        sink.emit(&note);
+        assert!(rx.try_recv().is_err());
+    }
+}

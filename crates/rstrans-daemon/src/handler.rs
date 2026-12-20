@@ -136,7 +136,7 @@ async fn handle_config_update(state: &DaemonState, params: Value) -> Result<Valu
         .validate()
         .map_err(|err| RpcError::new(INVALID_CONFIG, err.to_string()))?;
 
-    let base_glossary = effective_cfg.glossary.clone();
+    let base_glossary = std::mem::take(&mut effective_cfg.glossary);
     let workspace_roots = parsed.workspace_roots;
     let merged_glossary = tokio::task::spawn_blocking(move || {
         merge_workspace_glossaries(&base_glossary, &workspace_roots)
@@ -246,13 +246,18 @@ async fn handle_hover(
     };
 
     let diag_prose = if cfg.hover.translate_diagnostics && !req.diagnostics.is_empty() {
-        let joined = req
+        let mut joined = String::new();
+        for d in req
             .diagnostics
             .iter()
-            .map(|d| d.trim())
-            .filter(|d| !d.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(d);
+        }
         (!joined.is_empty() && !is_noise_text(&joined)).then_some(joined)
     } else {
         None
@@ -307,15 +312,7 @@ async fn hover_for_selection(
     original_text: String,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    let target_lang = if cfg.edit_assist.bidirectional_replace {
-        resolve_bidirectional_target(
-            &original_text,
-            &cfg.languages.target,
-            &cfg.languages.secondary,
-        )
-    } else {
-        cfg.languages.target.clone()
-    };
+    let target_lang = resolve_target_lang(cfg, &original_text);
 
     let skip_flag = if cfg.edit_assist.bidirectional_replace {
         SkipTargetLang::Disabled
@@ -335,7 +332,8 @@ async fn hover_for_selection(
         .await
         .map_err(map_engine_error)?;
 
-    let replacement_text = (!item.skipped).then(|| item.text.clone());
+    let skipped = item.skipped || is_unchanged_translation(&original_text, &item.text);
+    let replacement_text = (!skipped).then(|| item.text.clone());
     to_value(HoverResponse {
         target_kind: HoverTargetKind::Selection,
         range: Some(range),
@@ -345,7 +343,7 @@ async fn hover_for_selection(
         provider_id: item.provider_id,
         from_cache: item.from_cache,
         replacement_text,
-        skipped: item.skipped,
+        skipped,
     })
 }
 
@@ -355,22 +353,6 @@ async fn hover_for_comment(
     block: CommentBlock,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    if cfg.languages.skip_if_target_lang
-        && is_target_language(&block.clean_text, &cfg.languages.target)
-    {
-        return to_value(HoverResponse {
-            target_kind: HoverTargetKind::Comment,
-            range: Some(block.range),
-            original_text: block.clean_text.clone(),
-            translated_text: block.clean_text,
-            display_mode: cfg.hover.content_mode,
-            provider_id: "skip".to_owned(),
-            from_cache: false,
-            replacement_text: None,
-            skipped: true,
-        });
-    }
-
     let item = state
         .engine
         .translate_single(
@@ -383,7 +365,8 @@ async fn hover_for_comment(
         .await
         .map_err(map_engine_error)?;
 
-    let replacement_text = (!item.skipped).then(|| {
+    let skipped = item.skipped || is_unchanged_translation(&block.clean_text, &item.text);
+    let replacement_text = (!skipped).then(|| {
         if cfg.edit_assist.preserve_comment_prefix {
             format_comment_replacement(&block, &item.text)
         } else {
@@ -400,7 +383,7 @@ async fn hover_for_comment(
         provider_id: item.provider_id,
         from_cache: item.from_cache,
         replacement_text,
-        skipped: item.skipped,
+        skipped,
     })
 }
 
@@ -413,20 +396,6 @@ async fn hover_for_string(
     language_id: &str,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    if cfg.languages.skip_if_target_lang && is_target_language(content, &cfg.languages.target) {
-        return to_value(HoverResponse {
-            target_kind: HoverTargetKind::StringLiteral,
-            range: Some(range),
-            original_text: content.to_owned(),
-            translated_text: content.to_owned(),
-            display_mode: cfg.hover.content_mode,
-            provider_id: "skip".to_owned(),
-            from_cache: false,
-            replacement_text: None,
-            skipped: true,
-        });
-    }
-
     let item = state
         .engine
         .translate_single(
@@ -439,7 +408,8 @@ async fn hover_for_string(
         .await
         .map_err(map_engine_error)?;
 
-    let replacement_text = (!item.skipped)
+    let skipped = item.skipped || is_unchanged_translation(content, &item.text);
+    let replacement_text = (!skipped)
         .then(|| format_string_replacement_for_language(raw_text, &item.text, language_id));
     to_value(HoverResponse {
         target_kind: HoverTargetKind::StringLiteral,
@@ -450,8 +420,22 @@ async fn hover_for_string(
         provider_id: item.provider_id,
         from_cache: item.from_cache,
         replacement_text,
-        skipped: item.skipped,
+        skipped,
     })
+}
+
+fn resolve_target_lang(cfg: &RuntimeConfig, text: &str) -> String {
+    if cfg.edit_assist.bidirectional_replace {
+        resolve_bidirectional_target(text, &cfg.languages.target, &cfg.languages.secondary)
+    } else {
+        cfg.languages.target.clone()
+    }
+}
+
+fn is_unchanged_translation(original: &str, translated: &str) -> bool {
+    original
+        .split_whitespace()
+        .eq(translated.split_whitespace())
 }
 
 fn diagnostics_header(target_lang: &str) -> &'static str {
@@ -488,40 +472,38 @@ async fn hover_for_lsp_and_diagnostics(
         .map_err(map_engine_error)?;
 
     let mut iter = batch_res.items.into_iter();
-    let lsp_item = iter.next();
-    let diag_item = iter.next();
+    let lsp_active = iter
+        .next()
+        .filter(|i| !i.skipped && !is_unchanged_translation(&lsp_prose, &i.text));
+    let diag_active = iter
+        .next()
+        .filter(|i| !i.skipped && !is_unchanged_translation(&diag_prose, &i.text));
 
-    let lsp_skipped = lsp_item.as_ref().is_none_or(|i| i.skipped);
-    let diag_skipped = diag_item.as_ref().is_none_or(|i| i.skipped);
-    let skipped = lsp_skipped && diag_skipped;
-    let target_kind = if lsp_skipped && !diag_skipped {
+    let skipped = lsp_active.is_none() && diag_active.is_none();
+    let target_kind = if lsp_active.is_none() && diag_active.is_some() {
         HoverTargetKind::Diagnostic
     } else {
         HoverTargetKind::Lsp
     };
     let header = diagnostics_header(&cfg.languages.target);
+    let original_text = format!("{lsp_prose}\n\n{diag_prose}");
+    let from_cache = lsp_active.as_ref().is_some_and(|i| i.from_cache)
+        || diag_active.as_ref().is_some_and(|i| i.from_cache);
 
-    let translated_text = match (lsp_item.as_ref(), diag_item.as_ref()) {
-        (Some(l), Some(d)) if !l.skipped && !d.skipped => {
-            format!("{}\n\n---\n{header}\n{}", l.text, d.text)
-        }
-        (Some(l), _) if !l.skipped => l.text.clone(),
-        (_, Some(d)) if !d.skipped => format!("{header}\n{}", d.text),
-        _ => lsp_prose.clone(),
+    let (translated_text, provider_id) = match (lsp_active, diag_active) {
+        (Some(l), Some(d)) => (
+            format!("{}\n\n---\n{header}\n{}", l.text, d.text),
+            l.provider_id,
+        ),
+        (Some(l), None) => (l.text, l.provider_id),
+        (None, Some(d)) => (format!("{header}\n{}", d.text), d.provider_id),
+        (None, None) => (lsp_prose, "skip".to_owned()),
     };
-
-    let provider_id = lsp_item
-        .as_ref()
-        .filter(|i| !i.skipped)
-        .or_else(|| diag_item.as_ref().filter(|i| !i.skipped))
-        .map_or_else(|| "skip".to_owned(), |i| i.provider_id.clone());
-    let from_cache = lsp_item.as_ref().is_some_and(|i| i.from_cache)
-        || diag_item.as_ref().is_some_and(|i| i.from_cache);
 
     to_value(HoverResponse {
         target_kind,
         range: None,
-        original_text: format!("{lsp_prose}\n\n{diag_prose}"),
+        original_text,
         translated_text,
         display_mode: HoverDisplayMode::AppendBelow,
         provider_id,
@@ -551,6 +533,7 @@ async fn hover_for_prose(
         .await
         .map_err(map_engine_error)?;
 
+    let skipped = item.skipped || is_unchanged_translation(&prose, &item.text);
     to_value(HoverResponse {
         target_kind,
         range: None,
@@ -560,7 +543,7 @@ async fn hover_for_prose(
         provider_id: item.provider_id,
         from_cache: item.from_cache,
         replacement_text: None,
-        skipped: item.skipped,
+        skipped,
     })
 }
 
@@ -617,7 +600,8 @@ async fn handle_viewport(
         items: texts,
         source_lang: Some(cfg.languages.source.clone()),
         target_lang: Some(cfg.languages.target.clone()),
-        skip_target_lang: SkipTargetLang::from(cfg.languages.skip_if_target_lang),
+        // Already filtered by `is_noise_text` and `is_target_language` above.
+        skip_target_lang: SkipTargetLang::Disabled,
         mode: TranslateMode::Standard,
     };
 
@@ -678,7 +662,11 @@ fn render_viewport_comments(
         let Some(item) = maybe_item else {
             continue;
         };
-        if item.skipped || (mode == ViewportRenderMode::CacheOnly && !item.from_cache) {
+        if item.skipped
+            || item.text.trim().is_empty()
+            || is_unchanged_translation(&block.clean_text, &item.text)
+            || (mode == ViewportRenderMode::CacheOnly && !item.from_cache)
+        {
             continue;
         }
         let lines = reflow_translation_for_viewport(&block, &item.text, max_line_width);
@@ -708,15 +696,7 @@ async fn handle_replace(
     check_doc_version(&doc, req.version)?;
 
     let target = resolve_replace_target(&doc, &req)?;
-    let target_lang = if cfg.edit_assist.bidirectional_replace {
-        resolve_bidirectional_target(
-            &target.source_text,
-            &cfg.languages.target,
-            &cfg.languages.secondary,
-        )
-    } else {
-        cfg.languages.target.clone()
-    };
+    let target_lang = resolve_target_lang(&cfg, &target.source_text);
 
     let item = state
         .engine
@@ -875,7 +855,7 @@ async fn handle_text(
     let detected_source_lang = if source_lang.eq_ignore_ascii_case("auto") {
         detect_language(&req.text).to_owned()
     } else {
-        source_lang.clone()
+        source_lang
     };
 
     let should_record =
@@ -945,7 +925,7 @@ async fn handle_markdown_render(
         .await
         .map_err(map_engine_error)?;
 
-    let mut translated_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut translated_map: HashMap<String, Vec<String>> = HashMap::with_capacity(items.len());
     for (item, translated) in items.into_iter().zip(batch_res.items) {
         let entry = translated_map.entry(item.block_hash).or_default();
         if entry.len() <= item.segment_index {
@@ -1096,9 +1076,259 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let identity = Arc::clone(&self.identity);
         self.state.in_flight.remove_if(&self.id, |_, current| {
-            Arc::ptr_eq(&current.identity, &identity)
+            Arc::ptr_eq(&current.identity, &self.identity)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ViewportRenderMode, is_unchanged_translation, render_viewport_comments};
+    use rstrans_engine::BatchTranslateItem;
+    use rstrans_extract::DocStore;
+    use rstrans_protocol::{DocSyncParams, Position, Range};
+
+    #[test]
+    fn unchanged_translation_ignores_whitespace_differences() {
+        assert!(is_unchanged_translation(
+            "@brief 获取物品的估计数量\n@param item 要查找的项目",
+            "  @brief 获取物品的估计数量\n\n@param item   要查找的项目  "
+        ));
+        assert!(!is_unchanged_translation(
+            "Resets the sketch to initial empty state",
+            "将草图重置为初始空白状态"
+        ));
+    }
+
+    #[test]
+    fn render_viewport_comments_skips_unchanged_translations() {
+        let store = DocStore::new();
+        let _ = store.sync(
+            DocSyncParams {
+                uri: "file:///test.rs".to_owned(),
+                language_id: "rust".to_owned(),
+                version: 1,
+                text: "/// @brief 计数\nfn a() {}\n/// Reset state\nfn b() {}\n".to_owned(),
+            },
+            1024 * 1024,
+        );
+        let snapshot = store.get_snapshot("file:///test.rs").expect("snapshot");
+        let blocks = snapshot.comments_in_ranges(
+            &[Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 5,
+                    character: 0,
+                },
+            }],
+            0,
+        );
+        assert_eq!(blocks.len(), 2);
+
+        let items = vec![
+            Some(BatchTranslateItem {
+                text: "@brief 计数".to_owned(),
+                provider_id: "google2".to_owned(),
+                from_cache: true,
+                skipped: false,
+            }),
+            Some(BatchTranslateItem {
+                text: "重置状态".to_owned(),
+                provider_id: "google2".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+        ];
+
+        let rendered = render_viewport_comments(
+            blocks,
+            items.into_iter(),
+            80,
+            ViewportRenderMode::AllTranslated,
+        );
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].full_translation, "重置状态");
+    }
+
+    #[test]
+    fn render_viewport_comments_cache_only_and_skipped_filtering() {
+        let store = DocStore::new();
+        let _ = store.sync(
+            DocSyncParams {
+                uri: "file:///cache_only.rs".to_owned(),
+                language_id: "rust".to_owned(),
+                version: 1,
+                text: "/// First\nfn a() {}\n/// Second\nfn b() {}\n/// Third\nfn c() {}\n"
+                    .to_owned(),
+            },
+            1024 * 1024,
+        );
+        let snapshot = store
+            .get_snapshot("file:///cache_only.rs")
+            .expect("snapshot");
+        let blocks = snapshot.comments_in_ranges(
+            &[Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 10,
+                    character: 0,
+                },
+            }],
+            0,
+        );
+        assert_eq!(blocks.len(), 3);
+
+        let items = vec![
+            Some(BatchTranslateItem {
+                text: "第一".to_owned(),
+                provider_id: "google2".to_owned(),
+                from_cache: true,
+                skipped: false,
+            }),
+            Some(BatchTranslateItem {
+                text: "第二".to_owned(),
+                provider_id: "google2".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+            None,
+        ];
+
+        let rendered =
+            render_viewport_comments(blocks, items.into_iter(), 80, ViewportRenderMode::CacheOnly);
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].full_translation, "第一");
+    }
+
+    #[test]
+    fn diagnostics_header_localizes_zh_and_defaults_to_english() {
+        assert_eq!(
+            super::diagnostics_header("zh-CN"),
+            "**诊断:**",
+            "zh-CN should localize header"
+        );
+        assert_eq!(
+            super::diagnostics_header("ZH-tw"),
+            "**诊断:**",
+            "ZH-tw should localize header case-insensitively"
+        );
+        assert_eq!(
+            super::diagnostics_header("en"),
+            "**Diagnostics:**",
+            "en should use English header"
+        );
+        assert_eq!(
+            super::diagnostics_header("ja"),
+            "**Diagnostics:**",
+            "non-zh should default to English header"
+        );
+    }
+    #[test]
+    fn resolve_target_lang_respects_bidirectional_flag() {
+        let mut cfg = rstrans_protocol::config::RuntimeConfig::default();
+        cfg.languages.target = "zh-CN".to_owned();
+        cfg.languages.secondary = "en".to_owned();
+
+        cfg.edit_assist.bidirectional_replace = false;
+        assert_eq!(
+            super::resolve_target_lang(&cfg, "这是一段中文注释"),
+            "zh-CN",
+            "disabled bidirectional mode must keep primary target"
+        );
+
+        cfg.edit_assist.bidirectional_replace = true;
+        assert_eq!(
+            super::resolve_target_lang(&cfg, "这是一段中文注释"),
+            "en",
+            "bidirectional mode must flip target-language text to secondary"
+        );
+        assert_eq!(
+            super::resolve_target_lang(&cfg, "Reset state to empty"),
+            "zh-CN",
+            "bidirectional mode must keep primary target for foreign text"
+        );
+    }
+
+    #[test]
+    fn error_mappers_assign_expected_rpc_codes() {
+        use rstrans_engine::error::EngineError;
+        use rstrans_extract::ExtractError;
+        use rstrans_protocol::error::{
+            ALL_PROVIDERS_RATE_LIMITED, DOCUMENT_NOT_SYNCED, INTERNAL_ERROR, INVALID_CONFIG,
+            INVALID_PARAMS, PROVIDER_ERROR, REQUEST_CANCELLED,
+        };
+
+        assert_eq!(
+            super::map_extract_error(ExtractError::DocumentNotSynced("file:///a.rs".to_owned()))
+                .code,
+            DOCUMENT_NOT_SYNCED,
+            "missing doc should map to DOCUMENT_NOT_SYNCED"
+        );
+        assert_eq!(
+            super::map_engine_error(EngineError::Cancelled).code,
+            REQUEST_CANCELLED,
+            "cancelled engine error should map to REQUEST_CANCELLED"
+        );
+        let rate_limited = super::map_engine_error(EngineError::AllProvidersRateLimited {
+            next_retry_after_secs: 15,
+        });
+        assert_eq!(
+            rate_limited.code, ALL_PROVIDERS_RATE_LIMITED,
+            "rate-limited error should map to ALL_PROVIDERS_RATE_LIMITED"
+        );
+        assert_eq!(
+            rate_limited.data,
+            Some(serde_json::json!({ "nextRetryAfterSecs": 15 })),
+            "rate-limited error should expose retry delay in data"
+        );
+        assert_eq!(
+            super::map_engine_error(EngineError::NoProvidersConfigured).code,
+            INVALID_CONFIG,
+            "no providers should map to INVALID_CONFIG"
+        );
+        assert_eq!(
+            super::map_engine_error(EngineError::Store("db down".to_owned())).code,
+            INTERNAL_ERROR,
+            "store error should map to INTERNAL_ERROR"
+        );
+        assert_eq!(
+            super::map_engine_error(EngineError::InvalidResponse("bad".to_owned())).code,
+            PROVIDER_ERROR,
+            "provider failure should map to PROVIDER_ERROR"
+        );
+
+        let store = DocStore::new();
+        let _ = store.sync(
+            DocSyncParams {
+                uri: "file:///v.rs".to_owned(),
+                language_id: "rust".to_owned(),
+                version: 3,
+                text: "fn main() {}".to_owned(),
+            },
+            1024,
+        );
+        let snap = store.get_snapshot("file:///v.rs").expect("snapshot");
+        assert!(
+            super::check_doc_version(&snap, Some(3)).is_ok(),
+            "matching version should succeed"
+        );
+        assert!(
+            super::check_doc_version(&snap, None).is_ok(),
+            "unspecified version should succeed"
+        );
+        assert_eq!(
+            super::check_doc_version(&snap, Some(2))
+                .expect_err("mismatched version should fail")
+                .code,
+            INVALID_PARAMS,
+            "version mismatch should return INVALID_PARAMS"
+        );
     }
 }

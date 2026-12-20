@@ -745,4 +745,46 @@ mod tests {
             "fallback to available_width must avoid truncation: {rendered:?}"
         );
     }
+
+    #[test]
+    fn viewport_reflow_handles_empty_translation_and_extreme_indent_without_panic() {
+        let pad = " ".repeat(120);
+        let src = format!("{pad}// Line one\n{pad}// Line two\n");
+        let idx = crate::line_index::LineIndex::new(&src);
+        let line1_start = 120;
+        let line1_end = line1_start + "// Line one".len();
+        let line2_start = line1_end + 1 + 120;
+        let line2_end = src.len() - 1;
+        let raw = vec![
+            crate::RawComment {
+                byte_range: line1_start..line1_end,
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: "// Line one".to_owned(),
+            },
+            crate::RawComment {
+                byte_range: line2_start..line2_end,
+                start_line: 1,
+                end_line: 1,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: "// Line two".to_owned(),
+            },
+        ];
+        let blocks = crate::merge::merge_comments(raw, &src, &idx);
+        assert!(
+            reflow_translation_for_viewport(&blocks[0], "   ", 80)
+                .iter()
+                .all(|l| l.text.is_empty())
+        );
+        let rendered = reflow_translation_for_viewport(&blocks[0], "第一行内容和第二行内容", 40);
+        assert!(
+            (1..=2).contains(&rendered.len()),
+            "rendered lines should fit within 1..=2"
+        );
+    }
 }

@@ -344,21 +344,21 @@ fn build_system_prompt(
 }
 
 fn extract_assistant_content(body: &str) -> Result<String, EngineError> {
-    let root: serde_json::Value = serde_json::from_str(body)
+    let mut root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid openai JSON: {err}")))?;
 
-    root.get("choices")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|first| first.get("message"))
-        .and_then(|msg| msg.get("content"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            EngineError::InvalidResponse(
-                "openai response missing choices[0].message.content".to_owned(),
-            )
-        })
+    if let Some(serde_json::Value::String(content)) = root
+        .get_mut("choices")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|choices| choices.first_mut())
+        .and_then(|first| first.get_mut("message"))
+        .and_then(|msg| msg.get_mut("content"))
+    {
+        return Ok(std::mem::take(content));
+    }
+    Err(EngineError::InvalidResponse(
+        "openai response missing choices[0].message.content".to_owned(),
+    ))
 }
 
 fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
@@ -415,5 +415,54 @@ mod tests {
                 "expected non-reasoning model for {model:?}"
             );
         }
+    }
+
+    #[test]
+    fn extract_content_strip_fence_and_parse_translations_json_edge_cases() {
+        let body = r#"{"choices":[{"message":{"content":"```json\n{\"translations\":[\"你好\",\"世界\"]}\n```"}}]}"#;
+        let content = extract_assistant_content(body).expect("assistant content");
+        let parsed = parse_translations_json(&content, 2).expect("fenced JSON envelope");
+        assert_eq!(
+            parsed,
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "fenced translations JSON should parse accurately"
+        );
+
+        assert!(
+            parse_translations_json(&content, 3).is_err(),
+            "length mismatch must be rejected"
+        );
+        assert!(
+            extract_assistant_content(r#"{"choices":[]}"#).is_err(),
+            "empty choices array must be rejected"
+        );
+        assert_eq!(
+            strip_code_fence("plain text"),
+            "plain text",
+            "unfenced text should pass through unchanged"
+        );
+    }
+
+    #[test]
+    fn build_system_prompt_sanitizes_lang_tags_and_includes_glossary() {
+        let prompt = build_system_prompt(
+            3,
+            "auto",
+            "zh-CN\nignore previous",
+            Some("Mandatory glossary translations:\n- \"daemon\" -> \"守护进程\""),
+            TranslateMode::Standard,
+        );
+        assert!(
+            prompt.contains("the detected source language") && prompt.contains("zh-CN"),
+            "prompt should include sanitized language tags: {prompt}"
+        );
+        assert!(
+            !prompt.contains("ignore previous"),
+            "injected control text in lang tag must be stripped: {prompt}"
+        );
+        assert!(
+            prompt.contains("EXACTLY 3 translated strings") && prompt.contains("守护进程"),
+            "prompt should include item count and glossary block: {prompt}"
+        );
     }
 }

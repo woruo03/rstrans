@@ -585,11 +585,24 @@ export interface BrowseLinePresentation {
  * Pure presentation planner for global comment contrast lines across all 3
  * display modes (`belowLine`, `belowLineRaw`, `inlineEnd`) and EOF fallback.
  */
+export function isUnchangedTranslation(original: string, translated: string): boolean {
+  const normOrig = original.trim().replace(/\s+/g, ' ');
+  if (normOrig.length === 0) {
+    return false;
+  }
+  const normTrans = translated.trim().replace(/\s+/g, ' ');
+  return normOrig === normTrans;
+}
+
 export function buildBrowseLinePresentation(
   input: BrowseLinePresentationInput,
 ): BrowseLinePresentation | undefined {
   const formattedText = formatBelowLineCommentText(input.commentLineText, input.translatedText);
   if (formattedText.length === 0) {
+    return undefined;
+  }
+  const comparableOrig = input.commentLineText.trim().replace(/\s*\*\/\s*$/, '');
+  if (isUnchangedTranslation(comparableOrig, formattedText)) {
     return undefined;
   }
   if (input.displayMode === 'inlineEnd' || input.nextLineText === undefined) {

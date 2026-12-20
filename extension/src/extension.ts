@@ -52,12 +52,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let settingsTreeView!: SettingsTreeViewProvider;
 
   let syncTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingBrowseRescan = false;
 
-  const syncConfig = async (): Promise<void> => {
+  const syncConfig = async (rescanBrowse = false): Promise<void> => {
     if (syncTimer !== undefined) {
       clearTimeout(syncTimer);
       syncTimer = undefined;
     }
+    const shouldRescan = rescanBrowse || pendingBrowseRescan;
+    pendingBrowseRescan = false;
+
     const config = await readRuntimeConfig(secretCache);
     logger.setLevel(config.logging.level);
 
@@ -79,12 +83,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         'config',
         `Config synced (activeProviders=${res.activeProviders.join(',')})`,
       );
+      if (shouldRescan) {
+        browseMode.rescanActiveEditors();
+      }
     } catch (err) {
       logger.warn('config', `Failed to sync config to daemon: ${String(err)}`);
     }
   };
 
-  const scheduleSyncConfig = (): void => {
+  const scheduleSyncConfig = (rescanBrowse = false): void => {
+    if (rescanBrowse) {
+      pendingBrowseRescan = true;
+    }
     if (syncTimer !== undefined) {
       clearTimeout(syncTimer);
     }
@@ -234,7 +244,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (!providersRefreshed && event.affectsConfiguration('rstrans.providers')) {
         providersTreeView.refresh();
       }
-      scheduleSyncConfig();
+      const affectsBrowseOutput =
+        event.affectsConfiguration('rstrans.languages.target') ||
+        event.affectsConfiguration('rstrans.languages.source') ||
+        event.affectsConfiguration('rstrans.languages.skipIfTargetLang') ||
+        event.affectsConfiguration('rstrans.extract.mergeAdjacentLineComments') ||
+        event.affectsConfiguration('rstrans.glossary') ||
+        event.affectsConfiguration('rstrans.browse.maxLineWidth');
+      scheduleSyncConfig(affectsBrowseOutput);
     }),
     context.secrets.onDidChange(() => {
       void syncConfig().then(() => {
@@ -248,9 +265,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const glossaryWatcher = vscode.workspace.createFileSystemWatcher('**/.rstrans-glossary.json');
   context.subscriptions.push(
     glossaryWatcher,
-    glossaryWatcher.onDidCreate(() => scheduleSyncConfig()),
-    glossaryWatcher.onDidChange(() => scheduleSyncConfig()),
-    glossaryWatcher.onDidDelete(() => scheduleSyncConfig()),
+    glossaryWatcher.onDidCreate(() => scheduleSyncConfig(true)),
+    glossaryWatcher.onDidChange(() => scheduleSyncConfig(true)),
+    glossaryWatcher.onDidDelete(() => scheduleSyncConfig(true)),
   );
 
   // Register commands
@@ -365,8 +382,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const target = await selectTargetLanguageInteractive();
       if (target) {
         await updateTargetLanguage(target);
-        await syncConfig();
-        browseMode.rescanActiveEditors();
+        await syncConfig(true);
         vscode.window.setStatusBarMessage(
           getMessages().targetLangPicker.switched(getTargetLanguageLabel(target)),
           2500,
@@ -455,6 +471,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       try {
         await rpc.request(RpcMethods.CACHE_CLEAR, {}, 15_000);
+        browseMode.rescanActiveEditors();
         vscode.window.showInformationMessage(msg.cacheCleared);
       } catch (err) {
         vscode.window.showErrorMessage(

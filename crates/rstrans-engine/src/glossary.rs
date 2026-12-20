@@ -90,7 +90,9 @@ pub const BUILTIN_TECH_DNT: &[&str] = &[
 struct GlossaryInner {
     enabled: bool,
     do_not_translate: Vec<String>,
+    dnt_lower: Vec<String>,
     terms: Vec<(String, String)>,
+    terms_lower_keys: Vec<String>,
     terms_lower: HashMap<String, String>,
     terms_regex: Option<Regex>,
     dnt_regex: Option<Regex>,
@@ -141,7 +143,9 @@ impl Glossary {
                 inner: Arc::new(GlossaryInner {
                     enabled: false,
                     do_not_translate: Vec::new(),
+                    dnt_lower: Vec::new(),
                     terms: Vec::new(),
+                    terms_lower_keys: Vec::new(),
                     terms_lower: HashMap::new(),
                     terms_regex: None,
                     dnt_regex: None,
@@ -197,11 +201,15 @@ impl Glossary {
             update_len_prefixed(&mut hasher, dst.as_bytes());
         }
 
+        let dnt_lower: Vec<String> = do_not_translate.iter().map(|t| t.to_lowercase()).collect();
+        let mut terms_lower_keys = Vec::with_capacity(terms.len());
         let mut terms_lower = HashMap::with_capacity(terms.len());
         for (src, dst) in &terms {
+            let lower = src.to_lowercase();
             terms_lower
-                .entry(src.to_lowercase())
+                .entry(lower.clone())
                 .or_insert_with(|| dst.clone());
+            terms_lower_keys.push(lower);
         }
         let terms_regex = build_alternation_regex(terms.iter().map(|(src, _)| src.as_str()));
         let dnt_regex = build_alternation_regex(do_not_translate.iter().map(String::as_str));
@@ -210,7 +218,9 @@ impl Glossary {
             inner: Arc::new(GlossaryInner {
                 enabled: true,
                 do_not_translate,
+                dnt_lower,
                 terms,
+                terms_lower_keys,
                 terms_lower,
                 terms_regex,
                 dnt_regex,
@@ -251,6 +261,12 @@ impl Glossary {
 
     /// Look up the target override for a matched term string (Unicode case-insensitive).
     pub(crate) fn lookup_term_override(&self, matched: &str) -> Option<&str> {
+        if matched
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            return self.inner.terms_lower.get(matched).map(String::as_str);
+        }
         let lower = matched.to_lowercase();
         self.inner.terms_lower.get(&lower).map(String::as_str)
     }
@@ -262,6 +278,7 @@ impl Glossary {
         }
         collect_matching(
             &self.inner.terms,
+            &self.inner.terms_lower_keys,
             self.inner.terms_regex.as_ref(),
             text,
             |(src, _)| src.as_str(),
@@ -276,6 +293,7 @@ impl Glossary {
         }
         collect_matching(
             &self.inner.do_not_translate,
+            &self.inner.dnt_lower,
             self.inner.dnt_regex.as_ref(),
             text,
             String::as_str,
@@ -304,7 +322,7 @@ impl Glossary {
             return None;
         }
 
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(matched_terms.len() + 2);
         if !matched_terms.is_empty() {
             lines.push("Mandatory glossary translations:".to_owned());
             for (src, dst) in matched_terms {
@@ -314,11 +332,16 @@ impl Glossary {
             }
         }
         if !matched_dnt.is_empty() {
-            let list: Vec<String> = matched_dnt.into_iter().map(sanitize_prompt_value).collect();
-            lines.push(format!(
-                "Keep these technical terms verbatim (do not translate): {}.",
-                list.join(", ")
-            ));
+            let mut dnt_line =
+                String::from("Keep these technical terms verbatim (do not translate): ");
+            for (idx, term) in matched_dnt.into_iter().enumerate() {
+                if idx > 0 {
+                    dnt_line.push_str(", ");
+                }
+                dnt_line.push_str(&sanitize_prompt_value(term));
+            }
+            dnt_line.push('.');
+            lines.push(dnt_line);
         }
 
         Some(lines.join("\n"))
@@ -327,6 +350,7 @@ impl Glossary {
 
 fn collect_matching<'a, T, R>(
     items: &'a [T],
+    lower_keys: &[String],
     regex: Option<&Regex>,
     text: &str,
     key_of: impl Fn(&'a T) -> &'a str,
@@ -342,8 +366,9 @@ fn collect_matching<'a, T, R>(
         }
         return items
             .iter()
-            .filter(|item| matched.contains(&key_of(item).to_lowercase()))
-            .map(map_item)
+            .zip(lower_keys.iter())
+            .filter(|(_, lower)| matched.contains(lower.as_str()))
+            .map(|(item, _)| map_item(item))
             .collect();
     }
     items
@@ -487,4 +512,133 @@ fn build_alternation_regex<'a>(entries: impl IntoIterator<Item = &'a str>) -> Op
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_config() -> GlossaryConfig {
+        let mut terms = BTreeMap::new();
+        terms.insert("daemon".to_owned(), "守护进程".to_owned());
+        terms.insert("daemon process".to_owned(), "后台守护进程".to_owned());
+        terms.insert("  ".to_owned(), "ignored".to_owned());
+        terms.insert("emptyVal".to_owned(), "   ".to_owned());
+
+        GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec![
+                "RsTrans".to_owned(),
+                "  RsTrans  ".to_owned(),
+                "RPC".to_owned(),
+                "   ".to_owned(),
+            ],
+            terms,
+        }
+    }
+
+    #[test]
+    fn disabled_glossary_returns_no_matches_and_no_prompt_fragment() {
+        let mut cfg = sample_config();
+        cfg.enabled = false;
+        let glossary = Glossary::from_config(&cfg);
+
+        assert!(!glossary.is_enabled(), "glossary should report disabled");
+        assert!(
+            glossary.match_terms("Start daemon process").is_empty(),
+            "disabled glossary must not match terms"
+        );
+        assert!(
+            glossary.match_dnt("RsTrans RPC").is_empty(),
+            "disabled glossary must not match dnt"
+        );
+        assert!(
+            glossary
+                .format_prompt_fragment(&["RsTrans daemon"])
+                .is_none(),
+            "disabled glossary must produce no prompt fragment"
+        );
+    }
+
+    #[test]
+    fn orders_longest_first_deduplicates_and_enforces_word_boundaries() {
+        let glossary = Glossary::from_config(&sample_config());
+
+        assert_eq!(
+            glossary.terms()[0].0,
+            "daemon process",
+            "longer multi-word term must sort before shorter prefix"
+        );
+        assert_eq!(
+            glossary.do_not_translate(),
+            &["RsTrans".to_owned(), "RPC".to_owned()],
+            "dnt terms should be trimmed, deduplicated, and sorted longest-first"
+        );
+
+        assert_eq!(
+            glossary.match_dnt("Use RsTrans over RPC"),
+            vec!["RsTrans", "RPC"],
+            "exact word-boundary dnt terms should match"
+        );
+        assert!(
+            glossary.match_dnt("superRPCmode").is_empty(),
+            "substrings inside larger identifiers must not match ASCII word boundary"
+        );
+        assert_eq!(
+            glossary.lookup_term_override("DAEMON"),
+            Some("守护进程"),
+            "term override lookup should be case-insensitive"
+        );
+    }
+
+    #[test]
+    fn unicode_find_term_span_preserves_byte_offsets() {
+        let text = "启动 Café 服务后检查";
+        let span = find_term_span(text, "café", 0).expect("unicode term should match");
+        assert_eq!(
+            &text[span.0..span.1],
+            "Café",
+            "returned byte span must slice the original casing verbatim"
+        );
+    }
+
+    #[test]
+    fn format_prompt_fragment_sanitizes_control_chars_and_quotes() {
+        let mut cfg = GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec!["Bad\n\"Term\"".to_owned()],
+            terms: BTreeMap::new(),
+        };
+        cfg.terms.insert("ctx".to_owned(), "上\t下\"文".to_owned());
+        let glossary = Glossary::from_config(&cfg);
+
+        let fragment = glossary
+            .format_prompt_fragment(&["Check ctx and Bad\n\"Term\""])
+            .expect("matched terms should emit prompt fragment");
+        assert!(
+            fragment.contains("- \"ctx\" -> \"上 下'文\""),
+            "tabs and double quotes must be sanitized in term lines: {fragment}"
+        );
+        assert!(
+            fragment.contains("Bad 'Term'"),
+            "newlines and double quotes must be sanitized in dnt list: {fragment}"
+        );
+    }
+
+    #[test]
+    fn hash_changes_when_glossary_content_changes() {
+        let g1 = Glossary::from_config(&sample_config());
+        let mut cfg2 = sample_config();
+        cfg2.do_not_translate.push("SQLite".to_owned());
+        let g2 = Glossary::from_config(&cfg2);
+
+        assert_ne!(
+            g1.hash(),
+            g2.hash(),
+            "adding a dnt term must change the glossary cache hash"
+        );
+    }
 }

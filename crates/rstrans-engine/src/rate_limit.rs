@@ -37,17 +37,30 @@ impl GcraState {
         self.burst_tolerance = burst_tolerance;
     }
 
-    fn reserve(&mut self, now: Instant) -> Duration {
-        let base = if self.tat > now { self.tat } else { now };
-        let new_tat = base.checked_add(self.emission_interval).unwrap_or(base);
-        self.tat = new_tat;
+    fn next_tat(&self, now: Instant) -> Instant {
+        let base = self.tat.max(now);
+        base.checked_add(self.emission_interval).unwrap_or(base)
+    }
+
+    fn wait_for(&self, new_tat: Instant, now: Instant) -> Duration {
         let allow_at = new_tat.checked_sub(self.burst_tolerance).unwrap_or(now);
         allow_at.saturating_duration_since(now)
     }
 
+    #[cfg(feature = "test-util")]
+    fn peek_wait(&self, now: Instant) -> Duration {
+        self.wait_for(self.next_tat(now), now)
+    }
+
+    fn reserve(&mut self, now: Instant) -> Duration {
+        let new_tat = self.next_tat(now);
+        self.tat = new_tat;
+        self.wait_for(new_tat, now)
+    }
+
     fn refund(&mut self, interval: Duration, now: Instant) {
         let reduced = self.tat.checked_sub(interval).unwrap_or(now);
-        self.tat = if reduced > now { reduced } else { now };
+        self.tat = reduced.max(now);
     }
 }
 
@@ -132,11 +145,7 @@ impl RateLimiter {
     #[cfg(feature = "test-util")]
     pub fn next_wait_estimate(&self) -> Duration {
         let now = self.clock.now();
-        let state = lock_bucket(&self.bucket);
-        let base = if state.tat > now { state.tat } else { now };
-        let new_tat = base.checked_add(state.emission_interval).unwrap_or(base);
-        let allow_at = new_tat.checked_sub(state.burst_tolerance).unwrap_or(now);
-        allow_at.saturating_duration_since(now)
+        lock_bucket(&self.bucket).peek_wait(now)
     }
 
     /// Acquire both a concurrency slot and a FIFO GCRA pacing slot, aborting immediately if
@@ -186,4 +195,121 @@ fn lock_bucket(mutex: &Mutex<GcraState>) -> std::sync::MutexGuard<'_, GcraState>
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Debug)]
+    struct FixedClock(Instant);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+    }
+
+    fn test_config(rps: f64, burst: u32, max_concurrency: usize) -> RateLimitConfig {
+        RateLimitConfig {
+            requests_per_sec: rps,
+            burst,
+            max_concurrency,
+        }
+    }
+
+    #[test]
+    fn derive_gcra_params_clamps_invalid_and_zero_values() {
+        let (interval, burst) = derive_gcra_params(&test_config(f64::NAN, 0, 0));
+        assert_eq!(
+            interval,
+            Duration::from_secs(20),
+            "NaN rps should clamp to MIN_REFILL_PER_SEC (0.05 -> 20s)"
+        );
+        assert_eq!(
+            burst, interval,
+            "burst=0 should clamp to 1 emission interval"
+        );
+
+        let (fast_interval, fast_burst) = derive_gcra_params(&test_config(10.0, 3, 2));
+        assert_eq!(
+            fast_interval,
+            Duration::from_millis(100),
+            "10 rps should give 100ms emission interval"
+        );
+        assert_eq!(
+            fast_burst,
+            Duration::from_millis(300),
+            "burst=3 should give 300ms burst tolerance"
+        );
+    }
+
+    #[test]
+    fn gcra_state_allows_burst_then_paces_and_refunds() {
+        let t0 = Instant::now();
+        let mut state = GcraState::new(&test_config(2.0, 2, 1), t0);
+
+        assert_eq!(
+            state.reserve(t0),
+            Duration::ZERO,
+            "first request in burst=2 should be immediate"
+        );
+        assert_eq!(
+            state.reserve(t0),
+            Duration::ZERO,
+            "second request in burst=2 should be immediate"
+        );
+        assert_eq!(
+            state.reserve(t0),
+            Duration::from_millis(500),
+            "third request should wait one emission interval (500ms)"
+        );
+
+        state.refund(state.emission_interval, t0);
+        assert_eq!(
+            state.reserve(t0),
+            Duration::from_millis(500),
+            "after refunding one interval, next wait should remain 500ms rather than 1000ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_cancels_cleanly_and_refunds_reserved_slot() {
+        let clock = Arc::new(FixedClock(Instant::now()));
+        let limiter = RateLimiter::with_clock(&test_config(0.5, 1, 2), clock);
+        let ok_cancel = CancellationToken::new();
+
+        // Exhaust the single burst token.
+        let permit = limiter
+            .acquire(&ok_cancel)
+            .await
+            .expect("first burst slot should succeed");
+        drop(permit);
+
+        // Second caller is cancelled while waiting and must refund its reserved slot.
+        let cancel_second = CancellationToken::new();
+        let cancel_trigger = cancel_second.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel_trigger.cancel();
+        });
+
+        let err = limiter
+            .acquire(&cancel_second)
+            .await
+            .expect_err("cancelled waiter must return Cancelled");
+        assert!(
+            matches!(err, EngineError::Cancelled),
+            "expected EngineError::Cancelled, got {err:?}"
+        );
+
+        assert!(
+            limiter.matches_concurrency(&test_config(5.0, 4, 2)),
+            "concurrency check should match same max_concurrency"
+        );
+        assert!(
+            !limiter.matches_concurrency(&test_config(5.0, 4, 3)),
+            "concurrency check should detect different max_concurrency"
+        );
+        limiter.update_pacing(&test_config(10.0, 5, 2));
+    }
 }

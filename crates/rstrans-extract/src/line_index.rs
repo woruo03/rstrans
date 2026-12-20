@@ -123,11 +123,6 @@ impl LineIndex {
         self.lines.len()
     }
 
-    /// Return the total document length in UTF-8 bytes.
-    pub fn byte_len(&self) -> usize {
-        self.total_bytes
-    }
-
     /// Return the content byte range (excluding trailing `\r`/`\n`) for `line`.
     pub fn line_byte_range(&self, line: u32) -> Option<ByteRange<usize>> {
         let meta = self.lines.get(usize::try_from(line).ok()?)?;
@@ -196,15 +191,6 @@ impl LineIndex {
             .utf16_to_byte_rel_strict(*meta, position.character)
             .ok_or(ExtractError::OutOfBounds)?;
         Ok(meta.byte_start + byte_rel)
-    }
-
-    /// Convert a UTF-16 `Range` into a valid UTF-8 byte range.
-    ///
-    /// Returns `None` if `range.start` converts to an offset past `range.end`.
-    pub fn range_to_byte_range(&self, range: Range) -> Option<ByteRange<usize>> {
-        let start = self.position_to_offset(range.start);
-        let end = self.position_to_offset(range.end);
-        (start <= end).then_some(start..end)
     }
 
     /// Convert a UTF-8 byte range into a UTF-16 `Range`.

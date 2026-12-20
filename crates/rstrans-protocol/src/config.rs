@@ -713,3 +713,46 @@ fn validate_circuit_breaker(cb: &CircuitBreakerConfig) -> Result<(), ProtocolErr
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RuntimeConfig;
+
+    #[test]
+    fn validate_accepts_default_and_rejects_invalid_bounds() {
+        let cfg = RuntimeConfig::default();
+        assert!(cfg.validate().is_ok());
+
+        let mut zero_timeout = RuntimeConfig::default();
+        zero_timeout.network.timeout_ms = 0;
+        assert!(zero_timeout.validate().is_err());
+
+        let mut bad_ttl = RuntimeConfig::default();
+        bad_ttl.cache.ttl_days = 0;
+        assert!(bad_ttl.validate().is_err());
+
+        let mut bad_file_size = RuntimeConfig::default();
+        bad_file_size.extract.max_file_size_bytes = 512;
+        assert!(bad_file_size.validate().is_err());
+
+        let mut bad_line_width = RuntimeConfig::default();
+        bad_line_width.browse.max_line_width = 10;
+        assert!(bad_line_width.validate().is_err());
+
+        let mut bad_history = RuntimeConfig::default();
+        bad_history.sidebar.max_history_entries = 0;
+        assert!(bad_history.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_duplicate_provider_ids() {
+        let mut empty_id = RuntimeConfig::default();
+        empty_id.providers[0].id = "   ".to_owned();
+        assert!(empty_id.validate().is_err());
+
+        let mut dup = RuntimeConfig::default();
+        let p1 = dup.providers[0].clone();
+        dup.providers.push(p1);
+        assert!(dup.validate().is_err());
+    }
+}

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { cloneProvider, normalizeBrowseDisplayMode, normalizeHoverDisplayMode, sanitizeProviders } from './helpers';
-import { getMessages, getUiLocale } from './i18n';
-import { getShortTargetLanguageLabelForLocale, SUPPORTED_LANGUAGES } from './i18nCore';
+import { getMessages } from './i18n';
+import { SUPPORTED_LANGUAGES } from './i18nCore';
 import {
   DEFAULT_VAR_NAME_STYLES,
   type BrowseDisplayMode,
@@ -21,10 +21,6 @@ const TARGET_LANGUAGE_MAP = new Map<string, string>(
 
 export function getTargetLanguageLabel(code: string): string {
   return TARGET_LANGUAGE_MAP.get(code) ?? code;
-}
-
-export function getShortTargetLanguageLabel(code: string): string {
-  return getShortTargetLanguageLabelForLocale(code, getUiLocale());
 }
 
 export async function selectTargetLanguageInteractive(): Promise<string | undefined> {
@@ -337,13 +333,6 @@ export function getSecondaryLanguage(): string {
 
 export function getHoverEnabled(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('hover.enabled', false);
-}
-
-export function getHoverDebounceMs(): number {
-  return Math.max(
-    0,
-    vscode.workspace.getConfiguration(SECTION).get<number>('hover.debounceMs', 100),
-  );
 }
 
 export function getMarkdownDefaultViewMode(): MarkdownViewMode {

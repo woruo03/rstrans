@@ -422,7 +422,7 @@ impl TranslationEngine {
             ));
         }
 
-        let (unique_texts, miss_to_unique) = deduplicate_misses(&miss_positions);
+        let (unique_texts, miss_slots, mut unique_remaining) = deduplicate_misses(miss_positions);
         let ctx = DispatchContext {
             source_lang: &source_lang,
             target_lang: &target_lang,
@@ -449,15 +449,25 @@ impl TranslationEngine {
             Err(err) => return Err(err),
         };
 
-        let network_translated = miss_positions.len();
-        for ((idx, _), u_idx) in miss_positions.into_iter().zip(miss_to_unique) {
-            let (text, provider_id) = translated_unique[u_idx].clone();
-            results[idx] = Some(BatchTranslateItem {
-                text,
-                provider_id,
-                from_cache: false,
-                skipped: false,
-            });
+        let network_translated = miss_slots.len();
+        let mut translated_slots: Vec<Option<(String, String)>> =
+            translated_unique.into_iter().map(Some).collect();
+        for (idx, u_idx) in miss_slots {
+            let rem = &mut unique_remaining[u_idx];
+            *rem = rem.saturating_sub(1);
+            let pair = if *rem == 0 {
+                translated_slots[u_idx].take()
+            } else {
+                translated_slots[u_idx].clone()
+            };
+            if let Some((text, provider_id)) = pair {
+                results[idx] = Some(BatchTranslateItem {
+                    text,
+                    provider_id,
+                    from_cache: false,
+                    skipped: false,
+                });
+            }
         }
 
         Ok(complete_batch_outcome(
@@ -1382,7 +1392,7 @@ fn filter_skippable(
     target_lang: &str,
     results: &mut [Option<BatchTranslateItem>],
 ) -> (Vec<usize>, usize) {
-    let mut unresolved = Vec::new();
+    let mut unresolved = Vec::with_capacity(req.items.len());
     let mut skipped_count = 0usize;
 
     for (idx, text) in req.items.iter().enumerate() {
@@ -1405,22 +1415,29 @@ fn filter_skippable(
     (unresolved, skipped_count)
 }
 
-fn deduplicate_misses(miss_positions: &[(usize, String)]) -> (Vec<String>, Vec<usize>) {
-    let mut unique_texts: Vec<String> = Vec::new();
-    let mut text_to_unique: HashMap<&str, usize> = HashMap::new();
-    let mut miss_to_unique: Vec<usize> = Vec::with_capacity(miss_positions.len());
-    for (_, text) in miss_positions {
+fn deduplicate_misses(
+    miss_positions: Vec<(usize, String)>,
+) -> (Vec<String>, Vec<(usize, usize)>, Vec<usize>) {
+    let cap = miss_positions.len();
+    let mut unique_texts: Vec<String> = Vec::with_capacity(cap);
+    let mut text_to_unique: HashMap<String, usize> = HashMap::with_capacity(cap);
+    let mut miss_slots: Vec<(usize, usize)> = Vec::with_capacity(cap);
+    let mut unique_counts: Vec<usize> = Vec::with_capacity(cap);
+
+    for (orig_idx, text) in miss_positions {
         let u_idx = if let Some(&existing) = text_to_unique.get(text.as_str()) {
+            unique_counts[existing] += 1;
             existing
         } else {
             let next = unique_texts.len();
-            text_to_unique.insert(text.as_str(), next);
-            unique_texts.push(text.clone());
+            text_to_unique.insert(text.clone(), next);
+            unique_texts.push(text);
+            unique_counts.push(1);
             next
         };
-        miss_to_unique.push(u_idx);
+        miss_slots.push((orig_idx, u_idx));
     }
-    (unique_texts, miss_to_unique)
+    (unique_texts, miss_slots, unique_counts)
 }
 
 fn read_state<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -1431,4 +1448,77 @@ fn read_state<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 fn write_state<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicate_misses_tracks_unique_texts_slots_and_reference_counts() {
+        let input = vec![
+            (0, "alpha".to_owned()),
+            (2, "beta".to_owned()),
+            (4, "alpha".to_owned()),
+            (5, "gamma".to_owned()),
+            (7, "alpha".to_owned()),
+        ];
+
+        let (unique, slots, counts) = deduplicate_misses(input);
+        assert_eq!(
+            unique,
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            "unique texts should preserve first-seen order"
+        );
+        assert_eq!(
+            slots,
+            vec![(0, 0), (2, 1), (4, 0), (5, 2), (7, 0)],
+            "each original index should map to its unique slot"
+        );
+        assert_eq!(
+            counts,
+            vec![3, 1, 1],
+            "reference counts should allow zero-clone move on last use"
+        );
+    }
+
+    #[test]
+    fn filter_skippable_marks_noise_and_target_language_items() {
+        let req = BatchTranslateRequest {
+            items: vec![
+                "   ".to_owned(),
+                "/// 12345".to_owned(),
+                "@brief 获取物品数量".to_owned(),
+                "Reset state to empty".to_owned(),
+            ],
+            source_lang: Some("auto".to_owned()),
+            target_lang: Some("zh-CN".to_owned()),
+            skip_target_lang: SkipTargetLang::Enabled,
+            mode: TranslateMode::Standard,
+        };
+        let mut results = vec![None; req.items.len()];
+        let (unresolved, skipped_count) = filter_skippable(&req, "zh-CN", &mut results);
+
+        assert_eq!(
+            unresolved,
+            vec![3],
+            "only English prose item should remain unresolved"
+        );
+        assert_eq!(
+            skipped_count, 3,
+            "blank, numeric noise, and Chinese Doxygen comment should all be skipped"
+        );
+        assert!(
+            results[0].as_ref().is_some_and(|i| i.skipped),
+            "blank item should be marked skipped"
+        );
+        assert!(
+            results[2].as_ref().is_some_and(|i| i.skipped),
+            "target-language item should be marked skipped"
+        );
+        assert!(
+            results[3].is_none(),
+            "unresolved item slot must remain None"
+        );
+    }
 }

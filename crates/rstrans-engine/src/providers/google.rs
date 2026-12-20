@@ -394,12 +394,11 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
 
 /// Retain the most informative rate-limit/block error and longest `Retry-After` across fallbacks.
 fn merge_fallback_error(prev: EngineError, next: EngineError) -> EngineError {
-    let best_retry = match (prev.retry_after(), next.retry_after()) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let best_retry = prev
+        .retry_after()
+        .into_iter()
+        .chain(next.retry_after())
+        .max();
 
     let priority = |err: &EngineError| match err {
         EngineError::RateLimited429 { .. } => 3_u8,
@@ -434,4 +433,92 @@ pub(crate) fn percent_encoded_len(text: &str) -> usize {
             }
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_google_gtx_dj_and_clients5_responses() {
+        assert_eq!(
+            parse_google_response(r#"[[["你好","Hello",null,null,1],["世界"," world"]]]"#)
+                .expect("gtx response"),
+            "你好世界",
+            "gtx parser should concatenate all segment translations"
+        );
+        assert_eq!(
+            parse_google_dj_response(r#"{"sentences":[{"trans":"第一句"},{"trans":"第二句"}]}"#)
+                .expect("dj response"),
+            "第一句第二句",
+            "dj parser should concatenate sentence trans fields"
+        );
+        assert_eq!(
+            parse_clients5_response(r#"["直接结果"]"#).expect("clients5 explicit sl"),
+            "直接结果",
+            "clients5 flat string array should parse"
+        );
+        assert_eq!(
+            parse_clients5_response(r#"[["自动检测结果","en"]]"#).expect("clients5 auto sl"),
+            "自动检测结果",
+            "clients5 nested [text, lang] array should parse"
+        );
+
+        assert!(
+            parse_google_response("[[[null]]]").is_err(),
+            "gtx with no string segments must fail"
+        );
+        assert!(
+            parse_google_dj_response(r#"{"sentences":[{}]}"#).is_err(),
+            "dj with no trans fields must fail"
+        );
+        assert!(
+            parse_clients5_response("[123]").is_err(),
+            "clients5 with non-string entries must fail"
+        );
+    }
+
+    #[test]
+    fn merge_fallback_error_prefers_highest_severity_and_longest_retry_after() {
+        let merged = merge_fallback_error(
+            EngineError::RateLimited429 {
+                retry_after: Some(Duration::from_secs(10)),
+            },
+            EngineError::RateLimited429 {
+                retry_after: Some(Duration::from_secs(25)),
+            },
+        );
+        assert_eq!(
+            merged.retry_after(),
+            Some(Duration::from_secs(25)),
+            "should keep longest Retry-After across 429 fallbacks"
+        );
+
+        let captcha_wins =
+            merge_fallback_error(EngineError::QuotaForbidden403, EngineError::CaptchaDetected);
+        assert!(
+            matches!(captcha_wins, EngineError::CaptchaDetected),
+            "captcha should outrank 403, got {captcha_wins:?}"
+        );
+    }
+
+    #[test]
+    fn percent_encoded_len_counts_unreserved_as_1_and_encoded_bytes_as_3() {
+        assert_eq!(
+            percent_encoded_len("abc-_.~09"),
+            9,
+            "unreserved ASCII characters stay 1 byte each"
+        );
+        assert_eq!(
+            percent_encoded_len("a b"),
+            5,
+            "space encodes to %20 (3 bytes)"
+        );
+        assert_eq!(
+            percent_encoded_len("中"),
+            9,
+            "3-byte UTF-8 character encodes to 9 bytes"
+        );
+    }
 }

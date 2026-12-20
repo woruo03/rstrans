@@ -21,6 +21,7 @@ import {
   generateUniqueProviderId,
   HoverReplaceStore,
   isSupportedDocumentScheme,
+  isUnchangedTranslation,
   makeHoverLockKey,
   moveProvider,
   NdjsonLineBuffer,
@@ -688,5 +689,54 @@ describe('SecretCache', () => {
     assert.equal(calls, 3);
 
     cache.dispose();
+  });
+});
+
+describe('isUnchangedTranslation and duplicate browse-line suppression', () => {
+  it('treats whitespace-normalized identical original and translation as unchanged', () => {
+    assert.equal(
+      isUnchangedTranslation(
+        '@brief 获取物品的估计数量\n\n@param item 要查找的项目\n@return 估计计数',
+        '  @brief 获取物品的估计数量\n@param item   要查找的项目\n@return 估计计数  ',
+      ),
+      true,
+    );
+    assert.equal(
+      isUnchangedTranslation(
+        '@brief Resets the sketch to initial empty state',
+        '@brief 将草图重置为初始空白状态',
+      ),
+      false,
+    );
+    assert.equal(isUnchangedTranslation('   ', '   '), false);
+  });
+
+  it('suppresses browse-mode lines whose formatted translation duplicates the source line', () => {
+    assert.equal(
+      buildBrowseLinePresentation({
+        displayMode: 'belowLine',
+        commentLineText: '   * @brief 获取物品的估计数量',
+        nextLineText: '   *',
+        translatedText: '@brief 获取物品的估计数量',
+      }),
+      undefined,
+    );
+    assert.equal(
+      buildBrowseLinePresentation({
+        displayMode: 'belowLine',
+        commentLineText: '  /** @brief 获取物品的估计数量 */',
+        nextLineText: '  auto Count() const -> uint32_t;',
+        translatedText: '@brief 获取物品的估计数量',
+      }),
+      undefined,
+    );
+    const translated = buildBrowseLinePresentation({
+      displayMode: 'belowLine',
+      commentLineText: '   * @brief Resets the sketch',
+      nextLineText: '   *',
+      translatedText: '@brief 将草图重置',
+    });
+    assert.ok(translated !== undefined);
+    assert.equal(translated.text.trim(), '* @brief 将草图重置');
   });
 });
