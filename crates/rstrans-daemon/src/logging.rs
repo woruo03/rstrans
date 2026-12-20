@@ -30,12 +30,18 @@ impl LogSink {
     }
 
     pub(crate) fn attach(&self, tx: mpsc::Sender<String>) {
-        let mut guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(tx);
     }
 
     pub(crate) fn detach(&self) {
-        let mut guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
     }
 

@@ -1442,7 +1442,11 @@ mod tests {
         assert_eq!(cjk_hits[0].source_text, "Rust 异步编程", "matched CJK row");
 
         let mixed_hits = cache.list_history(Some("RUST"), 10).await.unwrap();
-        assert_eq!(mixed_hits.len(), 1, "uppercase query should match mixed-case CJK+ASCII row");
+        assert_eq!(
+            mixed_hits.len(),
+            1,
+            "uppercase query should match mixed-case CJK+ASCII row"
+        );
 
         let lower_hits = cache.list_history(Some("hello"), 10).await.unwrap();
         assert_eq!(lower_hits.len(), 1, "lowercase ASCII query should match");

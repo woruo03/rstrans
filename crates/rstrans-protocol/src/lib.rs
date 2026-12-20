@@ -576,7 +576,11 @@ mod tests {
         .expect("string-id request should parse");
         match str_req {
             IncomingMessage::Request(r) => {
-                assert_eq!(r.id, RequestId::String("req-1".to_owned()), "string id preserved");
+                assert_eq!(
+                    r.id,
+                    RequestId::String("req-1".to_owned()),
+                    "string id preserved"
+                );
                 assert_eq!(r.params["ok"], serde_json::json!(true), "params preserved");
             }
             IncomingMessage::Notification(_) => panic!("expected Request"),
@@ -600,7 +604,10 @@ mod tests {
     fn hover_display_mode_supports_prepend_above_and_rejects_original_only() {
         let prepend: HoverDisplayMode = serde_json::from_str(r#""prependAbove""#).unwrap();
         assert_eq!(prepend, HoverDisplayMode::PrependAbove);
-        assert_eq!(serde_json::to_string(&prepend).unwrap(), r#""prependAbove""#);
+        assert_eq!(
+            serde_json::to_string(&prepend).unwrap(),
+            r#""prependAbove""#
+        );
 
         assert!(serde_json::from_str::<HoverDisplayMode>(r#""originalOnly""#).is_err());
     }

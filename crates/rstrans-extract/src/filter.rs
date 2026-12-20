@@ -762,7 +762,11 @@ mod tests {
             "Rust raw string preserves existing hash count when no collision exists"
         );
         assert_eq!(
-            format_string_replacement_for_language("\"\"\"hello\"\"\"", "包含 \"\"\" 三引号", "python"),
+            format_string_replacement_for_language(
+                "\"\"\"hello\"\"\"",
+                "包含 \"\"\" 三引号",
+                "python"
+            ),
             "\"\"\"包含 \\\"\\\"\\\" 三引号\"\"\"",
             "Python triple double-quoted string escapes embedded delimiter"
         );

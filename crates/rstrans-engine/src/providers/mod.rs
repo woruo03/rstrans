@@ -123,9 +123,8 @@ fn build_http_client_inner(
         .timeout(total_timeout);
 
     if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        let reqwest_proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
-            EngineError::Config(format!("invalid proxy URL: {err}"))
-        })?;
+        let reqwest_proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|err| EngineError::Config(format!("invalid proxy URL: {err}")))?;
         builder = builder.proxy(reqwest_proxy);
     } else if matches!(policy, ProxyPolicy::BypassForLocalhost) {
         builder = builder.no_proxy();
