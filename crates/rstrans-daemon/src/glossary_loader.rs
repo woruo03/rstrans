@@ -178,14 +178,24 @@ mod tests {
         .expect("write root glossary");
 
         let mut base = GlossaryConfig::default();
-        base.terms.insert("daemon".to_owned(), "用户覆盖".to_owned());
+        base.terms
+            .insert("daemon".to_owned(), "用户覆盖".to_owned());
 
         let roots = vec![temp_dir.to_string_lossy().into_owned()];
         let merged = merge_workspace_glossaries(&base, &roots);
 
-        assert_eq!(merged.terms.get("daemon").map(String::as_str), Some("用户覆盖"));
-        assert_eq!(merged.terms.get("shared").map(String::as_str), Some("vscode版"));
-        assert_eq!(merged.terms.get("rootOnly").map(String::as_str), Some("根目录"));
+        assert_eq!(
+            merged.terms.get("daemon").map(String::as_str),
+            Some("用户覆盖")
+        );
+        assert_eq!(
+            merged.terms.get("shared").map(String::as_str),
+            Some("vscode版")
+        );
+        assert_eq!(
+            merged.terms.get("rootOnly").map(String::as_str),
+            Some("根目录")
+        );
         assert!(merged.do_not_translate.iter().any(|t| t == "RsTrans"));
         assert!(merged.do_not_translate.iter().any(|t| t == "RootTerm"));
 
@@ -211,7 +221,10 @@ mod tests {
         let roots = vec![temp_dir.to_string_lossy().into_owned()];
         let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
 
-        assert_eq!(merged.terms.get("rpc").map(String::as_str), Some("远程调用"));
+        assert_eq!(
+            merged.terms.get("rpc").map(String::as_str),
+            Some("远程调用")
+        );
         assert!(merged.do_not_translate.iter().any(|t| t == "FallbackTerm"));
 
         let _ = fs::remove_dir_all(&temp_dir);
