@@ -180,8 +180,6 @@ fn build_request_body(
 }
 
 fn is_reasoning_model(model: &str) -> bool {
-    let trimmed = model.trim();
-    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
     const EXACT: [&str; 7] = [
         "o1",
         "o3",
@@ -191,10 +189,13 @@ fn is_reasoning_model(model: &str) -> bool {
         "deepseek-r1",
         "qwq",
     ];
+    const PREFIXES: [&str; 6] = ["o1-", "o3-", "o4-", "gpt-5-", "deepseek-r1-", "qwq-"];
+
+    let trimmed = model.trim();
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
     if EXACT.iter().any(|name| bare.eq_ignore_ascii_case(name)) {
         return true;
     }
-    const PREFIXES: [&str; 6] = ["o1-", "o3-", "o4-", "gpt-5-", "deepseek-r1-", "qwq-"];
     PREFIXES.iter().any(|prefix| {
         bare.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))

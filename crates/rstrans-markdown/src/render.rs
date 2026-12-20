@@ -692,14 +692,14 @@ fn push_rendered_text<'a, 'b>(
                 if !leading.is_empty() {
                     out.push_str(&encode_text(leading));
                 }
-                out.push_str(&encode_text(&replaced));
+                out.push_str(&encode_text(replaced));
                 if !trailing.is_empty() {
                     out.push_str(&encode_text(trailing));
                 }
             }
             EscapeTarget::Plain => {
                 out.push_str(leading);
-                out.push_str(&replaced);
+                out.push_str(replaced);
                 out.push_str(trailing);
             }
         }

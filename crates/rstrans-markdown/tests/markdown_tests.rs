@@ -1,6 +1,7 @@
 //! Integration tests for `rstrans-markdown`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use rstrans_markdown::{
     BlockKind, build_render_response, collect_translatable_items, diff_blocks, parse_markdown,
@@ -807,7 +808,7 @@ fn auto_numbered_ordered_list_preserves_sequential_start_numbers() {
 fn unclosed_brackets_across_paragraphs_stop_at_blank_lines() {
     let mut doc = String::new();
     for i in 0..400 {
-        doc.push_str(&format!("[unclosed paragraph {i} with \\ escaped text\n\n"));
+        let _ = write!(doc, "[unclosed paragraph {i} with \\ escaped text\n\n");
     }
     doc.push_str("Valid [link][ref].\n\n[ref]: https://example.com\n");
 
