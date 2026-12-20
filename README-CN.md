@@ -2,30 +2,30 @@
 
 [English](./README.md) | **简体中文**
 
-VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）提供服务，与扩展之间通过 NDJSON JSON-RPC 2.0 通信。
+RsTrans 是一个 VS Code 代码翻译扩展。后端是 Rust 守护进程（`rstrans-daemon`），通过 NDJSON JSON-RPC 2.0 与扩展通信。
 
 ## 架构
 
 - **`crates/rstrans-protocol`**：共享的 JSON-RPC 2.0 报文定义、方法常量、运行时配置 Schema、错误码和 DTO。
-- **`crates/rstrans-cache`**：两层翻译缓存（L1 内存 LRU + L2 WAL 模式 SQLite），支持翻译记录持久化。
-- **`crates/rstrans-engine`**：内置 4 种翻译引擎（`google`、`bing`、`openaiCompatible`、`google2`），包含 6 层防 429 限流保护、术语表与占位符保护、本地语言检测和英文变量名生成。
-- **`crates/rstrans-extract`**：文档同步与内容提取层，包含线程安全的 `DocStore` 和 UTF-16 `LineIndex`；内置 10 种 tree-sitter 语法解析（Rust、TypeScript、TSX、JavaScript、Python、Go、C、C++、Java、Bash），以及覆盖 35+ 语言的引号感知回退词法分析器，同时处理相邻行注释合并、无损写回格式化、CJK 换行和 LSP 悬停 Markdown 清理。
-- **`crates/rstrans-markdown`**：基于 `pulldown-cmark` 的增量块解析器，跳过公式、代码和原生 HTML，按块哈希做增量 diff 并离线渲染 HTML。
-- **`crates/rstrans-daemon`**：基于 Tokio 的异步守护进程，通过 stdin/stdout 收发 NDJSON JSON-RPC 2.0 消息，日志输出到 `stderr` 并通过 `rstrans/log` 通知前端。
+- **`crates/rstrans-cache`**：两层翻译缓存（L1 内存 LRU + L2 WAL 模式 SQLite），并持久化保存翻译记录。
+- **`crates/rstrans-engine`**：内置 4 种翻译引擎（`google`、`bing`、`openaiCompatible`、`google2`），并负责 6 层防 429 限流、术语表与占位符保护、本地语言检测和英文变量名生成。
+- **`crates/rstrans-extract`**：文档同步与内容提取层，核心是线程安全的 `DocStore` 和 UTF-16 `LineIndex`。内置 10 种 tree-sitter 语法（Rust、TypeScript、TSX、JavaScript、Python、Go、C、C++、Java、Bash），另有引号感知的回退词法分析器，覆盖另外 35+ 种语言。这一层还负责相邻行注释合并、无损写回格式化、CJK 换行和 LSP 悬停 Markdown 清理。
+- **`crates/rstrans-markdown`**：基于 `pulldown-cmark` 的增量块解析器，跳过代码块、公式和原生 HTML，按块哈希做增量 diff，并离线渲染 HTML。
+- **`crates/rstrans-daemon`**：基于 Tokio 的异步守护进程，通过 stdin/stdout 收发 NDJSON JSON-RPC 2.0 消息。日志写入 `stderr`，同时以 `rstrans/log` 通知转发给扩展。
 - **`extension/`**：TypeScript 扩展层，负责悬停翻译、全局注释下行对照、编辑辅助、Markdown 双语预览、原生双 TreeView 侧边栏（`翻译引擎`与`快捷设置`）、中英双语界面（`rstrans.uiLanguage` 与 `package.nls`）以及 5 组 VS Code 设置项。
 
 ## 核心功能
 
-- **悬停翻译（`Alt+Shift+H`）**：默认关闭，按需开启。可翻译选中文本、代码注释、非平凡字符串字面量，以及 LSP 文档说明和报错诊断。支持 `replace`（仅译文）、`appendBelow`（原文 + 下方译文）和 `prependAbove`（原文 + 上方译文）三种排版；LSP 与诊断译文固定追加在原文下方。
-- **全局注释对照（`Alt+Shift+Z`）**：开关（`rstrans.browse.enabled`）全局持久化，切换或新打开支持的文件时自动生效。按当前视口懒加载翻译并适配 CJK 换行，保留 `//`、`*`、`/**` 等原注释前缀，并支持在 `rstrans.browse.displayMode`（或侧边栏「快捷设置」）中一键切换三种显示模式：`belowLine`（正下方 CodeLens + 缩进补齐，默认）、`belowLineRaw`（正下方纯原生 CodeLens，不补空格）、`inlineEnd`（行尾内联 Decoration，跟随缩进与横向滚动）。
-- **原生侧边栏管理**：左侧活动栏提供两个原生 TreeView 折叠面板：
-  - **翻译引擎**：连接守护进程后自动对已启用且密钥就绪的引擎做一次静默连通性检测，直接展示延迟、冷却或报错状态；禁用项与缺密钥项会直接标明，不发无效请求。悬停行内按钮可配置密钥、删除、启停和调整优先级，展开节点可直接修改模型和端点 / Base URL；当所有已启用引擎都不可用时自动在视图上显示角标。
-  - **快捷设置**：按「核心开关」「悬停范围（默认折叠）」「语言与偏好」三组收纳常用选项。开关项点整行即切，悬停显示模式、Markdown 预览模式和界面语言点一次直接切到下一项；标题栏提供打开设置、清空缓存、重启守护进程和查看日志按钮。
-- **中英双语界面**：清单和设置说明通过 `package.nls.json` / `package.nls.zh-cn.json` 跟随 VS Code 语言，运行期可在侧边栏或 `rstrans.uiLanguage` 中在 `auto`、`zh-CN`、`en` 之间切换。
-- **编辑辅助（`Alt+Shift+T` / `Alt+Shift+N`）**：支持 `target <-> secondary` 双向原位翻译替换，保留原有注释前缀和缩进；选中文本可直接生成英文变量名（`camelCase`、`PascalCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`）。
-- **增量 Markdown 预览**：支持双语对照与仅译文切换，只重新翻译变更过的文本块；代码块、LaTeX 公式和原生 HTML 保持不变。
-- **项目术语表**：默认读取工作区 `.vscode/.rstrans-glossary.json`（同时兼容根目录 `.rstrans-glossary.json`，同名条目优先级为 `settings.json` > `.vscode/.rstrans-glossary.json` > 根目录），自动合并其中的 `doNotTranslate` 和 `terms`，修改保存后自动同步。
-- **6 层防 429 保护**：依次经过噪声与目标语言本地跳过、Cache-Before-Circuit、单飞去重、每引擎并发舱壁与可取消令牌桶、带单探针 `HalfOpen` 和抖动指数退避的三态熔断器（`Closed` / `Open` / `HalfOpen`），以及按引擎列表顺序自动降级。
+- **悬停翻译（`Alt+Shift+H`）**：默认关闭，需要时再开启。可翻译选中文本、代码注释、非平凡字符串字面量，以及 LSP 文档说明和报错诊断。排版有 `replace`（仅译文）、`appendBelow`（原文 + 下方译文）和 `prependAbove`（原文 + 上方译文）三种；LSP 与诊断的译文始终显示在原文下方。
+- **全局注释对照（`Alt+Shift+Z`）**：开关状态（`rstrans.browse.enabled`）全局保存，切换到或新打开支持的文件时自动生效。按当前视口懒加载翻译，适配 CJK 换行，并保留 `//`、`*`、`/**` 等原注释前缀。显示模式有三种，可在 `rstrans.browse.displayMode` 或侧边栏「快捷设置」中切换：`belowLine`（正下方原生 CodeLens，补齐缩进，默认）、`belowLineRaw`（正下方纯原生 CodeLens，不补齐缩进）、`inlineEnd`（行尾内联 Decoration，跟随代码缩进与横向滚动）。
+- **原生侧边栏管理**：左侧活动栏提供两个可折叠的原生 TreeView 面板：
+  - **翻译引擎**：连接守护进程后，对已启用且密钥就绪的引擎静默检测一次连通性，并显示延迟、冷却或报错状态；已禁用或缺少密钥的引擎只做标注，不发送请求。悬停时出现的行内按钮用于配置密钥、删除、启停和调整优先级，展开节点可修改模型和端点 / Base URL。所有已启用引擎都不可用时，视图上会显示角标。
+  - **快捷设置**：常用选项分为「核心开关」「悬停范围（默认折叠）」「语言与偏好」三组。点击开关项所在行即可切换；悬停显示模式、Markdown 预览模式和界面语言每点一次切到下一个值。标题栏有打开设置、清空缓存、重启守护进程和查看日志按钮。
+- **中英双语界面**：扩展清单和设置说明通过 `package.nls.json` / `package.nls.zh-cn.json` 跟随 VS Code 的显示语言；运行时的界面文字可在侧边栏或 `rstrans.uiLanguage` 中切换为 `auto`、`zh-CN` 或 `en`。
+- **编辑辅助（`Alt+Shift+T` / `Alt+Shift+N`）**：在 `target <-> secondary` 之间双向原位翻译并替换，保留原有注释前缀和缩进；也可以根据选中文本生成英文变量名（`camelCase`、`PascalCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`）。
+- **增量 Markdown 预览**：可在双语对照和仅译文之间切换，只重新翻译改动过的文本块；代码块、LaTeX 公式和原生 HTML 保持不变。
+- **项目术语表**：默认读取工作区的 `.vscode/.rstrans-glossary.json`，也兼容根目录下的 `.rstrans-glossary.json`；同名条目的优先级为 `settings.json` > `.vscode/.rstrans-glossary.json` > 根目录。文件中的 `doNotTranslate` 和 `terms` 会被合并，保存后自动重新加载。
+- **6 层防 429 保护**：请求依次经过：本地跳过噪声和已是目标语言的文本、Cache-Before-Circuit、单飞去重、按引擎隔离的并发舱壁与可取消令牌桶、三态熔断器（`Closed` / `Open` / `HalfOpen`，`HalfOpen` 阶段同一时间只放行一个探针请求，配合抖动指数退避），最后按引擎列表顺序在已启用的引擎之间自动降级。
 
 ## 支持翻译注释的语言与文件类型
 
@@ -66,7 +66,7 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
 
 ## 配置（`settings.json`）
 
-翻译引擎通过 `rstrans.providers` 的有序数组配置，默认只启用免密钥的 `google`。使用 `google2`、`deepseek` 或其他 OpenAI 兼容接口时，可在侧边栏「翻译引擎」中写入密钥（加密保存在 VS Code `SecretStorage`），或通过 `apiKeyEnv` 指定环境变量；明文密钥不会写入 `settings.json`：
+翻译引擎在 `rstrans.providers` 有序数组中配置，默认只启用免费且无需密钥的 `google`。使用 `google2`、`deepseek` 或其他 OpenAI 兼容接口时，可以在侧边栏「翻译引擎」视图中填写密钥（加密保存在 VS Code `SecretStorage` 中），也可以用 `apiKeyEnv` 指定环境变量。明文密钥不会写入 `settings.json`。配置示例：
 
 ```json
 {
@@ -93,7 +93,7 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
 }
 ```
 
-可选的工作区术语表文件（默认 `.vscode/.rstrans-glossary.json`，也兼容工作区根目录 `.rstrans-glossary.json`）：
+工作区术语表文件是可选的，默认路径为 `.vscode/.rstrans-glossary.json`，也兼容工作区根目录下的 `.rstrans-glossary.json`：
 
 ```json
 {
@@ -106,7 +106,7 @@ VS Code 代码翻译扩展。后端由 Rust 守护进程（`rstrans-daemon`）�
 
 ## 注意事项
 
-- **下行对照字体、字号与缩进对齐**：全局注释下行对照使用 VS Code 原生 CodeLens 渲染。VS Code 默认将 CodeLens 字体设为空（回退为 UI 无衬线比例字体）且字号设为 `0`（编辑器字号的 90%），这会导致译文字号偏小，且在空行或 `}` 上方补齐缩进时宽度与代码区不完全一致。建议在 VS Code 的 `settings.json` 中将其设为与代码编辑器一致：
+- **下行对照字体、字号与缩进对齐**：全局注释下行对照用 VS Code 原生 CodeLens 渲染。VS Code 默认将 `editor.codeLensFontFamily` 留空（回退为界面的无衬线比例字体），并将 `editor.codeLensFontSize` 设为 `0`（即 `editor.fontSize` 的 90%）。因此译文字号偏小，在空行或 `}` 上方补齐缩进时，宽度也与代码区不完全一致。建议在 VS Code 的 `settings.json` 中把这两项设成与代码编辑器一致：
 
 ```jsonc
 {
