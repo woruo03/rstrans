@@ -2,7 +2,7 @@
   "name": "rstrans",
   "displayName": "RsTrans",
   "description": "%extension.description%",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "woruo03",
   "license": "Apache-2.0",
   "repository": {
