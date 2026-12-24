@@ -202,36 +202,53 @@ impl GoogleProvider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
+        if text.is_empty() {
+            return Ok(String::new());
+        }
         let src = if source_lang.trim().is_empty() {
             "auto"
         } else {
             source_lang.trim()
         };
 
-        let mut best_err = match self.translate_via_gtx(text, src, target_lang, cancel).await {
-            Ok(translated) => return Ok(translated),
-            Err(
-                err @ (EngineError::CaptchaDetected
-                | EngineError::RateLimited429 { .. }
-                | EngineError::QuotaForbidden403),
-            ) => err,
-            Err(err) => return Err(err),
-        };
-
-        if self.at_fallback == AtFallback::Enabled {
-            tracing::debug!(
-                provider = %self.id,
-                error = %best_err,
-                "google gtx blocked; trying client=at POST fallback"
-            );
-            match self.translate_via_at(text, src, target_lang, cancel).await {
-                Ok(translated) => return Ok(translated),
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Err(at_err) => {
-                    best_err = merge_fallback_error(best_err, at_err);
+        let best_err =
+            if self.at_fallback == AtFallback::Enabled && percent_encoded_len(text) > 1800 {
+                tracing::debug!(
+                    provider = %self.id,
+                    "google input exceeds GET length threshold; sending via client=at POST"
+                );
+                match self.translate_via_at(text, src, target_lang, cancel).await {
+                    Ok(translated) => return Ok(translated),
+                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                    Err(at_err) => at_err,
                 }
-            }
-        }
+            } else {
+                match self.translate_via_gtx(text, src, target_lang, cancel).await {
+                    Ok(translated) => return Ok(translated),
+                    Err(
+                        err @ (EngineError::CaptchaDetected
+                        | EngineError::RateLimited429 { .. }
+                        | EngineError::QuotaForbidden403
+                        | EngineError::HttpStatus { status: 414, .. }),
+                    ) => {
+                        if self.at_fallback == AtFallback::Enabled {
+                            tracing::debug!(
+                                provider = %self.id,
+                                error = %err,
+                                "google gtx blocked or URI too long; trying client=at POST fallback"
+                            );
+                            match self.translate_via_at(text, src, target_lang, cancel).await {
+                                Ok(translated) => return Ok(translated),
+                                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                                Err(at_err) => merge_fallback_error(err, at_err),
+                            }
+                        } else {
+                            err
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
 
         if let Some(fallback_url) = self.fallback_endpoint.as_deref() {
             tracing::debug!(
@@ -325,7 +342,7 @@ fn parse_google_response(body: &str) -> Result<String, EngineError> {
             out.push_str(piece);
         }
     }
-    if !segments.is_empty() && out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google response contained no translatable string segments".to_owned(),
         ));
@@ -352,7 +369,7 @@ fn parse_google_dj_response(body: &str) -> Result<String, EngineError> {
             out.push_str(trans);
         }
     }
-    if !sentences.is_empty() && out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google dj response contained no translated sentences".to_owned(),
         ));
@@ -384,7 +401,7 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
             out.push_str(s);
         }
     }
-    if !entries.is_empty() && out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google clients5 response contained no translated text".to_owned(),
         ));

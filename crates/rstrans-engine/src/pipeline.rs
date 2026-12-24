@@ -167,11 +167,35 @@ struct EngineState {
 }
 
 #[derive(Debug)]
+enum MissOutcome {
+    Complete(Vec<(String, String)>),
+    RateLimited {
+        next_retry_after_secs: u64,
+        partial: Vec<Option<(String, String)>>,
+    },
+}
+
+impl Clone for MissOutcome {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Complete(v) => Self::Complete(v.clone()),
+            Self::RateLimited {
+                next_retry_after_secs,
+                partial,
+            } => Self::RateLimited {
+                next_retry_after_secs: *next_retry_after_secs,
+                partial: partial.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
 struct EngineInner {
     state: RwLock<EngineState>,
     store: Arc<dyn TranslationStore>,
     clock: Arc<dyn Clock>,
-    dedup: SingleFlight<Vec<(String, String)>>,
+    dedup: SingleFlight<MissOutcome>,
     status_tx: broadcast::Sender<StatusNotification>,
 }
 
@@ -337,12 +361,17 @@ impl TranslationEngine {
                 state.config.languages.source.clone(),
             )
         };
+        let effective_source = if crate::lang::base_lang(&source_lang) == "en" {
+            "auto".to_owned()
+        } else {
+            source_lang
+        };
 
         let mut res = self
             .translate_batch(
                 BatchTranslateRequest {
                     items: vec![text.to_owned()],
-                    source_lang: Some(source_lang),
+                    source_lang: Some(effective_source),
                     target_lang: Some("en".to_owned()),
                     skip_target_lang: SkipTargetLang::Disabled,
                     mode: TranslateMode::VarName,
@@ -431,52 +460,41 @@ impl TranslationEngine {
         };
 
         // Layer 3-6: Single-flight (for single unique miss) or chunked ordered failover.
-        let translated_unique = match self
+        match self
             .translate_misses(&enabled_slots, &unique_texts, &ctx, &cancel)
-            .await
+            .await?
         {
-            Ok(items) => items,
-            Err(EngineError::AllProvidersRateLimited {
+            MissOutcome::Complete(items) => {
+                let network_translated = miss_slots.len();
+                let mut slots: Vec<Option<(String, String)>> =
+                    items.into_iter().map(Some).collect();
+                scatter_miss_items(miss_slots, &mut unique_remaining, &mut slots, &mut results);
+                Ok(complete_batch_outcome(
+                    results,
+                    &req.items,
+                    cache_hits,
+                    network_translated,
+                    skipped_count,
+                ))
+            }
+            MissOutcome::RateLimited {
                 next_retry_after_secs,
-            }) => {
-                return Ok(PartialBatchOutcome::RateLimited {
+                mut partial,
+            } => {
+                scatter_miss_items(
+                    miss_slots,
+                    &mut unique_remaining,
+                    &mut partial,
+                    &mut results,
+                );
+                Ok(PartialBatchOutcome::RateLimited {
                     next_retry_after_secs,
                     items: results,
                     cache_hits,
                     skipped_count,
-                });
-            }
-            Err(err) => return Err(err),
-        };
-
-        let network_translated = miss_slots.len();
-        let mut translated_slots: Vec<Option<(String, String)>> =
-            translated_unique.into_iter().map(Some).collect();
-        for (idx, u_idx) in miss_slots {
-            let rem = &mut unique_remaining[u_idx];
-            *rem = rem.saturating_sub(1);
-            let pair = if *rem == 0 {
-                translated_slots[u_idx].take()
-            } else {
-                translated_slots[u_idx].clone()
-            };
-            if let Some((text, provider_id)) = pair {
-                results[idx] = Some(BatchTranslateItem {
-                    text,
-                    provider_id,
-                    from_cache: false,
-                    skipped: false,
-                });
+                })
             }
         }
-
-        Ok(complete_batch_outcome(
-            results,
-            &req.items,
-            cache_hits,
-            network_translated,
-            skipped_count,
-        ))
     }
 
     fn snapshot_batch_params(
@@ -524,7 +542,7 @@ impl TranslationEngine {
         unique_texts: &[String],
         ctx: &DispatchContext<'_>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<(String, String)>, EngineError> {
+    ) -> Result<MissOutcome, EngineError> {
         let flight_key = make_flight_key(
             enabled_slots,
             unique_texts,
@@ -551,17 +569,19 @@ impl TranslationEngine {
                 };
                 // `try_provider_chunks` persists each succeeded chunk immediately,
                 // even if all waiters cancel right after the upstream response arrives.
-                let out = engine
+                let outcome = engine
                     .translate_via_providers(&slots, &texts_owned, &owned_ctx, &upstream_cancel)
                     .await?;
-                if out.len() != texts_owned.len() {
+                if let MissOutcome::Complete(ref out) = outcome
+                    && out.len() != texts_owned.len()
+                {
                     return Err(EngineError::InvalidResponse(format!(
                         "provider returned {} items for {} unique texts",
                         out.len(),
                         texts_owned.len()
                     )));
                 }
-                Ok(out)
+                Ok(outcome)
             })
             .await
     }
@@ -673,10 +693,11 @@ impl TranslationEngine {
         texts: &[String],
         ctx: &DispatchContext<'_>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<(String, String)>, EngineError> {
+    ) -> Result<MissOutcome, EngineError> {
         let mut min_retry_after: Option<u64> = None;
         let mut saw_rate_limit_or_open = false;
         let mut saw_non_rate_limit_err: Option<EngineError> = None;
+        let mut resolved: Vec<Option<(String, String)>> = vec![None; texts.len()];
 
         for slot in enabled_slots {
             if cancel.is_cancelled() {
@@ -684,24 +705,24 @@ impl TranslationEngine {
             }
 
             let Some(provider) = slot.provider.as_ref() else {
-                let err = EngineError::Config(
-                    slot.init_error
-                        .clone()
-                        .unwrap_or_else(|| format!("provider {:?} unavailable", slot.id)),
-                );
-                saw_non_rate_limit_err = Some(err);
+                if saw_non_rate_limit_err.is_none() {
+                    let err = EngineError::Config(
+                        slot.init_error
+                            .clone()
+                            .unwrap_or_else(|| format!("provider {:?} unavailable", slot.id)),
+                    );
+                    saw_non_rate_limit_err = Some(err);
+                }
                 continue;
             };
 
             match self
-                .try_provider_chunks(slot, provider.as_ref(), texts, ctx, cancel)
+                .try_provider_chunks(slot, provider.as_ref(), texts, ctx, cancel, &mut resolved)
                 .await
             {
-                Ok(items) => {
-                    return Ok(items
-                        .into_iter()
-                        .map(|text| (text, slot.id.to_string()))
-                        .collect());
+                Ok(()) => {
+                    let items: Vec<(String, String)> = resolved.into_iter().flatten().collect();
+                    return Ok(MissOutcome::Complete(items));
                 }
                 Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(err) => {
@@ -730,8 +751,9 @@ impl TranslationEngine {
         }
 
         if saw_rate_limit_or_open && saw_non_rate_limit_err.is_none() {
-            return Err(EngineError::AllProvidersRateLimited {
+            return Ok(MissOutcome::RateLimited {
                 next_retry_after_secs: min_retry_after.unwrap_or(DEFAULT_COOLDOWN_FALLBACK_SECS),
+                partial: resolved,
             });
         }
         Err(saw_non_rate_limit_err.unwrap_or(EngineError::NoProvidersConfigured))
@@ -744,27 +766,39 @@ impl TranslationEngine {
         texts: &[String],
         ctx: &DispatchContext<'_>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>, EngineError> {
+        resolved: &mut [Option<(String, String)>],
+    ) -> Result<(), EngineError> {
+        let pending_indices: Vec<usize> = resolved
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot_val)| slot_val.is_none().then_some(idx))
+            .collect();
+        if pending_indices.is_empty() {
+            return Ok(());
+        }
+
         let style = provider.protection_style();
         let protected_all: Vec<ProtectedText> = texts
             .iter()
             .map(|text| protect(text, style, ctx.glossary))
             .collect();
-        let costs: Vec<usize> = protected_all
+        let costs: Vec<usize> = pending_indices
             .iter()
-            .map(|p| provider.batch_item_cost(&p.masked))
+            .map(|&idx| provider.batch_item_cost(&protected_all[idx].masked))
             .collect();
-        let chunks = chunk_indices(&costs, &slot.batch);
+        let relative_chunks = chunk_indices(&costs, &slot.batch);
 
-        let mut all_restored = Vec::with_capacity(texts.len());
-        for chunk in chunks {
+        for rel_chunk in relative_chunks {
+            let chunk: Vec<usize> = rel_chunk.into_iter().map(|i| pending_indices[i]).collect();
             let chunk_restored = self
                 .execute_and_cache_chunk(slot, provider, &chunk, texts, &protected_all, ctx, cancel)
                 .await?;
-            all_restored.extend(chunk_restored);
+            for (idx, translated) in chunk.into_iter().zip(chunk_restored) {
+                resolved[idx] = Some((translated, slot.id.to_string()));
+            }
         }
 
-        Ok(all_restored)
+        Ok(())
     }
 
     #[expect(
@@ -1130,7 +1164,11 @@ fn build_slots(
                     .as_ref()
                     .map_or_else(BatchConfig::default, |p| p.default_batch())
             });
-            if prov_cfg.r#type == ProviderType::Google {
+            let default_max_items = prev_slot
+                .provider
+                .as_ref()
+                .map(|p| p.default_batch().max_items);
+            if prov_cfg.r#type == ProviderType::Google || default_max_items == Some(1) {
                 batch.max_items = 1;
             }
             let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_else(|| {
@@ -1198,8 +1236,8 @@ fn build_provider_runtime(
                 .batch
                 .clone()
                 .unwrap_or_else(|| provider.default_batch());
-            if prov_cfg.r#type == ProviderType::Google {
-                // Enforce one GET item per rate-limit token and circuit permit.
+            if prov_cfg.r#type == ProviderType::Google || provider.default_batch().max_items == 1 {
+                // Enforce one item per rate-limit token and circuit permit for single-item backends.
                 batch.max_items = 1;
             }
             let rl_cfg = prov_cfg
@@ -1413,6 +1451,31 @@ fn filter_skippable(
     }
 
     (unresolved, skipped_count)
+}
+
+fn scatter_miss_items(
+    miss_slots: Vec<(usize, usize)>,
+    unique_remaining: &mut [usize],
+    translated_slots: &mut [Option<(String, String)>],
+    results: &mut [Option<BatchTranslateItem>],
+) {
+    for (idx, u_idx) in miss_slots {
+        let rem = &mut unique_remaining[u_idx];
+        *rem = rem.saturating_sub(1);
+        let pair = if *rem == 0 {
+            translated_slots[u_idx].take()
+        } else {
+            translated_slots[u_idx].clone()
+        };
+        if let Some((text, provider_id)) = pair {
+            results[idx] = Some(BatchTranslateItem {
+                text,
+                provider_id,
+                from_cache: false,
+                skipped: false,
+            });
+        }
+    }
 }
 
 fn deduplicate_misses(

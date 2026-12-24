@@ -104,7 +104,7 @@ pub fn reflow_translation_for_viewport(
         let orig_max_content = content_metas
             .iter()
             .copied()
-            .filter_map(original_line_content_width)
+            .map(original_line_content_width)
             .max()
             .unwrap_or(0);
 
@@ -123,27 +123,15 @@ pub fn reflow_translation_for_viewport(
             .first()
             .copied()
             .or_else(|| block.original_lines.first())
-            .and_then(original_line_content_width)
-            .unwrap_or(0);
+            .map_or(0, original_line_content_width);
         max_line_width.max(orig_content).max(1)
     };
 
     reflow_translation(block, translated, chosen_width)
 }
 
-fn original_line_content_width(meta: &crate::merge::CommentLineMeta) -> Option<usize> {
-    let span = meta
-        .range
-        .end
-        .character
-        .saturating_sub(meta.range.start.character);
-    let span_usize = usize::try_from(span).ok()?;
-    let prefix_w = if meta.prefix.is_empty() {
-        0
-    } else {
-        meta.prefix.width() + 1
-    };
-    Some(span_usize.saturating_sub(prefix_w))
+fn original_line_content_width(meta: &crate::merge::CommentLineMeta) -> usize {
+    meta.display_width
 }
 
 fn visual_indent_width(indent: &str) -> usize {
@@ -193,7 +181,7 @@ fn is_cluster_extender(ch: char) -> bool {
         | '\u{FE00}'..='\u{FE0F}' // Variation Selectors
         | '\u{E0100}'..='\u{E01EF}' // Variation Selectors Supplement
         | '\u{1F3FB}'..='\u{1F3FF}' // Emoji skin-tone modifiers
-    ) || ch.width().unwrap_or(0) == 0
+    ) || (ch.width() == Some(0) && !ch.is_whitespace() && !ch.is_control())
 }
 
 fn next_cluster_end(text: &str, start: usize, first_ch: char) -> usize {
@@ -202,6 +190,9 @@ fn next_cluster_end(text: &str, start: usize, first_ch: char) -> usize {
     let mut expect_zwj_base = first_ch == '\u{200D}';
     for (rel, ch) in text[base_end..].char_indices() {
         if expect_zwj_base {
+            if ch.is_whitespace() || ch.is_control() {
+                break;
+            }
             end = base_end + rel + ch.len_utf8();
             expect_zwj_base = ch == '\u{200D}';
             continue;
@@ -434,6 +425,7 @@ mod tests {
                         character: 20,
                     },
                 },
+                display_width: 17,
                 role: CommentLineRole::Content,
             })
             .collect();
@@ -785,6 +777,24 @@ mod tests {
         assert!(
             (1..=2).contains(&rendered.len()),
             "rendered lines should fit within 1..=2"
+        );
+    }
+
+    #[test]
+    fn zwj_does_not_glue_whitespace_or_control_chars_and_cjk_display_width_used() {
+        let s = "a\u{200D}\nb";
+        let end = next_cluster_end(s, 0, 'a');
+        assert_eq!(
+            &s[..end],
+            "a\u{200D}",
+            "ZWJ must not swallow following newline"
+        );
+        let c = "a\u{200D} b";
+        let end_sp = next_cluster_end(c, 0, 'a');
+        assert_eq!(
+            &c[..end_sp],
+            "a\u{200D}",
+            "ZWJ must not swallow following space"
         );
     }
 }

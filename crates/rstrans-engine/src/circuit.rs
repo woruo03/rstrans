@@ -139,7 +139,7 @@ impl CircuitInner {
             let jittered = (base_f64 * unit.mul_add(jitter_ratio, 1.0)).round();
             let max_f64 = u64_to_f64_lossy(max_secs);
             let clamped = jittered.clamp(1.0, max_f64);
-            Duration::from_secs_f64(clamped)
+            Duration::try_from_secs_f64(clamped).unwrap_or_else(|_| Duration::from_secs(max_secs))
         } else {
             Duration::from_secs(exp_secs.max(1))
         };
@@ -154,8 +154,10 @@ impl CircuitInner {
 
     fn apply_success(&mut self) -> Transition {
         let prev = self.state.kind();
-        self.epoch = self.epoch.wrapping_add(1);
-        self.probe_token = self.probe_token.wrapping_add(1);
+        if prev != CircuitBreakerStateKind::Closed {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.probe_token = self.probe_token.wrapping_add(1);
+        }
         self.state = CircuitState::Closed {
             consecutive_failures: 0,
         };
@@ -512,6 +514,7 @@ impl CircuitBreaker {
     /// was cleared so callers emit a single fresh status snapshot.
     pub fn reset(&self) -> Transition {
         let mut inner = lock_circuit(&self.inner);
+        let prev = inner.state.kind();
         let had_metadata = inner.last_error.is_some()
             || matches!(
                 inner.state,
@@ -520,6 +523,10 @@ impl CircuitBreaker {
                 } if consecutive_failures > 0
             );
         let transition = inner.apply_success();
+        if prev == CircuitBreakerStateKind::Closed {
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.probe_token = inner.probe_token.wrapping_add(1);
+        }
         if transition == Transition::Unchanged && had_metadata {
             Transition::Changed(CircuitBreakerStateKind::Closed)
         } else {
@@ -645,6 +652,9 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
 
     let day = day_str.parse::<u32>().ok()?;
     let month = parse_month_abbrev(month_str)?;
+    if !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let raw_year = year_str.parse::<i64>().ok()?;
     let year = if year_str.len() == 2 {
         if raw_year < 70 {
@@ -655,6 +665,9 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
     } else {
         raw_year
     };
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
 
     let mut t = time_str.split(':');
     let hour = t.next()?.parse::<u64>().ok()?;
@@ -673,7 +686,7 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
     let total_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + minute * 60 + second)?;
-    Some(UNIX_EPOCH + Duration::from_secs(total_secs))
+    UNIX_EPOCH.checked_add(Duration::from_secs(total_secs))
 }
 
 fn parse_month_abbrev(s: &str) -> Option<u32> {
@@ -745,4 +758,78 @@ fn random_unit_signed() -> f64 {
     let raw: u32 = rand::random();
     let normalized = f64::from(raw) / f64::from(u32::MAX);
     normalized.mul_add(2.0, -1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_success_does_not_drop_concurrent_failure_and_reset_does() {
+        let cfg = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        };
+        let breaker = CircuitBreaker::new(cfg);
+
+        let p1 = breaker.acquire().expect("first permit");
+        let p2 = breaker.acquire().expect("second permit");
+        p1.record_success(&breaker);
+        // p2 started before p1 succeeded while already Closed; its 429 must still trip.
+        assert_eq!(
+            p2.record_failure(&breaker, TripReason::RateLimited429, None, None),
+            Transition::Changed(CircuitBreakerStateKind::Open),
+            "concurrent failure while Closed must not be dropped by sibling success"
+        );
+
+        breaker.reset();
+        let pre_reset = breaker.acquire().expect("pre-reset permit");
+        breaker.reset();
+        assert_eq!(
+            pre_reset.record_failure(&breaker, TripReason::RateLimited429, None, None),
+            Transition::Unchanged,
+            "explicit reset must invalidate pre-reset in-flight failures"
+        );
+    }
+
+    #[test]
+    fn parse_http_date_rejects_signed_and_out_of_range_years() {
+        assert!(
+            parse_http_date("Wed, 21 Oct +2025 07:28:00 GMT").is_none(),
+            "signed year must be rejected"
+        );
+        assert!(
+            parse_http_date("Wed, 21 Oct 10000 07:28:00 GMT").is_none(),
+            "year above 9999 must be rejected"
+        );
+        assert!(
+            parse_http_date("Wed, 21 Oct 1969 07:28:00 GMT").is_none(),
+            "year below 1970 must be rejected"
+        );
+        assert!(
+            parse_http_date("Wed, 21 Oct 2030 07:28:00 GMT").is_some(),
+            "valid IMF-fixdate must parse"
+        );
+    }
+
+    #[test]
+    fn compute_cooldown_handles_nan_jitter_safely() {
+        let cfg = CircuitBreakerConfig {
+            jitter_ratio: f64::NAN,
+            max_cooldown_secs: 60,
+            ..CircuitBreakerConfig::default()
+        };
+        let inner = CircuitInner {
+            state: CircuitState::Closed {
+                consecutive_failures: 0,
+            },
+            config: cfg,
+            clock: Arc::new(SystemClock),
+            epoch: 0,
+            probe_token: 0,
+            last_error: None,
+        };
+        let dur = inner.compute_cooldown(TripReason::RateLimited429, 0, None);
+        assert!(dur <= Duration::from_secs(60), "cooldown must stay bounded");
+    }
 }

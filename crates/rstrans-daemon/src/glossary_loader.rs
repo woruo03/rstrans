@@ -47,14 +47,39 @@ pub(crate) fn merge_workspace_glossaries(
         .collect();
 
     for root in workspace_roots {
+        if root.trim().is_empty() {
+            continue;
+        }
         let root_path = Path::new(root);
-        let candidates = [
-            root_path.join(VSCODE_DIR_NAME).join(GLOSSARY_FILE_NAME),
-            root_path.join(GLOSSARY_FILE_NAME),
-        ];
+        if !root_path.is_absolute() {
+            tracing::warn!(
+                path = %root_path.display(),
+                "ignoring relative workspace root for glossary loading"
+            );
+            continue;
+        }
+        let Ok(canon_root) = fs::canonicalize(root_path) else {
+            continue;
+        };
+
+        let mut candidates = Vec::with_capacity(2);
+        let vscode_dir = root_path.join(VSCODE_DIR_NAME);
+        match fs::symlink_metadata(&vscode_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                candidates.push(vscode_dir.join(GLOSSARY_FILE_NAME));
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %vscode_dir.display(),
+                    "ignoring non-directory or symlinked .vscode directory for glossary loading"
+                );
+            }
+            Err(_) => {}
+        }
+        candidates.push(root_path.join(GLOSSARY_FILE_NAME));
 
         for path in candidates {
-            let Some(contents) = read_regular_glossary_file(&path) else {
+            let Some(contents) = read_regular_glossary_file(&path, &canon_root) else {
                 continue;
             };
 
@@ -93,7 +118,7 @@ pub(crate) fn merge_workspace_glossaries(
     merged
 }
 
-fn read_regular_glossary_file(path: &Path) -> Option<String> {
+fn read_regular_glossary_file(path: &Path, canon_root: &Path) -> Option<String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
@@ -125,6 +150,25 @@ fn read_regular_glossary_file(path: &Path) -> Option<String> {
         return None;
     }
 
+    let canon_path = match fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to canonicalize workspace glossary"
+            );
+            return None;
+        }
+    };
+    if !canon_path.starts_with(canon_root) {
+        tracing::warn!(
+            path = %path.display(),
+            "ignoring workspace glossary escaping workspace root"
+        );
+        return None;
+    }
+
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
@@ -136,6 +180,25 @@ fn read_regular_glossary_file(path: &Path) -> Option<String> {
             return None;
         }
     };
+
+    let opened_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to inspect opened workspace glossary"
+            );
+            return None;
+        }
+    };
+    if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_GLOSSARY_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            "ignoring workspace glossary that changed type or size during open"
+        );
+        return None;
+    }
 
     let mut contents = String::new();
     let limit = MAX_GLOSSARY_FILE_BYTES.saturating_add(1);
@@ -307,6 +370,36 @@ mod tests {
         let roots = vec![temp_dir.to_string_lossy().into_owned()];
         let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
         assert!(!merged.terms.contains_key("sym"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_symlinked_vscode_directory_and_relative_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir_name = format!("rstrans_glossary_symlink_dir_{}", std::process::id());
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let outside_dir = temp_dir.join("outside");
+        let root_dir = temp_dir.join("root");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::create_dir_all(&root_dir).expect("create root dir");
+        fs::write(
+            outside_dir.join(GLOSSARY_FILE_NAME),
+            r#"{"terms":{"esc":"逃逸"}}"#,
+        )
+        .expect("write outside glossary");
+        symlink(&outside_dir, root_dir.join(VSCODE_DIR_NAME)).expect("symlink .vscode dir");
+
+        let roots = vec![
+            root_dir.to_string_lossy().into_owned(),
+            "relative/path".to_owned(),
+            "   ".to_owned(),
+        ];
+        let merged = merge_workspace_glossaries(&GlossaryConfig::default(), &roots);
+        assert!(!merged.terms.contains_key("esc"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

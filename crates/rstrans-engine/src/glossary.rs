@@ -424,12 +424,12 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
                     || haystack[..abs_start]
                         .chars()
                         .next_back()
-                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
                 let right_ok = !check_right
                     || haystack[abs_end..]
                         .chars()
                         .next()
-                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
                 if left_ok && right_ok {
                     return Some((abs_start, abs_end));
                 }
@@ -453,9 +453,11 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
         let mut hay_chars = haystack[start_byte..].char_indices();
         let mut matched_len = 0usize;
         let mut needle_pos = 0usize;
+        let mut all_ok = true;
 
         while needle_pos < needle_lower.len() {
             let Some((rel_byte, ch)) = hay_chars.next() else {
+                all_ok = false;
                 break;
             };
             let mut char_ok = true;
@@ -468,12 +470,13 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
                 }
             }
             if !char_ok {
+                all_ok = false;
                 break;
             }
             matched_len = rel_byte + ch.len_utf8();
         }
 
-        if needle_pos == needle_lower.len() {
+        if all_ok && needle_pos == needle_lower.len() {
             return Some((start_byte, start_byte + matched_len));
         }
     }
@@ -493,11 +496,11 @@ fn build_alternation_regex<'a>(entries: impl IntoIterator<Item = &'a str>) -> Op
         if entry.is_ascii() {
             let bytes = entry.as_bytes();
             if is_word_byte(bytes[0]) {
-                pattern.push_str(r"\b");
+                pattern.push_str(r"(?-u:\b)");
             }
             pattern.push_str(&regex::escape(entry));
             if is_word_byte(bytes[bytes.len() - 1]) {
-                pattern.push_str(r"\b");
+                pattern.push_str(r"(?-u:\b)");
             }
         } else {
             pattern.push_str(&regex::escape(entry));
@@ -639,6 +642,40 @@ mod tests {
             g1.hash(),
             g2.hash(),
             "adding a dnt term must change the glossary cache hash"
+        );
+    }
+
+    #[test]
+    fn ascii_terms_match_adjacent_to_cjk_without_spaces() {
+        let mut cfg = GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec!["API".to_owned()],
+            terms: BTreeMap::new(),
+        };
+        cfg.terms.insert("Rust".to_owned(), "Rust语言".to_owned());
+        let glossary = Glossary::from_config(&cfg);
+
+        assert_eq!(glossary.match_dnt("使用API接口"), vec!["API"]);
+        assert_eq!(
+            glossary.match_terms("学习Rust开发"),
+            vec![("Rust", "Rust语言")]
+        );
+        assert_eq!(find_term_span("使用API接口", "API", 0), Some((6, 9)));
+        assert!(find_term_span("myAPIkey", "API", 0).is_none());
+    }
+
+    #[test]
+    fn unicode_case_insensitive_rejects_partial_multichar_fold() {
+        // U+0130 ('İ') lowercases to "i\u{0307}", which must not match plain "i".
+        assert!(
+            find_unicode_case_insensitive("İ", "i").is_none(),
+            "multi-char lowercasing must not yield a partial or zero-length match"
+        );
+        assert_eq!(
+            find_unicode_case_insensitive("aİb", "i\u{0307}"),
+            Some((1, 3)),
+            "exact full fold of U+0130 must still match"
         );
     }
 }

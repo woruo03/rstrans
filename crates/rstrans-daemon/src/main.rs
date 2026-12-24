@@ -13,8 +13,8 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use rstrans_cache::CacheBackend;
 use rstrans_protocol::config::{LogLevel, RuntimeConfig};
-use rstrans_protocol::error::{INVALID_REQUEST, PARSE_ERROR, ProtocolError};
-use rstrans_protocol::rpc::{IncomingMessage, RpcError, RpcResponse};
+use rstrans_protocol::error::{INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR, ProtocolError};
+use rstrans_protocol::rpc::{IncomingMessage, RequestId, RpcError, RpcResponse};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -128,11 +128,29 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
     let mut line_reader = BoundedLineReader::new(BufReader::new(tokio::io::stdin()));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut shutdown_requested = false;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
         tokio::select! {
             biased;
             () = state.shutdown_token.cancelled() => {
+                shutdown_requested = true;
+                break;
+            }
+            ctrl_c_res = tokio::signal::ctrl_c() => {
+                if let Err(err) = ctrl_c_res {
+                    tracing::warn!(error = %err, "failed to listen for SIGINT");
+                }
+                shutdown_requested = true;
+                break;
+            }
+            Some(()) = async {
+                #[cfg(unix)]
+                { sigterm.recv().await }
+                #[cfg(not(unix))]
+                { std::future::pending::<Option<()>>().await }
+            } => {
                 shutdown_requested = true;
                 break;
             }
@@ -142,40 +160,8 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
                 }
             }
             line_res = line_reader.next_line(MAX_LINE_BYTES) => {
-                match line_res {
-                    Ok(ReadLineOutcome::Line(raw_bytes)) => {
-                        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
-                            let resp = RpcResponse::err(
-                                None,
-                                RpcError::new(PARSE_ERROR, "invalid UTF-8 sequence in NDJSON line"),
-                            );
-                            spawn_response_delivery(&state, &mut tasks, resp);
-                            continue;
-                        };
-                        let line = raw_text.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        dispatch_line(&state, &mut tasks, line);
-                    }
-                    Ok(ReadLineOutcome::TooLong) => {
-                        let resp = RpcResponse::err(
-                            None,
-                            RpcError::new(
-                                INVALID_REQUEST,
-                                format!("NDJSON line exceeds maximum size ({MAX_LINE_BYTES} bytes)"),
-                            ),
-                        );
-                        spawn_response_delivery(&state, &mut tasks, resp);
-                    }
-                    Ok(ReadLineOutcome::Eof) => {
-                        tracing::info!("stdin closed; shutting down daemon");
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed reading stdin line");
-                        break;
-                    }
+                if !handle_line_outcome(&state, &mut tasks, line_res) {
+                    break;
                 }
             }
         }
@@ -187,6 +173,49 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
 
     shutdown_daemon(state, log_sink, tasks, doc_worker, writer_handle).await;
     Ok(())
+}
+
+fn handle_line_outcome(
+    state: &Arc<DaemonState>,
+    tasks: &mut JoinSet<()>,
+    line_res: std::io::Result<ReadLineOutcome>,
+) -> bool {
+    match line_res {
+        Ok(ReadLineOutcome::Line(raw_bytes)) => {
+            let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+                let resp = RpcResponse::err(
+                    None,
+                    RpcError::new(PARSE_ERROR, "invalid UTF-8 sequence in NDJSON line"),
+                );
+                spawn_response_delivery(state, tasks, resp);
+                return true;
+            };
+            let line = raw_text.trim();
+            if !line.is_empty() {
+                dispatch_line(state, tasks, line);
+            }
+            true
+        }
+        Ok(ReadLineOutcome::TooLong) => {
+            let resp = RpcResponse::err(
+                None,
+                RpcError::new(
+                    INVALID_REQUEST,
+                    format!("NDJSON line exceeds maximum size ({MAX_LINE_BYTES} bytes)"),
+                ),
+            );
+            spawn_response_delivery(state, tasks, resp);
+            true
+        }
+        Ok(ReadLineOutcome::Eof) => {
+            tracing::info!("stdin closed; shutting down daemon");
+            false
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed reading stdin line");
+            false
+        }
+    }
 }
 
 async fn shutdown_daemon(
@@ -313,6 +342,38 @@ fn spawn_response_delivery(
     });
 }
 
+struct PanicResponseGuard {
+    state: Arc<DaemonState>,
+    id: Option<RequestId>,
+}
+
+impl PanicResponseGuard {
+    fn new(state: Arc<DaemonState>, id: RequestId) -> Self {
+        Self {
+            state,
+            id: Some(id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for PanicResponseGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && std::thread::panicking()
+        {
+            let resp =
+                RpcResponse::error_for(id, RpcError::new(INTERNAL_ERROR, "internal daemon panic"));
+            if let Ok(line) = serde_json::to_string(&resp) {
+                let _ = self.state.tx_resp.try_send(line);
+            }
+        }
+    }
+}
+
 fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) {
     match IncomingMessage::parse_line(line) {
         Ok(IncomingMessage::Notification(notif)) => {
@@ -330,11 +391,14 @@ fn dispatch_line(state: &Arc<DaemonState>, tasks: &mut JoinSet<()>, line: &str) 
                 return;
             };
             let state_clone = Arc::clone(state);
+            let req_id = req.id.clone();
             tasks.spawn(async move {
+                let mut panic_guard = PanicResponseGuard::new(Arc::clone(&state_clone), req_id);
                 let (response, is_shutdown) =
                     handle_request(Arc::clone(&state_clone), req, cancel).await;
-                drop(guard);
+                panic_guard.disarm();
                 state_clone.send_response_async(&response).await;
+                drop(guard);
                 if is_shutdown {
                     state_clone.shutdown_token.cancel();
                 }
@@ -465,5 +529,56 @@ mod tests {
             reader.next_line(8).await.expect("read eof"),
             ReadLineOutcome::Eof
         );
+    }
+
+    #[tokio::test]
+    async fn panic_response_guard_sends_internal_error_only_on_unwind() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (tx_resp, mut rx_resp) = mpsc::channel(4);
+        let (tx_log, _rx_log) = mpsc::channel(4);
+        let sink = crate::logging::LogSink::new();
+        sink.attach(tx_log);
+        let log_ctrl =
+            crate::logging::init_tracing(rstrans_protocol::config::LogLevel::Error, sink);
+        let (state, doc_worker) = crate::state::DaemonState::new(
+            rstrans_cache::CacheBackend::InMemory,
+            rstrans_protocol::config::RuntimeConfig::default(),
+            tx_resp,
+            log_ctrl,
+        )
+        .expect("init daemon state");
+
+        // Normal drop without disarm must stay silent.
+        {
+            let _guard = super::PanicResponseGuard::new(
+                Arc::clone(&state),
+                rstrans_protocol::rpc::RequestId::Number(1),
+            );
+        }
+        assert!(
+            rx_resp.try_recv().is_err(),
+            "non-panicking drop stays silent"
+        );
+
+        // Unwinding drop must emit JSON-RPC -32603 INTERNAL_ERROR.
+        let panic_state = Arc::clone(&state);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = super::PanicResponseGuard::new(
+                panic_state,
+                rstrans_protocol::rpc::RequestId::Number(2),
+            );
+            panic!("boom");
+        }));
+        assert!(res.is_err(), "closure panicked");
+        let line = rx_resp.try_recv().expect("panic guard emits response");
+        assert!(line.contains("-32603"), "expected INTERNAL_ERROR: {line}");
+        assert!(line.contains("\"id\":2"), "expected matching id: {line}");
+
+        state.doc_queue.close();
+        let _ = state.cache.shutdown().await;
+        drop(state);
+        let _ = doc_worker.await;
     }
 }

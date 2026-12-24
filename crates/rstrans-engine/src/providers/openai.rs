@@ -270,14 +270,15 @@ impl TranslationProvider for OpenAiProvider {
             match parse_translations_json(&content, items.len()) {
                 Ok(parsed) => Ok(parsed),
                 Err(parse_err) if items.len() == 1 => {
-                    let plain = strip_code_fence(&content).trim().to_owned();
+                    let without_think = strip_think_blocks(&content);
+                    let plain = strip_code_fence(without_think).trim().to_owned();
                     if plain.is_empty() {
                         Err(EngineError::InvalidResponse(
                             "openai returned empty single-item response".to_owned(),
                         ))
-                    } else if plain.starts_with('{') || plain.starts_with('[') {
-                        // Never accept malformed JSON envelopes (e.g. {"error":"..."} or
-                        // wrong-length arrays) as literal translated text.
+                    } else if looks_like_envelope_or_markup(&plain) {
+                        // Never accept reasoning tags, fenced blocks, or malformed JSON envelopes
+                        // as literal translated text.
                         Err(parse_err)
                     } else {
                         Ok(vec![plain])
@@ -362,8 +363,19 @@ fn extract_assistant_content(body: &str) -> Result<String, EngineError> {
 }
 
 fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
-    let cleaned = strip_code_fence(content).trim();
-    let envelope: TranslationsEnvelope = serde_json::from_str(cleaned).map_err(|err| {
+    let without_think = strip_think_blocks(content);
+    let cleaned = strip_code_fence(without_think).trim();
+    let envelope_json = if cleaned.starts_with('{') {
+        cleaned
+    } else if let Some(start) = cleaned.find('{')
+        && let Some(end) = cleaned.rfind('}')
+        && end > start
+    {
+        &cleaned[start..=end]
+    } else {
+        cleaned
+    };
+    let envelope: TranslationsEnvelope = serde_json::from_str(envelope_json).map_err(|err| {
         EngineError::InvalidResponse(format!("invalid translations JSON envelope: {err}"))
     })?;
 
@@ -376,13 +388,54 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
     Ok(envelope.translations)
 }
 
+fn strip_think_blocks(raw: &str) -> &str {
+    let mut rest = raw.trim();
+    loop {
+        let lower_head = rest.get(..7);
+        if lower_head.is_some_and(|h| h.eq_ignore_ascii_case("<think>")) {
+            let after_open = &rest[7..];
+            if let Some(close_pos) = find_ascii_ci_tag(after_open, "</think>") {
+                rest = after_open[close_pos + 8..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    rest
+}
+
+fn find_ascii_ci_tag(haystack: &str, tag: &str) -> Option<usize> {
+    let needle = tag.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn looks_like_envelope_or_markup(plain: &str) -> bool {
+    plain.starts_with('{')
+        || plain.starts_with('[')
+        || plain.contains("```")
+        || find_ascii_ci_tag(plain, "<think>").is_some()
+        || find_ascii_ci_tag(plain, "</think>").is_some()
+        || plain.contains("\"translations\"")
+}
+
 fn strip_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map_or(rest, |idx| rest.get(idx + 1..).unwrap_or_default());
-        after_lang.strip_suffix("```").map_or(after_lang, str::trim)
+        let after_lang = if let Some(idx) = rest.find('\n') {
+            rest.get(idx + 1..).unwrap_or_default()
+        } else if let Some(idx) = rest.find(char::is_whitespace) {
+            // Single-line space-separated fence: ```json {"translations":["..."]} ```
+            rest.get(idx + 1..).unwrap_or_default().trim_start()
+        } else {
+            rest
+        };
+        after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .map_or(after_lang, str::trim)
     } else {
         trimmed
     }
@@ -464,5 +517,25 @@ mod tests {
             prompt.contains("EXACTLY 3 translated strings") && prompt.contains("守护进程"),
             "prompt should include item count and glossary block: {prompt}"
         );
+    }
+
+    #[test]
+    fn parses_think_prefixed_prose_and_single_line_fenced_json() {
+        let with_think = "<think>reasoning here</think>\n```json {\"translations\":[\"你好\"]} ```";
+        assert_eq!(
+            parse_translations_json(with_think, 1).expect("think + single-line fence"),
+            vec!["你好".to_owned()]
+        );
+
+        let with_prose = "Sure! Here is the result:\n{\"translations\":[\"世界\"]}";
+        assert_eq!(
+            parse_translations_json(with_prose, 1).expect("prose-wrapped JSON"),
+            vec!["世界".to_owned()]
+        );
+
+        assert!(looks_like_envelope_or_markup("<think>unclosed reasoning"));
+        assert!(looks_like_envelope_or_markup("```json broken"));
+        assert!(looks_like_envelope_or_markup("broken \"translations\": ["));
+        assert!(!looks_like_envelope_or_markup("你好世界"));
     }
 }

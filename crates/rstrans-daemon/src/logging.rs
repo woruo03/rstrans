@@ -167,11 +167,22 @@ impl LogController {
     pub(crate) fn set_level(&self, level: LogLevel) {
         self.min_level.store(level_rank(level), Ordering::Relaxed);
         if let Some(handle) = self.reload_handle.as_ref()
-            && let Err(err) = handle.reload(EnvFilter::new(level_directive(level)))
+            && let Err(err) = handle.reload(build_env_filter(level))
         {
             tracing::warn!(error = %err, "failed to reload tracing filter");
         }
     }
+}
+
+fn build_env_filter_directive(level: LogLevel) -> String {
+    let d = level_directive(level);
+    format!(
+        "warn,rstrans_daemon={d},rstrans_engine={d},rstrans_cache={d},rstrans_extract={d},rstrans_markdown={d},rstrans_protocol={d}"
+    )
+}
+
+fn build_env_filter(level: LogLevel) -> EnvFilter {
+    EnvFilter::new(build_env_filter_directive(level))
 }
 
 fn level_rank(level: LogLevel) -> u8 {
@@ -200,9 +211,7 @@ pub(crate) fn level_directive(level: LogLevel) -> &'static str {
 /// Stdout is exclusively reserved for NDJSON JSON-RPC frames. Startup uses
 /// `RUST_LOG` when set; otherwise it falls back to `level`.
 pub(crate) fn init_tracing(level: LogLevel, sink: Arc<LogSink>) -> LogController {
-    let default_filter = level_directive(level);
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| build_env_filter(level));
     let (filter_layer, reload_handle) = reload::Layer::new(env_filter);
     let min_level = Arc::new(AtomicU8::new(level_rank(level)));
 
@@ -279,5 +288,24 @@ mod tests {
         sink.detach();
         sink.emit(&note);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn env_filter_directive_scopes_debug_to_rstrans_crates() {
+        let directive = super::build_env_filter_directive(LogLevel::Debug);
+        assert!(directive.starts_with("warn,"));
+        for krate in [
+            "rstrans_daemon=debug",
+            "rstrans_engine=debug",
+            "rstrans_cache=debug",
+            "rstrans_extract=debug",
+            "rstrans_markdown=debug",
+            "rstrans_protocol=debug",
+        ] {
+            assert!(
+                directive.contains(krate),
+                "missing directive {krate} in {directive}"
+            );
+        }
     }
 }

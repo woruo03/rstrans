@@ -88,7 +88,7 @@ pub(crate) enum WorkerCommand {
         records: Vec<PutRecord>,
         now_secs: i64,
         max_disk_entries: usize,
-        reply: oneshot::Sender<Result<(), CacheError>>,
+        reply: oneshot::Sender<Result<u64, CacheError>>,
     },
     Stats {
         reply: oneshot::Sender<Result<DiskStats, CacheError>>,
@@ -133,6 +133,7 @@ pub(crate) fn spawn_worker(
                         conn,
                         backend,
                         disk_known_empty: false,
+                        commit_seq: 0,
                     }
                 }
                 Err(err) => {
@@ -206,13 +207,18 @@ fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
 }
 
 fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
-    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version > SCHEMA_VERSION {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(CacheError::UnsupportedSchemaVersion(version));
     }
 
     if version == 0 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS translations (
                 cache_key TEXT PRIMARY KEY,
@@ -237,12 +243,10 @@ fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
                 ON history(created_at);
             PRAGMA user_version = 1;",
         )?;
-        tx.commit()?;
         version = 1;
     }
 
     if version == 1 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !has_column(&tx, "translations", "provider_fingerprint")? {
             tx.execute_batch(
                 "ALTER TABLE translations ADD COLUMN provider_fingerprint TEXT NOT NULL DEFAULT '';",
@@ -259,9 +263,9 @@ fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
                  ON translations(last_accessed, created_at, cache_key);
              PRAGMA user_version = 2;",
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
 
@@ -282,6 +286,7 @@ struct DbWorker {
     conn: Connection,
     backend: CacheBackend,
     disk_known_empty: bool,
+    commit_seq: u64,
 }
 
 impl DbWorker {
@@ -334,7 +339,7 @@ impl DbWorker {
                     if let Some(tx) = reply {
                         let _ = tx.send(result);
                     }
-                    break;
+                    return;
                 }
             }
         }
@@ -389,7 +394,7 @@ impl DbWorker {
                 let created_at: i64 = row.get(2)?;
                 let last_accessed: i64 = row.get(3)?;
                 if is_expired(created_at, now_secs, ttl_days) {
-                    expired_keys.push(cache_key);
+                    expired_keys.push((cache_key, created_at));
                 } else {
                     if now_secs.saturating_sub(last_accessed) >= LAST_ACCESSED_TOUCH_INTERVAL_SECS {
                         to_touch.push(cache_key.clone());
@@ -427,17 +432,18 @@ impl DbWorker {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !to_touch.is_empty() {
             let mut touch_stmt = tx.prepare_cached(
-                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2",
+                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2 AND last_accessed < ?1",
             )?;
             for key in &to_touch {
                 touch_stmt.execute(params![now_secs, key])?;
             }
         }
         if !expired_keys.is_empty() {
-            let mut del_stmt =
-                tx.prepare_cached("DELETE FROM translations WHERE cache_key = ?1")?;
-            for key in &expired_keys {
-                del_stmt.execute(params![key])?;
+            let mut del_stmt = tx.prepare_cached(
+                "DELETE FROM translations WHERE cache_key = ?1 AND created_at = ?2",
+            )?;
+            for (key, created_at) in &expired_keys {
+                del_stmt.execute(params![key, created_at])?;
             }
         }
         tx.commit()?;
@@ -450,12 +456,14 @@ impl DbWorker {
         records: &[PutRecord],
         now_secs: i64,
         max_disk_entries: usize,
-    ) -> Result<(), CacheError> {
+    ) -> Result<u64, CacheError> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(self.commit_seq);
         }
         if max_disk_entries == 0 {
-            return self.enforce_max_disk_entries(0);
+            self.enforce_max_disk_entries(0)?;
+            self.commit_seq = self.commit_seq.saturating_add(1);
+            return Ok(self.commit_seq);
         }
 
         let tx = self
@@ -497,7 +505,8 @@ impl DbWorker {
         evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
         self.disk_known_empty = false;
-        Ok(())
+        self.commit_seq = self.commit_seq.saturating_add(1);
+        Ok(self.commit_seq)
     }
 
     fn enforce_max_disk_entries(&mut self, max_disk_entries: usize) -> Result<(), CacheError> {
@@ -675,7 +684,10 @@ fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
         let n = lowercase_needle.as_bytes();
         return h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n));
     }
-    if !haystack.chars().any(char::is_uppercase) {
+    if haystack
+        .chars()
+        .all(|c| c.to_lowercase().eq(std::iter::once(c)))
+    {
         return haystack.contains(lowercase_needle);
     }
     haystack.to_lowercase().contains(lowercase_needle)
@@ -754,4 +766,21 @@ fn in_memory_db_size(conn: &Connection) -> u64 {
     let count = u64::try_from(page_count).unwrap_or(0);
     let size = u64::try_from(page_size).unwrap_or(0);
     count.saturating_mul(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_case_insensitive_handles_unicode_titlecase() {
+        assert!(
+            contains_case_insensitive("ǅ", "ǆ"),
+            "Unicode titlecase U+01C5 should match lowercase U+01C6"
+        );
+        assert!(
+            contains_case_insensitive("foo ǅ bar", "ǆ"),
+            "Unicode titlecase inside string should match lowercase"
+        );
+    }
 }

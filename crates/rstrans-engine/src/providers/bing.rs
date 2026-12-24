@@ -21,7 +21,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, push_form_component, send_cancellable_text, send_checked_text,
+    classify_http_error, is_captcha_response, push_form_component, send_cancellable_text,
+    send_checked_text,
 };
 
 /// Default Bing Web Translator page URL used to obtain `IG`/`IID`/abuse-prevention tokens.
@@ -31,6 +32,7 @@ const DEFAULT_JWT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_WEB_TOKEN_TTL: Duration = Duration::from_secs(3000);
 const JWT_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const MIN_JWT_TTL: Duration = Duration::from_secs(5);
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const DEFAULT_BING_IID: &str = "translator.5028";
 
 static RE_BING_IG: LazyLock<Regex> =
@@ -64,6 +66,7 @@ struct CachedWebAuth {
     iid: String,
     key: String,
     token: String,
+    cookie_header: Option<String>,
     expires_at: Instant,
 }
 
@@ -75,6 +78,10 @@ impl fmt::Debug for CachedWebAuth {
             .field("iid", &self.iid)
             .field("key", &"[REDACTED]")
             .field("token", &"[REDACTED]")
+            .field(
+                "cookie_header",
+                &self.cookie_header.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
@@ -195,6 +202,7 @@ impl BingProvider {
         {
             return Ok(cached.clone());
         }
+        *guard = None;
         let fresh = self.fetch_web_auth_locked(translator_url, cancel).await?;
         *guard = Some(fresh.clone());
         Ok(fresh)
@@ -221,14 +229,25 @@ impl BingProvider {
             ))
         })?;
 
-        let (ig, iid, key, token, ttl) = parse_bing_web_auth(&body)?;
+        let (ig, iid, key, token, ttl) = match parse_bing_web_auth(&body) {
+            Ok(parsed) => parsed,
+            Err(parse_err) => {
+                if is_captcha_response(&headers, &body) {
+                    return Err(EngineError::CaptchaDetected);
+                }
+                return Err(parse_err);
+            }
+        };
+        let now = Instant::now();
+        let expires_at = now.checked_add(ttl.min(MAX_TOKEN_TTL)).unwrap_or(now);
         Ok(CachedWebAuth {
             origin,
             ig,
             iid,
             key,
             token,
-            expires_at: Instant::now() + ttl,
+            cookie_header: extract_cookie_header(&headers),
+            expires_at,
         })
     }
 
@@ -263,7 +282,7 @@ impl BingProvider {
             ("tryFetchingGenderDebiasedTranslations", "true"),
         ]);
 
-        let req = self
+        let mut req = self
             .client
             .post(&endpoint)
             .query(&[
@@ -278,6 +297,9 @@ impl BingProvider {
             .header(reqwest::header::REFERER, &referer)
             .header(reqwest::header::ORIGIN, &auth.origin)
             .body(form_body);
+        if let Some(cookie) = &auth.cookie_header {
+            req = req.header(reqwest::header::COOKIE, cookie);
+        }
 
         let body = send_checked_text(req, cancel).await?;
         parse_bing_web_response(&body)
@@ -324,6 +346,7 @@ impl BingProvider {
             // Another concurrent caller already refreshed the token.
             return Ok(cached.token.clone());
         }
+        *guard = None;
         let fresh = self.fetch_jwt_locked(auth_url, cancel).await?;
         *guard = Some(fresh.clone());
         Ok(fresh.token)
@@ -344,11 +367,10 @@ impl BingProvider {
             ));
         }
 
-        let ttl = compute_jwt_ttl(&token);
-        Ok(CachedJwt {
-            token,
-            expires_at: Instant::now() + ttl,
-        })
+        let ttl = compute_jwt_ttl(&token).min(MAX_TOKEN_TTL);
+        let now = Instant::now();
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
+        Ok(CachedJwt { token, expires_at })
     }
 
     async fn send_edge_translate(
@@ -524,6 +546,21 @@ impl TranslationProvider for BingProvider {
     }
 }
 
+fn extract_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut pairs = Vec::new();
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(raw) = val.to_str()
+            && let Some(name_value) = raw.split(';').next()
+        {
+            let trimmed = name_value.trim();
+            if !trimmed.is_empty() && trimmed.contains('=') {
+                pairs.push(trimmed.to_owned());
+            }
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
 fn url_origin(url: &reqwest::Url) -> Option<String> {
     let host = url.host_str()?;
     let scheme = url.scheme();
@@ -581,6 +618,7 @@ fn parse_bing_web_auth(
         Duration::from_secs(raw_secs)
             .saturating_sub(JWT_EXPIRY_MARGIN)
             .max(MIN_JWT_TTL)
+            .min(MAX_TOKEN_TTL)
     };
 
     Ok((ig, iid, key, token, ttl))
@@ -602,11 +640,11 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
             return match code {
                 401 => Err(EngineError::Unauthorized401),
                 403 => Err(EngineError::QuotaForbidden403),
-                400 => Err(EngineError::HttpStatus {
-                    status: 400,
+                429 => Err(EngineError::RateLimited429 { retry_after: None }),
+                status @ 400..=599 => Err(EngineError::HttpStatus {
+                    status: u16::try_from(status).unwrap_or(500),
                     body: body.chars().take(300).collect(),
                 }),
-                429 => Err(EngineError::RateLimited429 { retry_after: None }),
                 other => Err(EngineError::InvalidResponse(format!(
                     "bing ttranslatev3 error statusCode {other}"
                 ))),
@@ -713,7 +751,7 @@ fn compute_jwt_ttl(token: &str) -> Duration {
             Duration::from_secs(1)
         }
     } else {
-        adjusted
+        adjusted.min(MAX_TOKEN_TTL)
     }
 }
 
@@ -788,6 +826,7 @@ mod tests {
             iid: "translator.5028".to_owned(),
             token: "secret_bing_web_token".to_owned(),
             key: "secret_bing_web_key".to_owned(),
+            cookie_header: Some("MUID=secret_cookie".to_owned()),
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         let web_dbg = format!("{web:?}");
@@ -796,8 +835,10 @@ mod tests {
             "CachedWebAuth Debug should contain [REDACTED]: {web_dbg}"
         );
         assert!(
-            !web_dbg.contains("secret_bing_web_token") && !web_dbg.contains("secret_bing_web_key"),
-            "CachedWebAuth Debug must not leak token or key: {web_dbg}"
+            !web_dbg.contains("secret_bing_web_token")
+                && !web_dbg.contains("secret_bing_web_key")
+                && !web_dbg.contains("secret_cookie"),
+            "CachedWebAuth Debug must not leak token, key, or cookie: {web_dbg}"
         );
     }
 

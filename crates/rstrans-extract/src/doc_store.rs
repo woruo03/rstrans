@@ -238,9 +238,13 @@ impl DocStore {
         self.docs
             .entry(params.uri.clone())
             .and_modify(|current| {
-                if version > current.version
-                    || (version == current.version && entry.merge_epoch >= current.merge_epoch)
-                {
+                if version > current.version {
+                    if entry.merge_epoch < current.merge_epoch {
+                        stale_epoch_fallback = Some(Arc::clone(current));
+                    } else {
+                        *current = Arc::clone(&entry);
+                    }
+                } else if version == current.version && entry.merge_epoch >= current.merge_epoch {
                     *current = Arc::clone(&entry);
                 } else if version == current.version
                     && (entry.language_id != current.language_id
@@ -275,7 +279,7 @@ impl DocStore {
                 strings: entry.strings.clone(),
             });
             self.docs.alter(&params.uri, |_, latest| {
-                if latest.version == version && latest.merge_epoch == current.merge_epoch {
+                if latest.version <= version && latest.merge_epoch == current.merge_epoch {
                     updated
                 } else {
                     latest
@@ -321,6 +325,8 @@ impl DocStore {
                 if current.version == doc.version
                     && current.language_id == doc.language_id
                     && current.merge_adjacent != merge_adjacent
+                    && current.merge_epoch < new_epoch
+                    && self.merge_epoch.load(AtomicOrdering::Acquire) == new_epoch
                 {
                     updated
                 } else {

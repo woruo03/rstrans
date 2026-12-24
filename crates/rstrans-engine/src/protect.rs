@@ -15,7 +15,7 @@ static RE_FENCED_CODE: LazyLock<Regex> =
 static RE_INLINE_CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`[^`\n]+`").expect("valid inline code regex"));
 static RE_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'\]]+"#).expect("valid URL regex"));
+    LazyLock::new(|| Regex::new(r#"https?://[\x21-\x7E&&[^<>"'\]]]+"#).expect("valid URL regex"));
 static RE_DOLLAR_BRACE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_.\-]*\}").expect("valid dollar-brace regex")
 });
@@ -279,36 +279,85 @@ fn restore_html_spans(protected: &ProtectedText, translated: &str) -> RestoreRes
 }
 
 fn restore_opaque_tokens(protected: &ProtectedText, translated: &str) -> RestoreResult {
-    let mut text = translated.to_owned();
-    let mut missing_tokens = Vec::new();
-
-    // Restore longest tokens first so __RST10__ never collides with __RST1__.
-    let mut order: Vec<usize> = (0..protected.placeholders.len()).collect();
-    order.sort_by(|a, b| {
-        protected.placeholders[*b]
-            .token
-            .len()
-            .cmp(&protected.placeholders[*a].token.len())
-            .then_with(|| b.cmp(a))
-    });
-
-    for idx in order {
-        let ph = &protected.placeholders[idx];
-        if text.contains(&ph.token) {
-            text = text.replace(&ph.token, &ph.replacement);
-            continue;
+    let mut entries: Vec<(usize, String, String)> =
+        Vec::with_capacity(protected.placeholders.len());
+    let mut prefixes: Vec<String> = Vec::new();
+    for (idx, ph) in protected.placeholders.iter().enumerate() {
+        if let Some((prefix, digits)) = split_token_parts(&ph.token) {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            if !prefixes.iter().any(|p| p == &prefix_lower) {
+                prefixes.push(prefix_lower.clone());
+            }
+            entries.push((idx, prefix_lower, digits.to_owned()));
         }
-        // Tolerate whitespace or case tweaks introduced by MT/LLM engines (e.g. "__ rst 0 __")
-        // without recompiling a regex per missing token.
-        if let Some(replaced) = replace_tolerant_token(&text, &ph.token, &ph.replacement) {
-            text = replaced;
-            continue;
+    }
+    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+
+    let mut seen = vec![false; protected.placeholders.len()];
+    let mut out = String::with_capacity(translated.len());
+    let mut last_copied = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = translated.get(search_from..).and_then(|s| s.find("__")) {
+        let start = search_from + rel;
+        let mut cursor = skip_ws(translated, start + 2);
+        let mut matched: Option<(usize, usize)> = None;
+
+        for prefix in &prefixes {
+            let Some(after_prefix) = match_ascii_ci(translated, cursor, prefix) else {
+                continue;
+            };
+            let digit_start = skip_ws(translated, after_prefix);
+            let mut digit_end = digit_start;
+            while let Some(b) = translated.as_bytes().get(digit_end) {
+                if b.is_ascii_digit() {
+                    digit_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if digit_end == digit_start {
+                continue;
+            }
+            let after_digits = skip_ws(translated, digit_end);
+            if !translated
+                .get(after_digits..)
+                .is_some_and(|s| s.starts_with("__"))
+            {
+                continue;
+            }
+            let digits = &translated[digit_start..digit_end];
+            if let Some((idx, _, _)) = entries.iter().find(|(_, p, d)| p == prefix && d == digits) {
+                matched = Some((*idx, after_digits + 2));
+                break;
+            }
         }
-        missing_tokens.push(ph.token.clone());
+
+        if let Some((idx, end)) = matched {
+            out.push_str(&translated[last_copied..start]);
+            out.push_str(&protected.placeholders[idx].replacement);
+            seen[idx] = true;
+            last_copied = end;
+            search_from = end;
+        } else {
+            // Advance by 1 byte so overlapping underscores like "___rst0__" still match at start+1.
+            cursor = start + 1;
+            search_from = cursor;
+        }
     }
 
+    out.push_str(&translated[last_copied..]);
+
+    let missing_tokens: Vec<String> = protected
+        .placeholders
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| !seen[idx])
+        .map(|(_, ph)| ph.token.clone())
+        .collect();
+
     RestoreResult {
-        text,
+        text: out,
         missing_tokens,
     }
 }
@@ -325,46 +374,6 @@ fn split_token_parts(token: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((prefix, digits))
-}
-
-fn replace_tolerant_token(text: &str, token: &str, replacement: &str) -> Option<String> {
-    let (prefix, digits) = split_token_parts(token)?;
-    let mut out: Option<String> = None;
-    let mut last_copied = 0usize;
-    let mut search_from = 0usize;
-
-    while let Some(rel) = text.get(search_from..)?.find("__") {
-        let start = search_from + rel;
-        let mut cursor = start + 2;
-        cursor = skip_ws(text, cursor);
-        let Some(after_prefix) = match_ascii_ci(text, cursor, prefix) else {
-            search_from = start + 2;
-            continue;
-        };
-        cursor = skip_ws(text, after_prefix);
-        let Some(after_digits) = match_ascii_ci(text, cursor, digits) else {
-            search_from = start + 2;
-            continue;
-        };
-        cursor = skip_ws(text, after_digits);
-        if text.get(cursor..).is_some_and(|s| s.starts_with("__")) {
-            let end = cursor + 2;
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buf.push_str(&text[last_copied..start]);
-            buf.push_str(replacement);
-            last_copied = end;
-            search_from = end;
-        } else {
-            search_from = start + 2;
-        }
-    }
-
-    if let Some(mut buf) = out {
-        buf.push_str(&text[last_copied..]);
-        Some(buf)
-    } else {
-        None
-    }
 }
 
 fn skip_ws(text: &str, mut cursor: usize) -> usize {
@@ -386,13 +395,29 @@ fn match_ascii_ci(text: &str, cursor: usize, expected: &str) -> Option<usize> {
     slice.eq_ignore_ascii_case(expected).then_some(end)
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn unique_token_prefix(text: &str, glossary: &Glossary) -> String {
     let mut prefix = "__RST".to_owned();
     let contains_prefix = |p: &str| -> bool {
-        if text.contains(p) {
+        if contains_ascii_ci(text, p) {
             return true;
         }
-        glossary.is_enabled() && glossary.terms().iter().any(|(_, dst)| dst.contains(p))
+        glossary.is_enabled()
+            && glossary
+                .terms()
+                .iter()
+                .any(|(_, dst)| contains_ascii_ci(dst, p))
     };
     while contains_prefix(&prefix) {
         prefix.push('X');
@@ -602,6 +627,47 @@ mod tests {
             encode_html_fragment("a\r\nb\nc"),
             "a\r<br>b<br>c",
             "CRLF preserves carriage return marker before <br>"
+        );
+    }
+
+    #[test]
+    fn restore_single_pass_handles_nested_and_overlapping_underscores() {
+        let protected = ProtectedText {
+            masked: "__RST0__ __RST1__".to_owned(),
+            style: ProtectionStyle::OpaqueToken,
+            placeholders: vec![
+                Placeholder {
+                    token: "__RST0__".to_owned(),
+                    original: "first".to_owned(),
+                    replacement: "__RST1__".to_owned(),
+                },
+                Placeholder {
+                    token: "__RST1__".to_owned(),
+                    original: "second".to_owned(),
+                    replacement: "REPLACED".to_owned(),
+                },
+            ],
+        };
+        let restored = restore(&protected, "___rst0__ and __RST1__");
+        assert_eq!(restored.text, "___RST1__ and REPLACED");
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
+
+        let glossary = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig::default());
+        let prefix = unique_token_prefix("contains __rst0__ lower", &glossary);
+        assert_eq!(
+            prefix, "__RSTX",
+            "prefix collision check must be case-insensitive"
+        );
+
+        let url_protected = protect(
+            "Visit https://example.com/a中文",
+            ProtectionStyle::OpaqueToken,
+            &glossary,
+        );
+        assert_eq!(url_protected.placeholders.len(), 1);
+        assert_eq!(
+            url_protected.placeholders[0].original,
+            "https://example.com/a"
         );
     }
 }

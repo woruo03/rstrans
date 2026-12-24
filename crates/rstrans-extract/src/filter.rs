@@ -58,6 +58,40 @@ pub fn strip_string_quotes(raw: &str) -> &str {
     trimmed
 }
 
+/// Strip outer string literal delimiters for a specific `language_id`, avoiding
+/// C++ `R"(...)"` paren stripping on non-C++ languages such as Python.
+pub fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+
+    if is_cpp_language(language_id)
+        && let Some((_, _, content)) = parse_cpp_raw_string(trimmed)
+    {
+        return content;
+    }
+
+    if is_rust_language(language_id)
+        && let Some((_, _, content)) = parse_rust_raw_string(trimmed)
+    {
+        return content;
+    }
+
+    let candidate = strip_literal_prefix(trimmed);
+
+    for delim in ["\"\"\"", "'''", "\"", "'", "`"] {
+        if candidate.len() >= delim.len() * 2
+            && let Some(rest) = candidate.strip_prefix(delim)
+            && let Some(inner) = rest.strip_suffix(delim)
+        {
+            return inner;
+        }
+    }
+
+    trimmed
+}
+
 /// Format a translated string back into its original literal delimiter style using
 /// `language_id` for language-specific raw string rules (such as Python raw strings and
 /// Go backtick literals, where backslashes are never escaped).
@@ -75,9 +109,11 @@ pub fn format_string_replacement_for_language(
     let trailing = &raw_text[raw_text.len().saturating_sub(trail_len)..];
     let trimmed = raw_text.trim();
 
-    let formatted = if let Some(cpp_raw) = format_cpp_raw_string(trimmed, translated) {
+    let formatted = if is_cpp_language(language_id)
+        && let Some(cpp_raw) = format_cpp_raw_string(trimmed, translated)
+    {
         cpp_raw
-    } else if !is_python_language(language_id)
+    } else if is_rust_language(language_id)
         && let Some(raw_replaced) = format_rust_raw_string(trimmed, translated)
     {
         raw_replaced
@@ -158,8 +194,8 @@ fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
     };
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     let after_hashes = &rest[hashes..];
-    // Leave Python raw triple-quoted strings (r"""...""" / r'''...''') to triple-quote handling.
-    if hashes == 0 && prefix_tag == "r" && is_python_raw_triple_quote(after_hashes) {
+    // Leave Python raw triple-quoted strings (r"""...""" / br"""...""" / etc.) to triple-quote handling.
+    if hashes == 0 && matches!(prefix_tag, "r" | "br") && is_python_raw_triple_quote(after_hashes) {
         return None;
     }
     let inner = after_hashes.strip_prefix('"')?;
@@ -261,6 +297,26 @@ fn format_delimited_string(trimmed: &str, translated: &str, language_id: &str) -
             let escaped = escape_single_delimited(translated, '"', StringNewlineMode::Escape);
             return Some(format!("\"{escaped}\""));
         }
+        if quote == '\'' && prefix.is_empty() {
+            if is_shell_language(language_id) {
+                let escaped = translated.replace('\'', "'\\''");
+                return Some(format!("'{escaped}'"));
+            }
+            if is_doubled_single_quote_language(language_id) {
+                let escaped = translated.replace('\'', "''");
+                return Some(format!("'{escaped}'"));
+            }
+            if is_toml_language(language_id) {
+                if !translated.contains('\'')
+                    && !translated.contains('\n')
+                    && !translated.contains('\r')
+                {
+                    return Some(format!("'{translated}'"));
+                }
+                let escaped = escape_single_delimited(translated, '"', StringNewlineMode::Escape);
+                return Some(format!("\"{escaped}\""));
+            }
+        }
         let newline_mode = if quote == '`' {
             StringNewlineMode::Preserve
         } else {
@@ -294,9 +350,31 @@ fn is_go_language(language_id: &str) -> bool {
     trimmed.eq_ignore_ascii_case("go") || trimmed.eq_ignore_ascii_case("golang")
 }
 
-fn is_python_language(language_id: &str) -> bool {
-    let trimmed = language_id.trim();
-    trimmed.eq_ignore_ascii_case("python") || trimmed.eq_ignore_ascii_case("py")
+fn is_cpp_language(language_id: &str) -> bool {
+    let id = language_id.trim().to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hxx" | "hh" | "h" | "objcpp" | "cuda" | "cu"
+    )
+}
+
+fn is_rust_language(language_id: &str) -> bool {
+    let id = language_id.trim().to_ascii_lowercase();
+    matches!(id.as_str(), "rust" | "rs")
+}
+
+fn is_shell_language(language_id: &str) -> bool {
+    let id = language_id.trim().to_ascii_lowercase();
+    matches!(id.as_str(), "bash" | "sh" | "zsh" | "shellscript")
+}
+
+fn is_doubled_single_quote_language(language_id: &str) -> bool {
+    let id = language_id.trim().to_ascii_lowercase();
+    matches!(id.as_str(), "sql" | "yaml" | "yml" | "powershell" | "ps1")
+}
+
+fn is_toml_language(language_id: &str) -> bool {
+    language_id.trim().eq_ignore_ascii_case("toml")
 }
 
 fn has_odd_trailing_backslashes(s: &str) -> bool {
@@ -423,12 +501,15 @@ pub fn is_meaningful_string(text: &str) -> bool {
         return false;
     }
 
+    if TEMPLATE_INTERP_RE.is_match(content) {
+        return false;
+    }
+
     if !has_whitespace {
         if URL_RE.is_match(content)
             || UUID_RE.is_match(content)
             || HEX_RE.is_match(content)
             || PATH_RE.is_match(content)
-            || TEMPLATE_INTERP_RE.is_match(content)
         {
             return false;
         }
@@ -774,6 +855,44 @@ mod tests {
             format_string_replacement_for_language("'''hello'''", "包含 ''' 三引号", "python"),
             "'''包含 \\'\\'\\' 三引号'''",
             "Python triple single-quoted string escapes embedded delimiter"
+        );
+    }
+
+    #[test]
+    fn language_scoped_raw_and_single_quoted_formatting_and_spaced_template_interp() {
+        assert_eq!(
+            strip_string_quotes_for_language(r#"R"(hello)""#, "python"),
+            "(hello)",
+            "Python R\"(...)\" must keep surrounding parens"
+        );
+        assert_eq!(
+            format_string_replacement_for_language(r#"R"(hello)""#, "(你好)", "python"),
+            r#"R"(你好)""#,
+            "Python raw double-quoted string must not use C++ raw string formatter"
+        );
+        assert_eq!(
+            format_string_replacement_for_language(r#"r"hello""#, "a\"b", "python"),
+            r#""a\"b""#,
+            "Python raw string must not use Rust raw string formatter"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("'hello'", "it's ok", "bash"),
+            "'it'\\''s ok'",
+            "Bash single quotes escape apostrophe as '\\''"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("'hello'", "it's ok", "sql"),
+            "'it''s ok'",
+            "SQL single quotes escape apostrophe by doubling"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("'hello'", "it's ok", "toml"),
+            "\"it's ok\"",
+            "TOML literal single quote falls back to double quotes when containing apostrophe"
+        );
+        assert!(
+            !is_meaningful_string("\"${user.first + user.last}\""),
+            "template interpolation containing spaces must be rejected"
         );
     }
 }

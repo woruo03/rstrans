@@ -80,13 +80,14 @@ impl fmt::Display for RequestId {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
     /// Protocol version string (must be `"2.0"`).
+    #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     pub jsonrpc: String,
     /// Unique request identifier echoed in the response.
     pub id: RequestId,
     /// Target RPC method name.
     pub method: String,
     /// JSON method parameters.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,
 }
 
@@ -155,6 +156,37 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
+fn deserialize_jsonrpc_version<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    if version != JSONRPC_VERSION {
+        return Err(de::Error::custom(format!(
+            "invalid JSON-RPC version: expected {JSONRPC_VERSION:?}, found {version:?}"
+        )));
+    }
+    Ok(version)
+}
+
+#[derive(Default)]
+enum PresentId {
+    #[default]
+    Missing,
+    Null,
+    Id(RequestId),
+}
+
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<PresentId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Option::<RequestId>::deserialize(deserializer)? {
+        Some(id) => PresentId::Id(id),
+        None => PresentId::Null,
+    })
+}
+
 fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: Deserializer<'de>,
@@ -185,8 +217,8 @@ impl<'de> Deserialize<'de> for RpcResponse {
         #[derive(Deserialize)]
         struct RawRpcResponse {
             jsonrpc: String,
-            #[serde(default)]
-            id: Option<RequestId>,
+            #[serde(default, deserialize_with = "deserialize_present_id")]
+            id: PresentId,
             #[serde(default, deserialize_with = "deserialize_present_value")]
             result: Option<Value>,
             #[serde(default, deserialize_with = "deserialize_present_error")]
@@ -200,10 +232,22 @@ impl<'de> Deserialize<'de> for RpcResponse {
                 raw.jsonrpc
             )));
         }
+        let id = match raw.id {
+            PresentId::Missing => {
+                return Err(de::Error::custom("response must contain an id field"));
+            }
+            PresentId::Null => None,
+            PresentId::Id(id) => Some(id),
+        };
+        if raw.result.is_some() && id.is_none() {
+            return Err(de::Error::custom(
+                "response with result must have a non-null id",
+            ));
+        }
         match (raw.result.is_some(), raw.error.is_some()) {
             (true, false) | (false, true) => Ok(Self {
                 jsonrpc: raw.jsonrpc,
-                id: raw.id,
+                id,
                 result: raw.result,
                 error: raw.error,
             }),
@@ -260,11 +304,12 @@ impl RpcResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcNotification {
     /// Protocol version string (always `"2.0"`).
+    #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     pub jsonrpc: String,
     /// Notification method name.
     pub method: String,
     /// JSON notification parameters.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,
 }
 
@@ -342,6 +387,11 @@ impl IncomingMessage {
         };
 
         let params = object.remove("params").unwrap_or(Value::Null);
+        if matches!(params, Value::Bool(_) | Value::Number(_) | Value::String(_)) {
+            return Err(ProtocolError::InvalidMessage(
+                "params field must be an object or array".to_owned(),
+            ));
+        }
 
         match object.remove("id") {
             None => Ok(Self::Notification(RpcNotification {
@@ -492,6 +542,74 @@ mod tests {
             RequestId::String("abc".to_owned()).to_string(),
             "abc",
             "string RequestId Display"
+        );
+    }
+
+    #[test]
+    fn rpc_response_requires_id_and_non_null_id_for_result() {
+        let err_null_id: RpcResponse = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#,
+        )
+        .expect("error response may have null id");
+        assert_eq!(err_null_id.id, None, "null id should deserialize as None");
+
+        for invalid in [
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RpcResponse>(invalid).is_err(),
+                "invalid response id must be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn params_validation_serialization_and_direct_version_check() {
+        let null_params = IncomingMessage::parse_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":null}"#,
+        )
+        .expect("null params remain tolerated for request");
+        assert!(matches!(null_params, IncomingMessage::Request(_)));
+
+        for invalid in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":42}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":"oops"}"#,
+            r#"{"jsonrpc":"2.0","method":"doc/close","params":123}"#,
+        ] {
+            assert!(
+                IncomingMessage::parse_line(invalid).is_err(),
+                "primitive params must be rejected: {invalid}"
+            );
+        }
+
+        let req = RpcRequest::new(RequestId::Number(1), methods::CACHE_CLEAR, Value::Null);
+        let serialized_req = serde_json::to_value(&req).expect("serialize request");
+        assert!(
+            serialized_req.get("params").is_none(),
+            "null request params should be omitted"
+        );
+
+        let notif = RpcNotification::new(methods::DOC_CLOSE, Value::Null);
+        let serialized_notif = serde_json::to_value(&notif).expect("serialize notification");
+        assert!(
+            serialized_notif.get("params").is_none(),
+            "null notification params should be omitted"
+        );
+
+        assert!(
+            serde_json::from_str::<RpcRequest>(
+                r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#
+            )
+            .is_err(),
+            "direct RpcRequest deserialize must reject invalid version"
+        );
+        assert!(
+            serde_json::from_str::<RpcNotification>(r#"{"jsonrpc":"1.0","method":"doc/close"}"#)
+                .is_err(),
+            "direct RpcNotification deserialize must reject invalid version"
         );
     }
 }

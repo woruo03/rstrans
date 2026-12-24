@@ -3,14 +3,14 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use rstrans_protocol::config::CacheConfig;
 use rstrans_protocol::types::{CacheStatsResponse, HistoryEntry};
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::CacheError;
 use crate::key::CacheKey;
@@ -56,6 +56,7 @@ impl Clock for SystemClock {
 struct L1Entry {
     translated: String,
     created_at: i64,
+    commit_seq: u64,
 }
 
 struct L1State {
@@ -83,8 +84,13 @@ impl L1State {
         }
     }
 
-    fn insert(&mut self, digest: String, translated: String, created_at: i64) {
+    fn insert(&mut self, digest: String, translated: String, created_at: i64, commit_seq: u64) {
         if self.cap.is_none() {
+            return;
+        }
+        if let Some(existing) = self.cache.peek(&digest)
+            && existing.commit_seq > commit_seq
+        {
             return;
         }
         let _ = self.cache.put(
@@ -92,6 +98,7 @@ impl L1State {
             L1Entry {
                 translated,
                 created_at,
+                commit_seq,
             },
         );
     }
@@ -126,7 +133,7 @@ struct Inner {
     l1: Mutex<L1State>,
     worker_tx: mpsc::Sender<WorkerCommand>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
-    shutdown_done: OnceCell<Option<String>>,
+    shutdown_rx: OnceLock<watch::Receiver<Option<Result<(), String>>>>,
     closed: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -180,7 +187,7 @@ impl TranslationCache {
                 l1: Mutex::new(L1State::new(config)),
                 worker_tx,
                 worker_handle: Mutex::new(Some(handle)),
-                shutdown_done: OnceCell::new(),
+                shutdown_rx: OnceLock::new(),
                 closed: AtomicBool::new(false),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -239,13 +246,14 @@ impl TranslationCache {
                     pending.push(LookupRequest { index, digest });
                 }
             }
+            if pending.is_empty() {
+                if l1_hits > 0 {
+                    self.inner.hits.fetch_add(l1_hits, Ordering::Relaxed);
+                }
+                return Ok(results);
+            }
             (ttl_days, start_gen, start_clear_epoch)
         };
-
-        if pending.is_empty() {
-            self.inner.hits.fetch_add(l1_hits, Ordering::Relaxed);
-            return Ok(results);
-        }
 
         let pending_len = u64::try_from(pending.len()).unwrap_or(u64::MAX);
         let l2_hits = self
@@ -260,28 +268,26 @@ impl TranslationCache {
         let l2_hit_count = u64::try_from(l2_hits.len()).unwrap_or(u64::MAX);
         let miss_count = pending_len.saturating_sub(l2_hit_count);
 
-        let same_clear_epoch = {
+        {
             let mut l1 = self.lock_l1()?;
             let can_promote = l1.config.enabled && l1.cap.is_some() && l1.generation == start_gen;
             let same_epoch = l1.clear_epoch == start_clear_epoch;
             for hit in l2_hits {
                 if can_promote {
-                    l1.insert(hit.digest, hit.translated.clone(), hit.created_at);
+                    l1.insert(hit.digest, hit.translated.clone(), hit.created_at, 0);
                 }
                 if let Some(slot) = results.get_mut(hit.index) {
                     *slot = Some(hit.translated);
                 }
             }
-            same_epoch
-        };
-
-        if same_clear_epoch {
-            let total_hits = l1_hits.saturating_add(l2_hit_count);
-            if total_hits > 0 {
-                self.inner.hits.fetch_add(total_hits, Ordering::Relaxed);
-            }
-            if miss_count > 0 {
-                self.inner.misses.fetch_add(miss_count, Ordering::Relaxed);
+            if same_epoch {
+                let total_hits = l1_hits.saturating_add(l2_hit_count);
+                if total_hits > 0 {
+                    self.inner.hits.fetch_add(total_hits, Ordering::Relaxed);
+                }
+                if miss_count > 0 {
+                    self.inner.misses.fetch_add(miss_count, Ordering::Relaxed);
+                }
             }
         }
         Ok(results)
@@ -347,13 +353,14 @@ impl TranslationCache {
 
         // Commit L2 before updating L1 so SQLite failures or concurrent shutdown
         // never leave uncommitted entries in memory.
-        self.send_command(|reply| WorkerCommand::PutBatch {
-            records,
-            now_secs,
-            max_disk_entries,
-            reply,
-        })
-        .await?;
+        let commit_seq = self
+            .send_command(|reply| WorkerCommand::PutBatch {
+                records,
+                now_secs,
+                max_disk_entries,
+                reply,
+            })
+            .await?;
 
         let mut l1 = self.lock_l1()?;
         if !self.inner.closed.load(Ordering::Acquire)
@@ -362,7 +369,7 @@ impl TranslationCache {
         {
             l1.generation = l1.generation.wrapping_add(1);
             for (digest, translated) in l1_staged {
-                l1.insert(digest, translated, now_secs);
+                l1.insert(digest, translated, now_secs, commit_seq);
             }
         }
         Ok(())
@@ -391,16 +398,15 @@ impl TranslationCache {
     /// Clear all cached translations from L1 and L2 and reset hit/miss counters.
     pub async fn clear(&self) -> Result<(), CacheError> {
         self.ensure_open()?;
-        {
-            let mut l1 = self.lock_l1()?;
-            l1.cache.clear();
-            l1.generation = l1.generation.wrapping_add(1);
-            l1.clear_epoch = l1.clear_epoch.wrapping_add(1);
-        }
+        self.send_command(|reply| WorkerCommand::ClearTranslations { reply })
+            .await?;
+        let mut l1 = self.lock_l1()?;
+        l1.cache.clear();
+        l1.generation = l1.generation.wrapping_add(1);
+        l1.clear_epoch = l1.clear_epoch.wrapping_add(1);
         self.inner.hits.store(0, Ordering::Relaxed);
         self.inner.misses.store(0, Ordering::Relaxed);
-        self.send_command(|reply| WorkerCommand::ClearTranslations { reply })
-            .await
+        Ok(())
     }
 
     /// Append a translation entry to persistent history and prune entries beyond `max_entries`.
@@ -456,55 +462,62 @@ impl TranslationCache {
 
     /// Flush the WAL checkpoint, stop the SQLite worker thread, and join it cleanly.
     ///
-    /// Concurrent and subsequent callers all wait until shutdown finishes and observe
-    /// the same failure if checkpointing or worker join fails.
+    /// This method is cancel-safe and idempotent: the shutdown runs in a single
+    /// background task, and concurrent or subsequent callers all wait on the same
+    /// completion signal and observe the same result.
     pub async fn shutdown(&self) -> Result<(), CacheError> {
-        let mut first_err: Option<CacheError> = None;
-        let stored_err = self
+        let mut rx = self
             .inner
-            .shutdown_done
-            .get_or_init(|| async {
+            .shutdown_rx
+            .get_or_init(|| {
                 self.inner.closed.store(true, Ordering::Release);
+                let (tx, rx) = watch::channel(None);
+                let inner = Arc::clone(&self.inner);
+                tokio::spawn(async move {
+                    let mut first_err: Option<String> = None;
 
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let send_result = self
-                    .inner
-                    .worker_tx
-                    .send(WorkerCommand::Shutdown {
-                        reply: Some(reply_tx),
-                    })
-                    .await;
-                let checkpoint_result = if send_result.is_ok() {
-                    reply_rx.await.unwrap_or(Err(CacheError::WorkerClosed))
-                } else {
-                    Ok(())
-                };
-                if let Err(err) = checkpoint_result {
-                    first_err = Some(err);
-                }
-
-                let handle = self
-                    .inner
-                    .worker_handle
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.take());
-                if let Some(handle) = handle {
-                    let join_res = tokio::task::spawn_blocking(move || handle.join()).await;
-                    if !matches!(join_res, Ok(Ok(()))) && first_err.is_none() {
-                        first_err = Some(CacheError::WorkerPanicked);
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let send_result = inner
+                        .worker_tx
+                        .send(WorkerCommand::Shutdown {
+                            reply: Some(reply_tx),
+                        })
+                        .await;
+                    let checkpoint_result = if send_result.is_ok() {
+                        reply_rx.await.unwrap_or(Err(CacheError::WorkerClosed))
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = checkpoint_result {
+                        first_err = Some(err.to_string());
                     }
-                }
-                first_err.as_ref().map(ToString::to_string)
-            })
-            .await;
 
-        if let Some(err) = first_err {
-            Err(err)
-        } else if let Some(msg) = stored_err {
-            Err(CacheError::ShutdownFailed(msg.clone()))
-        } else {
-            Ok(())
+                    let handle = inner
+                        .worker_handle
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+                    if let Some(handle) = handle {
+                        let join_res = tokio::task::spawn_blocking(move || handle.join()).await;
+                        if !matches!(join_res, Ok(Ok(()))) && first_err.is_none() {
+                            first_err = Some(CacheError::WorkerPanicked.to_string());
+                        }
+                    }
+
+                    let outcome = first_err.map_or(Ok(()), Err);
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            })
+            .clone();
+
+        if rx.wait_for(Option::is_some).await.is_err() {
+            return Err(CacheError::WorkerPanicked);
+        }
+        match rx.borrow().as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(msg)) => Err(CacheError::ShutdownFailed(msg.clone())),
+            None => Err(CacheError::WorkerPanicked),
         }
     }
 
@@ -1372,10 +1385,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_propagates_error_to_subsequent_callers() {
         let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
-        let _ = cache
-            .inner
-            .shutdown_done
-            .set(Some("checkpoint failed".to_owned()));
+        let (_tx, rx) = watch::channel(Some(Err("checkpoint failed".to_owned())));
+        let _ = cache.inner.shutdown_rx.set(rx);
 
         let err = cache
             .shutdown()
@@ -1384,6 +1395,77 @@ mod tests {
         assert!(
             matches!(err, CacheError::ShutdownFailed(ref msg) if msg.contains("checkpoint failed")),
             "expected ShutdownFailed with message, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_cancel_safe_and_idempotent() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
+        cache.put(&key("cancel-safe"), "安全").await.unwrap();
+        {
+            let fut = cache.shutdown();
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                () = std::future::ready(()) => {},
+                res = &mut fut => {
+                    assert!(res.is_ok(), "unexpected shutdown error: {res:?}");
+                }
+            }
+        }
+        cache.shutdown().await.unwrap();
+        assert!(
+            matches!(
+                cache.get(&key("cancel-safe")).await,
+                Err(CacheError::WorkerClosed)
+            ),
+            "cache must stay closed after cancelled-then-retried shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn l1_rejects_older_commit_seq_overwrite() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).unwrap();
+        let k = key("race-seq");
+        let digest = k.digest();
+        {
+            let mut l1 = cache.lock_l1().unwrap();
+            l1.insert(digest.clone(), "newer".to_owned(), 100, 5);
+            l1.insert(digest.clone(), "older".to_owned(), 100, 3);
+            l1.insert(digest.clone(), "from-l2".to_owned(), 100, 0);
+            assert_eq!(
+                l1.cache.peek(&digest).map(|e| e.translated.as_str()),
+                Some("newer"),
+                "older commit_seq and L2 promotion must not clobber newer L1 entry"
+            );
+            l1.insert(digest.clone(), "newest".to_owned(), 100, 6);
+            assert_eq!(
+                l1.cache.peek(&digest).map(|e| e.translated.as_str()),
+                Some("newest"),
+                "higher commit_seq must update L1 entry"
+            );
+        }
+        cache.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_rejects_negative_version() {
+        let temp = TempDbPath::new("negative-version");
+        if let Some(parent) = temp.path().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(temp.path()).unwrap();
+            conn.execute_batch("PRAGMA user_version = -1;").unwrap();
+        }
+        let err = TranslationCache::open(
+            CacheBackend::Persistent(temp.path().clone()),
+            CacheConfig::default(),
+        )
+        .expect_err("negative schema version must be rejected");
+        assert!(
+            matches!(err, CacheError::UnsupportedSchemaVersion(-1)),
+            "expected UnsupportedSchemaVersion(-1), got {err:?}"
         );
     }
 

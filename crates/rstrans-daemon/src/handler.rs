@@ -7,7 +7,7 @@ use dashmap::mapref::entry::Entry;
 use rstrans_cache::HistoryRecord;
 use rstrans_engine::error::EngineError;
 use rstrans_engine::lang::{
-    detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
+    base_lang, detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
 };
 use rstrans_engine::pipeline::{BatchTranslateRequest, PartialBatchOutcome, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
@@ -60,7 +60,7 @@ pub(crate) fn handle_notification(state: &Arc<DaemonState>, notif: RpcNotificati
         },
         methods::CANCEL_REQUEST => match parse_params::<CancelParams>(notif.params) {
             Ok(params) => {
-                if let Some((_, tracked)) = state.in_flight.remove(&params.id) {
+                if let Some(tracked) = state.in_flight.get(&params.id) {
                     tracked.token.cancel();
                     tracing::debug!(id = %params.id, "cancelled in-flight request");
                 }
@@ -312,7 +312,7 @@ async fn hover_for_selection(
     original_text: String,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    let target_lang = resolve_target_lang(cfg, &original_text);
+    let (source_lang, target_lang) = resolve_lang_pair(cfg, &original_text);
 
     let skip_flag = if cfg.edit_assist.bidirectional_replace {
         SkipTargetLang::Disabled
@@ -324,7 +324,7 @@ async fn hover_for_selection(
         .engine
         .translate_single(
             &original_text,
-            Some(cfg.languages.source.as_str()),
+            Some(source_lang.as_str()),
             Some(target_lang.as_str()),
             skip_flag,
             cancel,
@@ -422,6 +422,22 @@ async fn hover_for_string(
         replacement_text,
         skipped,
     })
+}
+
+fn resolve_lang_pair(cfg: &RuntimeConfig, text: &str) -> (String, String) {
+    let target = resolve_target_lang(cfg, text);
+    let source = if cfg.edit_assist.bidirectional_replace
+        && base_lang(&cfg.languages.source) == base_lang(&target)
+    {
+        if base_lang(&cfg.languages.target) == base_lang(&target) {
+            "auto".to_owned()
+        } else {
+            cfg.languages.target.clone()
+        }
+    } else {
+        cfg.languages.source.clone()
+    };
+    (source, target)
 }
 
 fn resolve_target_lang(cfg: &RuntimeConfig, text: &str) -> String {
@@ -696,13 +712,13 @@ async fn handle_replace(
     check_doc_version(&doc, req.version)?;
 
     let target = resolve_replace_target(&doc, &req)?;
-    let target_lang = resolve_target_lang(&cfg, &target.source_text);
+    let (source_lang, target_lang) = resolve_lang_pair(&cfg, &target.source_text);
 
     let item = state
         .engine
         .translate_single(
             &target.source_text,
-            Some(cfg.languages.source.as_str()),
+            Some(source_lang.as_str()),
             Some(target_lang.as_str()),
             SkipTargetLang::Disabled,
             cancel,
@@ -1257,6 +1273,30 @@ mod tests {
     }
 
     #[test]
+    fn resolve_lang_pair_avoids_same_source_and_target_in_bidirectional_mode() {
+        let mut cfg = rstrans_protocol::config::RuntimeConfig::default();
+        cfg.languages.source = "en".to_owned();
+        cfg.languages.target = "zh-CN".to_owned();
+        cfg.languages.secondary = "en".to_owned();
+        cfg.edit_assist.bidirectional_replace = true;
+
+        assert_eq!(
+            super::resolve_lang_pair(&cfg, "这是一段中文注释"),
+            ("zh-CN".to_owned(), "en".to_owned())
+        );
+        assert_eq!(
+            super::resolve_lang_pair(&cfg, "Reset state to empty"),
+            ("en".to_owned(), "zh-CN".to_owned())
+        );
+
+        cfg.languages.source = "zh-CN".to_owned();
+        assert_eq!(
+            super::resolve_lang_pair(&cfg, "Reset state to empty"),
+            ("auto".to_owned(), "zh-CN".to_owned())
+        );
+    }
+
+    #[test]
     fn error_mappers_assign_expected_rpc_codes() {
         use rstrans_engine::error::EngineError;
         use rstrans_extract::ExtractError;
@@ -1330,5 +1370,53 @@ mod tests {
             INVALID_PARAMS,
             "version mismatch should return INVALID_PARAMS"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_request_keeps_entry_until_guard_drops() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (tx_resp, _rx_resp) = mpsc::channel(4);
+        let sink = crate::logging::LogSink::new();
+        let log_ctrl =
+            crate::logging::init_tracing(rstrans_protocol::config::LogLevel::Error, sink);
+        let (state, doc_worker) = crate::state::DaemonState::new(
+            rstrans_cache::CacheBackend::InMemory,
+            rstrans_protocol::config::RuntimeConfig::default(),
+            tx_resp,
+            log_ctrl,
+        )
+        .expect("init daemon state");
+
+        let req_id = rstrans_protocol::rpc::RequestId::Number(99);
+        let (guard, cancel) = super::InFlightGuard::register(
+            Arc::clone(&state),
+            req_id.clone(),
+            &state.shutdown_token,
+        )
+        .expect("register request");
+        super::handle_notification(
+            &state,
+            rstrans_protocol::rpc::RpcNotification::new(
+                rstrans_protocol::rpc::methods::CANCEL_REQUEST,
+                serde_json::json!({ "id": 99 }),
+            ),
+        );
+        assert!(cancel.is_cancelled(), "cancel token must be cancelled");
+        assert!(
+            state.in_flight.contains_key(&req_id),
+            "entry must remain registered until InFlightGuard drops"
+        );
+        drop(guard);
+        assert!(
+            !state.in_flight.contains_key(&req_id),
+            "entry must be removed when InFlightGuard drops"
+        );
+
+        state.doc_queue.close();
+        let _ = state.cache.shutdown().await;
+        drop(state);
+        let _ = doc_worker.await;
     }
 }

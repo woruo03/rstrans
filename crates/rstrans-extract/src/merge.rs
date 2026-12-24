@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::ops::Range as ByteRange;
 
 use rstrans_protocol::types::{Position, Range};
+use unicode_width::UnicodeWidthStr;
 
 use crate::line_index::LineIndex;
 
@@ -90,6 +91,8 @@ pub struct CommentLineMeta {
     pub prefix: String,
     /// UTF-16 range covering this line's comment span (excluding leading indent so Browse replace preserves indentation).
     pub range: Range,
+    /// Display width of this line's comment content in terminal columns.
+    pub display_width: usize,
     /// Whether this line contains translatable prose or only block delimiters.
     pub role: CommentLineRole,
 }
@@ -389,6 +392,11 @@ fn finalize_line_group(group: &[PendingLine]) -> Option<CommentBlock> {
                 indent: line.indent.clone(),
                 prefix: line.prefix.clone(),
                 range: line.line_range,
+                display_width: if role == CommentLineRole::Content {
+                    line.body.width()
+                } else {
+                    0
+                },
                 role,
             }
         })
@@ -478,6 +486,11 @@ fn build_block_from_raw(
                 indent: indent.clone(),
                 prefix: prefix.clone(),
                 range: line_index.byte_range_to_range(start_off..end_off),
+                display_width: if role == CommentLineRole::Content {
+                    body.width()
+                } else {
+                    0
+                },
                 role,
             })
         })
@@ -521,15 +534,23 @@ fn build_block_comment(
         .strip_suffix(close.as_str())
         .unwrap_or(after_open);
 
-    let (bodies, line_prefixes, line_roles) = split_block_comment_lines(inner, open, close);
+    let (bodies, line_prefixes, line_roles, line_widths) =
+        split_block_comment_lines(inner, open, close);
 
     let clean_text = join_paragraphs(bodies.iter().map(String::as_str));
     if clean_text.trim().is_empty() {
         return None;
     }
 
-    let original_lines =
-        build_block_line_metas(raw, text, line_index, &indent, &line_prefixes, &line_roles);
+    let original_lines = build_block_line_metas(
+        raw,
+        text,
+        line_index,
+        &indent,
+        &line_prefixes,
+        &line_roles,
+        &line_widths,
+    );
     let line_ending = detect_line_ending(text, line_index, raw.start_line, raw.end_line);
 
     Some(CommentBlock {
@@ -556,10 +577,12 @@ fn split_block_comment_lines(
     inner: &str,
     open: &str,
     close: &str,
-) -> (Vec<String>, Vec<String>, Vec<CommentLineRole>) {
+) -> (Vec<String>, Vec<String>, Vec<CommentLineRole>, Vec<usize>) {
     let mut bodies = Vec::new();
     let mut line_prefixes = Vec::new();
     let mut line_roles = Vec::new();
+    let mut line_widths = Vec::new();
+    let mut line_has_content = Vec::new();
     let allow_stars = supports_star_margin(open);
     let split_lines: Vec<&str> = inner.split('\n').collect();
     let total = split_lines.len();
@@ -569,41 +592,70 @@ fn split_block_comment_lines(
         let trimmed = piece.trim();
         if idx == 0 {
             line_prefixes.push(open.to_owned());
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !is_decorative_comment_line(trimmed) {
                 bodies.push(trimmed.to_owned());
                 line_roles.push(CommentLineRole::Content);
+                line_widths.push(trimmed.width());
+                line_has_content.push(true);
             } else if total == 1 {
                 bodies.push(String::new());
                 line_roles.push(CommentLineRole::DelimiterOnly);
+                line_widths.push(0);
+                line_has_content.push(false);
             } else {
                 line_roles.push(CommentLineRole::DelimiterOnly);
+                line_widths.push(0);
+                line_has_content.push(false);
             }
         } else if idx + 1 == total && trimmed.is_empty() {
             line_prefixes.push(close.to_owned());
             line_roles.push(CommentLineRole::DelimiterOnly);
+            line_widths.push(0);
+            line_has_content.push(false);
         } else if allow_stars && let Some(after_star) = trimmed.strip_prefix('*') {
             line_prefixes.push("*".to_owned());
             let body = after_star.trim();
-            if is_decorative_comment_line(body) {
+            if body.is_empty() || is_decorative_comment_line(body) {
                 bodies.push(String::new());
                 line_roles.push(CommentLineRole::DelimiterOnly);
+                line_widths.push(0);
+                line_has_content.push(false);
             } else {
                 bodies.push(body.to_owned());
                 line_roles.push(CommentLineRole::Content);
+                line_widths.push(body.width());
+                line_has_content.push(true);
             }
         } else {
             line_prefixes.push(String::new());
-            if is_decorative_comment_line(trimmed) {
+            if trimmed.is_empty() || is_decorative_comment_line(trimmed) {
                 bodies.push(String::new());
                 line_roles.push(CommentLineRole::DelimiterOnly);
+                line_widths.push(0);
+                line_has_content.push(false);
             } else {
                 bodies.push(trimmed.to_owned());
                 line_roles.push(CommentLineRole::Content);
+                line_widths.push(trimmed.width());
+                line_has_content.push(true);
             }
         }
     }
 
-    (bodies, line_prefixes, line_roles)
+    // Keep interior blank lines as paragraph separators (Content), while ensuring
+    // leading and trailing blank/decorative lines are marked DelimiterOnly.
+    let first_content = line_has_content.iter().position(|&c| c);
+    let last_content = line_has_content.iter().rposition(|&c| c);
+    if let (Some(lo), Some(hi)) = (first_content, last_content) {
+        for idx in (lo + 1)..hi {
+            if !line_has_content[idx] && line_prefixes[idx] == "*" {
+                // Restore interior blank `*` line role to Content for paragraph alignment.
+                line_roles[idx] = CommentLineRole::Content;
+            }
+        }
+    }
+
+    (bodies, line_prefixes, line_roles, line_widths)
 }
 
 fn build_block_line_metas(
@@ -613,6 +665,7 @@ fn build_block_line_metas(
     indent: &str,
     line_prefixes: &[String],
     line_roles: &[CommentLineRole],
+    line_widths: &[usize],
 ) -> Vec<CommentLineMeta> {
     let mut original_lines = Vec::new();
     for line_no in raw.start_line..=raw.end_line {
@@ -640,11 +693,13 @@ fn build_block_line_metas(
             .get(idx)
             .copied()
             .unwrap_or(CommentLineRole::Content);
+        let display_width = line_widths.get(idx).copied().unwrap_or(0);
         original_lines.push(CommentLineMeta {
             line: line_no,
             indent: indent.to_owned(),
             prefix,
             range: line_index.byte_range_to_range(start_off..end_off),
+            display_width,
             role,
         });
     }
@@ -792,12 +847,16 @@ fn nested_open_delimiter(open: &str) -> Option<&'static str> {
 }
 
 fn neutralize_delimiter(text: &mut Cow<'_, str>, delim: &str) {
-    if delim.len() < 2 || !text.contains(delim) {
+    if delim.len() < 2 || delim.contains(' ') || !text.contains(delim) {
         return;
     }
     let split_at = line_safe_split_len(delim);
     let safe = format!("{} {}", &delim[..split_at], &delim[split_at..]);
-    *text = Cow::Owned(text.replace(delim, &safe));
+    let mut owned = text.replace(delim, &safe);
+    while owned.contains(delim) {
+        owned = owned.replace(delim, &safe);
+    }
+    *text = Cow::Owned(owned);
 }
 
 fn sanitize_block_delimiters<'a>(line: &'a str, open: &str, close: &str) -> Cow<'a, str> {
@@ -1276,6 +1335,50 @@ mod tests {
             blocks[0].original_lines[2].role,
             CommentLineRole::Content,
             "content line marked Content"
+        );
+    }
+
+    #[test]
+    fn neutralizes_repeated_lua_close_delimiter_and_marks_decorative_first_line() {
+        let mut s = Cow::Borrowed("a]]]b");
+        neutralize_delimiter(&mut s, "]]");
+        assert!(
+            !s.contains("]]"),
+            "repeated Lua ]]] must be completely neutralized: {s}"
+        );
+
+        let src = "/*========\n *\n * Real doc\n *\n */";
+        let idx = LineIndex::new(src);
+        let raw = vec![RawComment {
+            byte_range: 0..src.len(),
+            start_line: 0,
+            end_line: 4,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: src.to_owned(),
+        }];
+        let blocks = merge_comments(raw, src, &idx);
+        assert_eq!(
+            blocks[0].original_lines[0].role,
+            CommentLineRole::DelimiterOnly,
+            "decorative first line must be DelimiterOnly"
+        );
+        assert_eq!(
+            blocks[0].original_lines[1].role,
+            CommentLineRole::DelimiterOnly,
+            "leading blank * line must be DelimiterOnly"
+        );
+        assert_eq!(
+            blocks[0].original_lines[2].role,
+            CommentLineRole::Content,
+            "content line must be Content"
+        );
+        assert_eq!(
+            blocks[0].original_lines[3].role,
+            CommentLineRole::DelimiterOnly,
+            "trailing blank * line must be DelimiterOnly"
         );
     }
 }

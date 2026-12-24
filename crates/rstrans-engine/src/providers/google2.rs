@@ -168,9 +168,12 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
         })?;
 
     // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
+    // Require every element of `inner` to be an array so a single-item response like
+    // `[[["你好", "en"]]]` (where `inner` is `["你好", "en"]`) is not misparsed as a 2-item batch.
     if outer.len() == 1
         && let Some(inner) = outer.first_mut().and_then(serde_json::Value::as_array_mut)
         && inner.len() == expected_len
+        && inner.iter().all(serde_json::Value::is_array)
         && let Some(results) = take_google2_entries(inner)
     {
         return Ok(results);
@@ -252,6 +255,7 @@ mod tests {
             ("{}", 1),
             ("[[]]", 1),
             (r#"[["only-one"]]"#, 2),
+            (r#"[[["你好", "en"]]]"#, 2),
             ("[[123]]", 1),
         ] {
             assert!(

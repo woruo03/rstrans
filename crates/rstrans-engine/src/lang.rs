@@ -150,19 +150,62 @@ fn strip_non_prose_markup(text: &str) -> String {
     let mut i = 0;
     let mut at_token_boundary = true;
     let mut at_url_boundary = true;
+    let mut at_line_start = true;
 
     while i < bytes.len() {
         let rest = &text[i..];
 
-        // 1. Inline code span on a single line: `foo_bar`
-        if bytes[i] == b'`'
-            && let Some(rel_end) = rest[1..].find(['`', '\n', '\r'])
-            && rest.as_bytes()[1 + rel_end] == b'`'
-        {
-            i += rel_end + 2;
-            out.push(' ');
-            at_token_boundary = true;
-            at_url_boundary = true;
+        // 1. Backtick runs: fenced code blocks (n >= 3 at line start) and inline spans.
+        if bytes[i] == b'`' {
+            let mut n = 0;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            if n >= 3 && at_line_start {
+                if let Some(after_open_line) = rest[n..].find('\n') {
+                    let mut scan = i + n + after_open_line + 1;
+                    while scan < bytes.len() {
+                        let line_end = text[scan..]
+                            .find('\n')
+                            .map_or(bytes.len(), |rel| scan + rel + 1);
+                        let trimmed = skip_horizontal_spaces(bytes, scan);
+                        let mut ticks = 0;
+                        while trimmed + ticks < line_end && bytes[trimmed + ticks] == b'`' {
+                            ticks += 1;
+                        }
+                        if ticks >= n {
+                            scan = line_end;
+                            break;
+                        }
+                        scan = line_end;
+                    }
+                    i = scan;
+                } else {
+                    i = bytes.len();
+                }
+                out.push(' ');
+                at_token_boundary = true;
+                at_url_boundary = true;
+                at_line_start = true;
+                continue;
+            }
+
+            if let Some(end_idx) = find_matching_inline_backticks(bytes, i + n, n) {
+                i = end_idx;
+                out.push(' ');
+                at_token_boundary = true;
+                at_url_boundary = true;
+                at_line_start = false;
+                continue;
+            }
+
+            for _ in 0..n {
+                out.push('`');
+            }
+            i += n;
+            at_token_boundary = false;
+            at_url_boundary = false;
+            at_line_start = false;
             continue;
         }
 
@@ -178,6 +221,7 @@ fn strip_non_prose_markup(text: &str) -> String {
             out.push(' ');
             at_token_boundary = true;
             at_url_boundary = true;
+            at_line_start = false;
             continue;
         }
 
@@ -187,12 +231,18 @@ fn strip_non_prose_markup(text: &str) -> String {
             out.push(' ');
             at_token_boundary = true;
             at_url_boundary = true;
+            at_line_start = false;
             continue;
         }
 
         if let Some(ch) = rest.chars().next() {
             out.push(ch);
             i += ch.len_utf8();
+            if ch == '\n' || ch == '\r' {
+                at_line_start = true;
+            } else if ch != ' ' && ch != '\t' {
+                at_line_start = false;
+            }
             at_token_boundary = ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '"' | '\'');
             at_url_boundary = !ch.is_ascii_alphanumeric();
         } else {
@@ -201,6 +251,29 @@ fn strip_non_prose_markup(text: &str) -> String {
     }
 
     out
+}
+
+fn find_matching_inline_backticks(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'`' {
+            let mut count = 0;
+            while j + count < bytes.len() && bytes[j + count] == b'`' {
+                count += 1;
+            }
+            if count == run_len {
+                return Some(j + count);
+            }
+            j += count;
+        } else {
+            j += 1;
+        }
+    }
+    None
 }
 
 impl ScriptCounts {
@@ -268,12 +341,9 @@ pub fn detect_language(text: &str) -> &'static str {
         return "und";
     }
 
-    // Japanese mixes Hiragana/Katakana with Kanji; avoid integer-division false positives
-    // such as "a a a あ" (1 kana vs 3 latin).
-    if counts.kana > 0
-        && counts.kana + counts.cjk >= counts.hangul
-        && (counts.kana + counts.cjk) * 2 > counts.latin
-    {
+    // Japanese mixes Hiragana/Katakana with Kanji; compare against total letters
+    // so dominant Cyrillic/Arabic/Latin prose with a stray kana is not misclassified.
+    if counts.kana > 0 && (counts.kana + counts.cjk) * 10 >= total * 3 {
         return "ja";
     }
     if counts.hangul > 0 && counts.hangul * 3 >= total {
@@ -458,5 +528,19 @@ mod tests {
             resolve_bidirectional_target("@brief Get item count", "zh-CN", "en"),
             "zh-CN"
         );
+    }
+
+    #[test]
+    fn detects_cyrillic_over_stray_kana_and_strips_fenced_and_double_backticks() {
+        assert_eq!(
+            detect_language("Привет мир あ"),
+            "ru",
+            "stray kana inside Cyrillic prose must not override dominant script"
+        );
+        let fenced_zh =
+            "说明文字\n```rust\nlet very_long_english_identifier = foo_bar_baz();\n```\n完成";
+        assert_eq!(detect_language(fenced_zh), "zh");
+        let double_bt = "请查看 ``very_long_english_code_span`` 说明";
+        assert_eq!(detect_language(double_bt), "zh");
     }
 }

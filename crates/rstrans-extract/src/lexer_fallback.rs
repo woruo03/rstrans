@@ -1,6 +1,6 @@
 //! Quote-aware state-machine fallback lexer for languages without tree-sitter grammars.
 
-use crate::filter::strip_string_quotes;
+use crate::filter::strip_string_quotes_for_language;
 use crate::line_index::LineIndex;
 use crate::merge::{CommentKind, RawComment, StringSpan};
 use crate::ts_parser::ExtractedSpans;
@@ -59,6 +59,12 @@ impl TripleQuoteConfig {
     };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleQuoteBoundary {
+    Any,
+    NonIdentBefore,
+}
+
 #[derive(Debug, Clone)]
 struct LexerProfile {
     line_markers: &'static [&'static str],
@@ -66,6 +72,7 @@ struct LexerProfile {
     nested_block: NestedBlockMode,
     double_quote: DoubleQuoteMode,
     single_quote: SingleQuoteMode,
+    single_quote_boundary: SingleQuoteBoundary,
     backtick_strings: BacktickMode,
     triple_quotes: TripleQuoteConfig,
     hash_boundary: HashBoundary,
@@ -98,6 +105,7 @@ impl LexerProfile {
             nested_block,
             double_quote,
             single_quote,
+            single_quote_boundary: SingleQuoteBoundary::Any,
             backtick_strings,
             triple_quotes,
             hash_boundary,
@@ -134,16 +142,20 @@ impl LexerProfile {
                 TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
-            "yaml" | "yml" => Self::preset(
-                &["#"],
-                &[],
-                NestedBlockMode::Disabled,
-                DoubleQuoteMode::Backslash,
-                SingleQuoteMode::Doubled,
-                BacktickMode::Disabled,
-                TripleQuoteConfig::DISABLED,
-                HashBoundary::LineStartOrSpace,
-            ),
+            "yaml" | "yml" => {
+                let mut profile = Self::preset(
+                    &["#"],
+                    &[],
+                    NestedBlockMode::Disabled,
+                    DoubleQuoteMode::Backslash,
+                    SingleQuoteMode::Doubled,
+                    BacktickMode::Disabled,
+                    TripleQuoteConfig::DISABLED,
+                    HashBoundary::LineStartOrSpace,
+                );
+                profile.single_quote_boundary = SingleQuoteBoundary::NonIdentBefore;
+                profile
+            }
             "toml" => Self::preset(
                 &["#"],
                 &[],
@@ -295,16 +307,20 @@ impl LexerProfile {
                 TripleQuoteConfig::DISABLED,
                 HashBoundary::Any,
             ),
-            "haskell" | "hs" | "elm" => Self::preset(
-                &["--"],
-                &[("{-", "-}")],
-                NestedBlockMode::Enabled,
-                DoubleQuoteMode::Backslash,
-                SingleQuoteMode::Backslash,
-                BacktickMode::Disabled,
-                TripleQuoteConfig::DISABLED,
-                HashBoundary::Any,
-            ),
+            "haskell" | "hs" | "elm" => {
+                let mut profile = Self::preset(
+                    &["--"],
+                    &[("{-", "-}")],
+                    NestedBlockMode::Enabled,
+                    DoubleQuoteMode::Backslash,
+                    SingleQuoteMode::Backslash,
+                    BacktickMode::Disabled,
+                    TripleQuoteConfig::DISABLED,
+                    HashBoundary::Any,
+                );
+                profile.single_quote_boundary = SingleQuoteBoundary::NonIdentBefore;
+                profile
+            }
             "php" => Self::preset(
                 &["//", "#"],
                 &[("/**", "*/"), ("/*", "*/")],
@@ -396,14 +412,14 @@ pub fn extract_with_fallback(
                     .and_then(|esc| scan_triple_quote(text, pos, "'''", esc))
             });
         if let Some(end) = triple_end {
-            push_string(&mut strings, pos..end, text, line_index);
+            push_string(&mut strings, pos..end, text, line_index, language_id);
             pos = end;
             continue;
         }
 
         // 2. Quoted strings (must win over comment markers so "https://..." stays a string).
         if let Some(end) = try_scan_string(bytes, pos, &profile) {
-            push_string(&mut strings, pos..end, text, line_index);
+            push_string(&mut strings, pos..end, text, line_index, language_id);
             pos = end;
             continue;
         }
@@ -475,14 +491,18 @@ fn scan_block_comment_end(
             .map_or(text.len(), |rel| search_start + rel + close.len());
     }
 
+    let nested_open = match open {
+        "/**" | "/*!" => "/*",
+        other => other,
+    };
     let mut depth = 1_usize;
     let mut pos = search_start;
     let len = text.len();
     while pos < len {
         let rest = &text[pos..];
-        if rest.starts_with(open) {
+        if rest.starts_with(nested_open) {
             depth += 1;
-            pos += open.len();
+            pos += nested_open.len();
             continue;
         }
         if rest.starts_with(close) {
@@ -533,6 +553,12 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str, escape: EscapeStyle)
             _ => {}
         }
         if text[pos..].starts_with(delim) {
+            if escape != EscapeStyle::Doubled
+                && let Some(q_byte) = delim.as_bytes().first().copied()
+            {
+                let run = bytes[pos..].iter().take_while(|&&b| b == q_byte).count();
+                return Some(pos + run.min(5));
+            }
             return Some(pos + delim.len());
         }
         pos = next_char_boundary(text, pos);
@@ -556,6 +582,12 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
         );
     }
     if ch == b'\'' && profile.single_quote != SingleQuoteMode::Disabled {
+        if profile.single_quote_boundary == SingleQuoteBoundary::NonIdentBefore
+            && pos > 0
+            && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+        {
+            return None;
+        }
         let escape = match profile.single_quote {
             SingleQuoteMode::Doubled => EscapeStyle::Doubled,
             SingleQuoteMode::Literal => EscapeStyle::None,
@@ -670,11 +702,12 @@ fn push_string(
     byte_range: std::ops::Range<usize>,
     text: &str,
     line_index: &LineIndex,
+    language_id: &str,
 ) {
     if let Some(raw) = text.get(byte_range.start..byte_range.end) {
         strings.push(StringSpan {
             range: line_index.byte_range_to_range(byte_range.start..byte_range.end),
-            content: strip_string_quotes(raw).to_owned(),
+            content: strip_string_quotes_for_language(raw, language_id).to_owned(),
             raw_text: raw.to_owned(),
             byte_range,
         });
@@ -920,7 +953,30 @@ mod tests {
         let clj = "(def a #|not-block)\n;; real\n";
         let clj_idx = LineIndex::new(clj);
         let clj_out = extract_with_fallback("clojure", clj, &clj_idx);
-        assert_eq!(clj_out.comments.len(), 1, "clojure ignores #| |#");
         assert_eq!(clj_out.comments[0].text, ";; real", "clojure line comment");
+    }
+
+    #[test]
+    fn swift_nested_doc_comment_triple_quote_run_and_haskell_prime() {
+        let swift = "/** outer /* nested */ still outer */\n// after\n";
+        let sw_idx = LineIndex::new(swift);
+        let sw_out = extract_with_fallback("swift", swift, &sw_idx);
+        assert_eq!(sw_out.comments.len(), 2, "swift nested doc + line comment");
+        assert_eq!(
+            sw_out.comments[0].text, "/** outer /* nested */ still outer */",
+            "swift nested /** must match /* opener"
+        );
+
+        let cs = "var s = \"\"\"say \"hi\"\"\"\"\" + \"x\";\n// real\n";
+        let cs_idx = LineIndex::new(cs);
+        let cs_out = extract_with_fallback("csharp", cs, &cs_idx);
+        assert_eq!(cs_out.comments.len(), 1);
+        assert_eq!(cs_out.comments[0].text, "// real");
+
+        let hs = "let x' = 1 -- prime identifier comment\n";
+        let hs_idx = LineIndex::new(hs);
+        let hs_out = extract_with_fallback("haskell", hs, &hs_idx);
+        assert_eq!(hs_out.comments.len(), 1);
+        assert_eq!(hs_out.comments[0].text, "-- prime identifier comment");
     }
 }

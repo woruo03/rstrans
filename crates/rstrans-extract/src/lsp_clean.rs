@@ -37,14 +37,16 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
         let trimmed = line.trim();
 
         if let Some((fence_char, fence_len)) = active_fence {
-            if is_closing_fence(trimmed, fence_char, fence_len) {
+            if !is_indented_code_line(line) && is_closing_fence(trimmed, fence_char, fence_len) {
                 active_fence = None;
                 prev_blank = true;
             }
             continue;
         }
 
-        if let Some((fence_char, fence_len)) = opening_fence(trimmed) {
+        if !is_indented_code_line(line)
+            && let Some((fence_char, fence_len)) = opening_fence(trimmed)
+        {
             flush_segment(&mut current, &mut segments);
             active_fence = Some((fence_char, fence_len));
             prev_blank = false;
@@ -315,6 +317,16 @@ static methods cannot access this
         assert!(
             cleaned_mixed.contains("type 参数: 用于配置选项。"),
             "CJK sentence ending with 。 preserved: {cleaned_mixed}"
+        );
+    }
+
+    #[test]
+    fn ignores_indented_fence_markers_inside_indented_code_blocks() {
+        let md = "Intro.\n\n    ```rust\n    fn demo() {}\n\nAfter.";
+        let cleaned = clean_lsp_markdown(md);
+        assert!(
+            cleaned.contains("After."),
+            "indented fence must not swallow subsequent prose: {cleaned}"
         );
     }
 }

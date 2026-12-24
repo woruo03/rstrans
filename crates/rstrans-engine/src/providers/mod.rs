@@ -122,12 +122,12 @@ fn build_http_client_inner(
         .connect_timeout(connect_timeout)
         .timeout(total_timeout);
 
-    if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    if matches!(policy, ProxyPolicy::BypassForLocalhost) {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let reqwest_proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|err| EngineError::Config(format!("invalid proxy URL: {err}")))?;
         builder = builder.proxy(reqwest_proxy);
-    } else if matches!(policy, ProxyPolicy::BypassForLocalhost) {
-        builder = builder.no_proxy();
     }
 
     builder
@@ -193,16 +193,25 @@ pub fn build_provider(
             let provider = match cfg
                 .base_url
                 .as_deref()
-                .or(cfg.mirror.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
+                .or_else(|| {
+                    cfg.mirror
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }) {
                 Some(raw) => {
                     let base = normalize_base_url(raw);
                     if is_bing_web_host(&base) {
+                        let web_url = if base.to_ascii_lowercase().ends_with("/translator") {
+                            base
+                        } else {
+                            format!("{base}/translator")
+                        };
                         bing::BingProvider::with_web_url(
                             cfg.id.clone(),
-                            format!("{base}/translator"),
+                            web_url,
                             proxy,
                             timeout_ms,
                         )?
@@ -320,9 +329,14 @@ pub(crate) fn resolve_optional_api_key(cfg: &ProviderConfig) -> Option<String> {
 pub(crate) fn resolve_endpoint(cfg: &ProviderConfig, default: &str) -> String {
     cfg.base_url
         .as_deref()
-        .or(cfg.mirror.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg.mirror
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map_or_else(|| default.to_owned(), normalize_base_url)
 }
 

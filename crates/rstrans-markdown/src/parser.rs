@@ -423,6 +423,67 @@ struct FenceState {
     ch: u8,
     len: usize,
     bq_depth: usize,
+    content_col: usize,
+}
+
+fn parse_list_item_content_col(
+    bytes: &[u8],
+    start: usize,
+    line_end: usize,
+    base_col: usize,
+) -> Option<usize> {
+    let (indent, pos) = leading_indent_cols(bytes, start, line_end);
+    if indent >= base_col.saturating_add(4) || pos >= line_end {
+        return None;
+    }
+    let after_marker = match bytes[pos] {
+        b'-' | b'*' | b'+' => pos.saturating_add(1),
+        b'0'..=b'9' => {
+            let mut p = pos;
+            while p < line_end && bytes[p].is_ascii_digit() && p - pos < 9 {
+                p = p.saturating_add(1);
+            }
+            if p < line_end && matches!(bytes[p], b'.' | b')') {
+                p.saturating_add(1)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    if after_marker >= line_end || !matches!(bytes[after_marker], b' ' | b'\t') {
+        return None;
+    }
+    let (post_ws, _) = leading_indent_cols(bytes, after_marker, line_end);
+    let marker_w = after_marker - pos;
+    let content_indent = if post_ws >= 5 { 1 } else { post_ws };
+    Some(
+        indent
+            .saturating_add(marker_w)
+            .saturating_add(content_indent),
+    )
+}
+
+fn update_list_stack(
+    bytes: &[u8],
+    stripped: usize,
+    line_end: usize,
+    list_stack: &mut Vec<usize>,
+) -> usize {
+    let (indent, _) = leading_indent_cols(bytes, stripped, line_end);
+    while let Some(&top) = list_stack.last() {
+        if indent < top {
+            list_stack.pop();
+        } else {
+            break;
+        }
+    }
+    let base_col = list_stack.last().copied().unwrap_or(0);
+    if let Some(new_col) = parse_list_item_content_col(bytes, stripped, line_end, base_col) {
+        list_stack.push(new_col);
+        return new_col;
+    }
+    base_col
 }
 
 /// Strip leading `CommonMark` blockquote markers (`>` with up to 3 spaces) from a line.
@@ -469,9 +530,14 @@ fn leading_indent_cols(bytes: &[u8], start: usize, line_end: usize) -> (usize, u
     (cols, pos)
 }
 
-fn parse_opening_fence(bytes: &[u8], start: usize, line_end: usize) -> Option<(u8, usize)> {
+fn parse_opening_fence(
+    bytes: &[u8],
+    start: usize,
+    line_end: usize,
+    max_indent: usize,
+) -> Option<(u8, usize)> {
     let (indent, pos) = leading_indent_cols(bytes, start, line_end);
-    if indent >= 4 || pos >= line_end {
+    if indent > max_indent || pos >= line_end {
         return None;
     }
     let ch = bytes[pos];
@@ -491,7 +557,7 @@ fn parse_opening_fence(bytes: &[u8], start: usize, line_end: usize) -> Option<(u
 
 fn is_closing_fence(bytes: &[u8], start: usize, line_end: usize, fence: FenceState) -> bool {
     let (indent, pos) = leading_indent_cols(bytes, start, line_end);
-    if indent >= 4 || pos >= line_end || bytes[pos] != fence.ch {
+    if indent > fence.content_col.saturating_add(3) || pos >= line_end || bytes[pos] != fence.ch {
         return false;
     }
     let len = count_run(bytes, pos, fence.ch);
@@ -539,23 +605,153 @@ fn find_html_or_autolink_end(bytes: &[u8], open_angle: usize, limit: usize) -> O
     if next >= limit {
         return None;
     }
-    let first = bytes[next];
-    if !(first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?')) {
+    let slice = &bytes[next..limit];
+    // 1. HTML comment: <!-- ... -->
+    if slice.starts_with(b"!--") {
+        let rel = slice[3..].windows(3).position(|w| w == b"-->")?;
+        return Some(next + 3 + rel + 3);
+    }
+    // 2. CDATA section: <![CDATA[ ... ]]>
+    if slice.starts_with(b"![CDATA[") {
+        let rel = slice[8..].windows(3).position(|w| w == b"]]>")?;
+        return Some(next + 8 + rel + 3);
+    }
+    // 3. Processing instruction: <? ... ?>
+    if slice.first() == Some(&b'?') {
+        let rel = slice[1..].windows(2).position(|w| w == b"?>")?;
+        return Some(next + 1 + rel + 2);
+    }
+    // 4. HTML declaration: <!NAME ...>
+    if slice.first() == Some(&b'!') && slice.get(1).is_some_and(u8::is_ascii_alphabetic) {
+        let rel = slice[2..].iter().position(|&b| b == b'>')?;
+        return Some(next + 2 + rel + 1);
+    }
+    // 5. CommonMark URI or email autolink
+    if let Some(end) = find_autolink_end(bytes, next, limit) {
+        return Some(end);
+    }
+    // 6. CommonMark closing or opening HTML tag
+    find_html_tag_end(bytes, next, limit)
+}
+
+fn find_autolink_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    let close_rel = bytes[start..limit].iter().position(|&b| b == b'>')?;
+    let inner = &bytes[start..start + close_rel];
+    if inner.is_empty() || inner.iter().any(|&b| b <= b' ' || b == b'<') {
         return None;
     }
-    let mut idx = next;
-    let mut quote: Option<u8> = None;
-    while idx < limit {
-        let b = bytes[idx];
-        match quote {
-            Some(q) if b == q => quote = None,
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(idx.saturating_add(1)),
-            Some(_) | None => {}
-        }
-        idx = idx.saturating_add(1);
+    // URI autolink: scheme (2..=32 chars) followed by ':'
+    if let Some(colon) = inner.iter().position(|&b| b == b':')
+        && (2..=32).contains(&colon)
+        && inner[0].is_ascii_alphabetic()
+        && inner[1..colon]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Some(start + close_rel + 1);
+    }
+    // Email autolink: local@domain
+    if let Some(at) = inner.iter().position(|&b| b == b'@')
+        && at > 0
+        && at + 1 < inner.len()
+        && inner[at + 1..].contains(&b'.')
+        && inner[at + 1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Some(start + close_rel + 1);
     }
     None
+}
+
+fn find_html_tag_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    let mut idx = start;
+    if idx >= limit {
+        return None;
+    }
+    let is_closing = bytes[idx] == b'/';
+    if is_closing {
+        idx = idx.saturating_add(1);
+    }
+    if idx >= limit || !bytes[idx].is_ascii_alphabetic() {
+        return None;
+    }
+    idx = idx.saturating_add(1);
+    while idx < limit && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'-') {
+        idx = idx.saturating_add(1);
+    }
+    if is_closing {
+        while idx < limit && matches!(bytes[idx], b' ' | b'\t') {
+            idx = idx.saturating_add(1);
+        }
+        return (idx < limit && bytes[idx] == b'>').then_some(idx.saturating_add(1));
+    }
+    loop {
+        let mut saw_ws = false;
+        while idx < limit && matches!(bytes[idx], b' ' | b'\t') {
+            saw_ws = true;
+            idx = idx.saturating_add(1);
+        }
+        if idx >= limit {
+            return None;
+        }
+        if bytes[idx] == b'>' {
+            return Some(idx.saturating_add(1));
+        }
+        if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'>') {
+            return Some(idx.saturating_add(2));
+        }
+        if !saw_ws {
+            return None;
+        }
+        // Attribute name
+        if !(bytes[idx].is_ascii_alphabetic() || matches!(bytes[idx], b'_' | b':')) {
+            return None;
+        }
+        idx = idx.saturating_add(1);
+        while idx < limit
+            && (bytes[idx].is_ascii_alphanumeric()
+                || matches!(bytes[idx], b'_' | b'.' | b':' | b'-'))
+        {
+            idx = idx.saturating_add(1);
+        }
+        let mut after_name = idx;
+        while after_name < limit && matches!(bytes[after_name], b' ' | b'\t') {
+            after_name = after_name.saturating_add(1);
+        }
+        if after_name < limit && bytes[after_name] == b'=' {
+            idx = after_name.saturating_add(1);
+            while idx < limit && matches!(bytes[idx], b' ' | b'\t') {
+                idx = idx.saturating_add(1);
+            }
+            if idx >= limit {
+                return None;
+            }
+            if let q @ (b'"' | b'\'') = bytes[idx] {
+                idx = idx.saturating_add(1);
+                while idx < limit && bytes[idx] != q {
+                    idx = idx.saturating_add(1);
+                }
+                if idx >= limit {
+                    return None;
+                }
+                idx = idx.saturating_add(1);
+            } else {
+                let val_start = idx;
+                while idx < limit
+                    && !matches!(
+                        bytes[idx],
+                        b' ' | b'\t' | b'"' | b'\'' | b'=' | b'<' | b'>' | b'`'
+                    )
+                {
+                    idx = idx.saturating_add(1);
+                }
+                if idx == val_start {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 fn is_link_def_line(bytes: &[u8], start: usize, line_end: usize) -> bool {
@@ -564,13 +760,64 @@ fn is_link_def_line(bytes: &[u8], start: usize, line_end: usize) -> bool {
         return false;
     }
     pos = pos.saturating_add(1);
+    // Reject footnote definitions [^label]:
+    if pos < line_end && bytes[pos] == b'^' {
+        return false;
+    }
+    let label_start = pos;
     while pos < line_end {
         if bytes[pos] == b'\\' && pos.saturating_add(1) < line_end {
             pos = pos.saturating_add(2);
             continue;
         }
+        if bytes[pos] == b'[' {
+            return false;
+        }
         if bytes[pos] == b']' {
-            return pos.saturating_add(1) < line_end && bytes[pos.saturating_add(1)] == b':';
+            if pos == label_start || pos.saturating_add(1) >= line_end || bytes[pos + 1] != b':' {
+                return false;
+            }
+            let mut dest = pos.saturating_add(2);
+            while dest < line_end && matches!(bytes[dest], b' ' | b'\t') {
+                dest = dest.saturating_add(1);
+            }
+            if dest >= line_end || bytes[dest] == b'\r' {
+                return false;
+            }
+            if bytes[dest] == b'<' {
+                let mut p = dest.saturating_add(1);
+                while p < line_end {
+                    match bytes[p] {
+                        b'\\' if p + 1 < line_end => p = p.saturating_add(2),
+                        b'<' | b'\n' | b'\r' => return false,
+                        b'>' => return true,
+                        _ => p = p.saturating_add(1),
+                    }
+                }
+                return false;
+            }
+            let mut p = dest;
+            let mut paren_depth = 0_usize;
+            while p < line_end && !matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
+                let b = bytes[p];
+                if b < 0x20 || b == 0x7F {
+                    return false;
+                }
+                if b == b'\\' && p + 1 < line_end {
+                    p = p.saturating_add(2);
+                    continue;
+                }
+                if b == b'(' {
+                    paren_depth = paren_depth.saturating_add(1);
+                } else if b == b')' {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                p = p.saturating_add(1);
+            }
+            return p > dest && paren_depth == 0;
         }
         pos = pos.saturating_add(1);
     }
@@ -585,6 +832,7 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
     let mut out = String::with_capacity(raw.len());
     let mut tokens = Vec::new();
     let mut fence: Option<FenceState> = None;
+    let mut list_stack: Vec<usize> = Vec::new();
     let mut prev_line_blank = true;
     let mut in_indented_code = false;
     let mut at_line_start = true;
@@ -601,26 +849,20 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
             let (bq_depth, stripped) = strip_blockquote_prefix(bytes, pos, line_end);
 
             if let Some(active_fence) = fence {
-                out.push_str(&raw[pos..line_end_with_nl]);
-                if bq_depth < active_fence.bq_depth
-                    || (bq_depth == active_fence.bq_depth
-                        && is_closing_fence(bytes, stripped, line_end, active_fence))
-                {
+                if bq_depth < active_fence.bq_depth {
                     fence = None;
+                } else {
+                    out.push_str(&raw[pos..line_end_with_nl]);
+                    if bq_depth == active_fence.bq_depth
+                        && is_closing_fence(bytes, stripped, line_end, active_fence)
+                    {
+                        fence = None;
+                    }
+                    pos = line_end_with_nl;
+                    prev_line_blank = false;
+                    in_indented_code = false;
+                    continue;
                 }
-                pos = line_end_with_nl;
-                prev_line_blank = false;
-                in_indented_code = false;
-                continue;
-            }
-
-            if let Some((ch, len)) = parse_opening_fence(bytes, stripped, line_end) {
-                out.push_str(&raw[pos..line_end_with_nl]);
-                fence = Some(FenceState { ch, len, bq_depth });
-                pos = line_end_with_nl;
-                prev_line_blank = false;
-                in_indented_code = false;
-                continue;
             }
 
             if is_blank_slice(bytes, stripped, line_end) {
@@ -631,8 +873,26 @@ pub(crate) fn mask_math_spans(raw: &str) -> MaskedMarkdown {
                 continue;
             }
 
+            let content_col = update_list_stack(bytes, stripped, line_end, &mut list_stack);
+            let max_fence_indent = content_col.saturating_add(3);
+            if let Some((ch, len)) =
+                parse_opening_fence(bytes, stripped, line_end, max_fence_indent)
+            {
+                out.push_str(&raw[pos..line_end_with_nl]);
+                fence = Some(FenceState {
+                    ch,
+                    len,
+                    bq_depth,
+                    content_col,
+                });
+                pos = line_end_with_nl;
+                prev_line_blank = false;
+                in_indented_code = false;
+                continue;
+            }
+
             let (indent, _) = leading_indent_cols(bytes, stripped, line_end);
-            if indent >= 4 && (prev_line_blank || in_indented_code) {
+            if indent >= content_col.saturating_add(4) && (prev_line_blank || in_indented_code) {
                 out.push_str(&raw[pos..line_end_with_nl]);
                 pos = line_end_with_nl;
                 prev_line_blank = false;
@@ -736,8 +996,12 @@ fn mask_inline_line(
         }
 
         if bytes[idx] == b'$' {
-            if idx.saturating_add(1) < bytes.len() && bytes[idx.saturating_add(1)] == b'$' {
-                if let Some(close_end) = find_closing_double_dollar(bytes, idx.saturating_add(2)) {
+            let run_len = count_run(bytes, idx, b'$');
+            if run_len >= 2 {
+                if run_len == 2
+                    && let Some(close_end) =
+                        find_closing_double_dollar(bytes, idx.saturating_add(2))
+                {
                     push_sentinel(out, tokens, prefix, MathKind::Display, &raw[idx..close_end]);
                     if close_end > line_end {
                         return close_end;
@@ -745,7 +1009,13 @@ fn mask_inline_line(
                     idx = close_end;
                     continue;
                 }
-            } else if let Some(close_end) =
+                // Emit the full consecutive '$' run so an unclosed '$$' never gets
+                // re-scanned as an inline single '$'.
+                out.push_str(&raw[idx..idx.saturating_add(run_len)]);
+                idx = idx.saturating_add(run_len);
+                continue;
+            }
+            if let Some(close_end) =
                 find_closing_single_dollar(bytes, idx.saturating_add(1), line_end)
             {
                 push_sentinel(out, tokens, prefix, MathKind::Inline, &raw[idx..close_end]);
@@ -926,23 +1196,32 @@ fn collect_link_defs(source: &str) -> BTreeMap<String, String> {
         if norm.is_empty() || defs.contains_key(&norm) {
             continue;
         }
-        let raw_def = source
-            .get(def.span.clone())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || format_link_def(label, &def.dest, def.title.as_deref()),
-                str::to_owned,
-            );
-        defs.insert(norm, raw_def);
+        // Always synthesize a clean single-line top-level definition rather than slicing
+        // raw `def.span`, which may carry blockquote `>` prefixes or multiline indentation.
+        defs.insert(
+            norm,
+            format_link_def(label, &def.dest, def.title.as_deref()),
+        );
     }
     defs
 }
 
 fn format_link_def(label: &str, dest: &str, title: Option<&str>) -> String {
+    let clean_label = label.replace(['\r', '\n'], " ");
+    let escaped_dest = dest
+        .replace('\\', "\\\\")
+        .replace('<', "\\<")
+        .replace('>', "\\>")
+        .replace(['\r', '\n'], "");
     match title.filter(|t| !t.is_empty()) {
-        Some(t) => format!("[{label}]: <{dest}> \"{}\"", t.replace('"', "\\\"")),
-        None => format!("[{label}]: <{dest}>"),
+        Some(t) => {
+            let escaped_title = t
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace(['\r', '\n'], " ");
+            format!("[{clean_label}]: <{escaped_dest}> \"{escaped_title}\"")
+        }
+        None => format!("[{clean_label}]: <{escaped_dest}>"),
     }
 }
 
@@ -956,6 +1235,7 @@ fn extract_block_link_defs(raw_markdown: &str, all_defs: &BTreeMap<String, Strin
     let mut matched = BTreeMap::new();
     let bytes = raw_markdown.as_bytes();
     let mut fence: Option<FenceState> = None;
+    let mut list_stack: Vec<usize> = Vec::new();
     let mut prev_line_blank = true;
     let mut in_indented_code = false;
     let mut at_line_start = true;
@@ -974,6 +1254,7 @@ fn extract_block_link_defs(raw_markdown: &str, all_defs: &BTreeMap<String, Strin
                 pos,
                 line_end,
                 &mut fence,
+                &mut list_stack,
                 &mut prev_line_blank,
                 &mut in_indented_code,
             ) else {
@@ -1007,34 +1288,45 @@ fn advance_non_code_line(
     pos: usize,
     line_end: usize,
     fence: &mut Option<FenceState>,
+    list_stack: &mut Vec<usize>,
     prev_line_blank: &mut bool,
     in_indented_code: &mut bool,
 ) -> Option<usize> {
     let (bq_depth, stripped) = strip_blockquote_prefix(bytes, pos, line_end);
     if let Some(active_fence) = *fence {
-        if bq_depth < active_fence.bq_depth
-            || (bq_depth == active_fence.bq_depth
-                && is_closing_fence(bytes, stripped, line_end, active_fence))
-        {
+        if bq_depth < active_fence.bq_depth {
             *fence = None;
+        } else {
+            if bq_depth == active_fence.bq_depth
+                && is_closing_fence(bytes, stripped, line_end, active_fence)
+            {
+                *fence = None;
+            }
+            *prev_line_blank = false;
+            *in_indented_code = false;
+            return None;
         }
-        *prev_line_blank = false;
-        *in_indented_code = false;
-        return None;
-    }
-    if let Some((ch, len)) = parse_opening_fence(bytes, stripped, line_end) {
-        *fence = Some(FenceState { ch, len, bq_depth });
-        *prev_line_blank = false;
-        *in_indented_code = false;
-        return None;
     }
     if is_blank_slice(bytes, stripped, line_end) {
         *prev_line_blank = true;
         *in_indented_code = false;
         return None;
     }
+    let content_col = update_list_stack(bytes, stripped, line_end, list_stack);
+    let max_fence_indent = content_col.saturating_add(3);
+    if let Some((ch, len)) = parse_opening_fence(bytes, stripped, line_end, max_fence_indent) {
+        *fence = Some(FenceState {
+            ch,
+            len,
+            bq_depth,
+            content_col,
+        });
+        *prev_line_blank = false;
+        *in_indented_code = false;
+        return None;
+    }
     let (indent, _) = leading_indent_cols(bytes, stripped, line_end);
-    if indent >= 4 && (*prev_line_blank || *in_indented_code) {
+    if indent >= content_col.saturating_add(4) && (*prev_line_blank || *in_indented_code) {
         *prev_line_blank = false;
         *in_indented_code = true;
         return None;
@@ -1080,6 +1372,9 @@ fn scan_link_refs_in_line<'a>(
                 if bytes[end] == b'\\' && end.saturating_add(1) < bytes.len() {
                     end = next_char_boundary(raw_markdown, end.saturating_add(1));
                     continue;
+                }
+                if bytes[end] == b'[' {
+                    break;
                 }
                 if bytes[end] == b']' {
                     break;
@@ -1307,5 +1602,97 @@ fn finalize_block(
         raw_markdown,
         link_defs,
         translatable_segments,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_def_line_rejects_footnotes_and_invalid_destinations() {
+        let valid = b"[ref]: https://example.com \"title\"";
+        assert!(is_link_def_line(valid, 0, valid.len()));
+        let valid_angle = b"[ref]: <https://example.com/a b>";
+        assert!(is_link_def_line(valid_angle, 0, valid_angle.len()));
+        let footnote = b"[^note]: not a link def";
+        assert!(!is_link_def_line(footnote, 0, footnote.len()));
+        let bare = b"[label]:";
+        assert!(!is_link_def_line(bare, 0, bare.len()));
+        let unbalanced = b"[label]: https://example.com/a)";
+        assert!(!is_link_def_line(unbalanced, 0, unbalanced.len()));
+    }
+
+    #[test]
+    fn masks_math_properly_after_blockquote_fence_exit_and_unclosed_double_dollar() {
+        let src = "> ```\n> code $a$\n$b$ outside";
+        let masked = mask_math_spans(src);
+        assert_eq!(
+            masked.tokens.len(),
+            1,
+            "math on outer line exiting blockquote fence must be masked"
+        );
+        assert_eq!(masked.tokens[0].raw, "$b$");
+
+        let unclosed = "before $$ and $x$ after";
+        let masked2 = mask_math_spans(unclosed);
+        assert_eq!(
+            masked2.tokens.len(),
+            1,
+            "unclosed $$ must emit full run and not break following $x$"
+        );
+        assert_eq!(masked2.tokens[0].raw, "$x$");
+    }
+
+    #[test]
+    fn html_autolink_rejects_comparisons_and_link_refs_break_on_nested_bracket() {
+        let cmp = b"a < b && c > d";
+        assert!(find_html_or_autolink_end(cmp, 2, cmp.len()).is_none());
+        let tag = b"<span class=\"x\">";
+        assert_eq!(
+            find_html_or_autolink_end(tag, 0, tag.len()),
+            Some(tag.len())
+        );
+        let auto = b"<https://example.com>";
+        assert_eq!(
+            find_html_or_autolink_end(auto, 0, auto.len()),
+            Some(auto.len())
+        );
+
+        let mut all_defs = BTreeMap::new();
+        all_defs.insert("b".to_owned(), "[b]: <https://example.com>".to_owned());
+        let md = "[a [b]";
+        let defs = extract_block_link_defs(md, &all_defs);
+        assert!(
+            defs.contains("[b]:"),
+            "inner bracket scan must find [b] definition: {defs}"
+        );
+        let mut all_defs2 = BTreeMap::new();
+        all_defs2.insert(
+            "a [b".to_owned(),
+            "[a [b]: <https://example.com>".to_owned(),
+        );
+        assert!(
+            extract_block_link_defs(md, &all_defs2).is_empty(),
+            "unescaped [ inside label must break outer scan"
+        );
+    }
+
+    #[test]
+    fn synthesizes_clean_link_defs_and_handles_indented_list_fences() {
+        let src = "> [doc]: https://example.com \"hi\"\n\nSee [doc].\n";
+        let defs = collect_link_defs(src);
+        assert_eq!(
+            defs.get("doc").map(String::as_str),
+            Some("[doc]: <https://example.com> \"hi\""),
+            "synthesized definition must strip blockquote prefix"
+        );
+
+        let list_md = "- item\n    ```rust\n    let x = $1$;\n    ```\n";
+        let masked = mask_math_spans(list_md);
+        assert!(
+            masked.tokens.is_empty(),
+            "fenced code block aligned inside list item must stay masked"
+        );
     }
 }

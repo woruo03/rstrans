@@ -43,8 +43,10 @@ impl<V> Drop for TaskCleanupGuard<V> {
         if self.completed {
             return;
         }
-        // Task panicked or was aborted before delivering a result: notify waiters and evict
-        // so the key is never poisoned.
+        // Evict before notifying waiters so anyone retrying immediately after wakeup
+        // starts a fresh flight instead of observing this finished entry.
+        self.map
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
         let _ = self.flight.tx.send_if_modified(|slot| {
             if slot.is_none() {
                 *slot = Some(Err(EngineError::InvalidResponse(
@@ -55,8 +57,6 @@ impl<V> Drop for TaskCleanupGuard<V> {
                 false
             }
         });
-        self.map
-            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
     }
 }
 
@@ -165,10 +165,10 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
                 };
                 let result = work(upstream_cancel).await;
                 cleanup.completed = true;
-                let _ = cleanup.flight.tx.send(Some(result));
                 cleanup.map.remove_if(&cleanup.key, |_, current| {
                     Arc::ptr_eq(current, &cleanup.flight)
                 });
+                let _ = cleanup.flight.tx.send(Some(result));
             });
         }
 

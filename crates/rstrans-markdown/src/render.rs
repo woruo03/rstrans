@@ -419,6 +419,9 @@ impl FragmentRenderer<'_> {
             Event::Code(code) => {
                 image.alt.push_str(&unshield_math_text(&code, self.masked));
             }
+            Event::SoftBreak | Event::HardBreak => {
+                image.alt.push(' ');
+            }
             _ => {}
         }
     }
@@ -747,5 +750,29 @@ fn push_image(out: &mut String, image: &ImageState) {
         out.push_str("<span class=\"rst-blocked-image\">");
         out.push_str(&encode_text(&image.alt));
         out.push_str("</span>");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rstrans_protocol::config::MarkdownViewMode;
+
+    use crate::parser::parse_markdown;
+
+    use super::build_render_response;
+
+    #[test]
+    fn image_alt_preserves_space_across_soft_and_hard_breaks() {
+        let md = "![hello\nworld](https://example.com/a.png)";
+        let blocks = parse_markdown(md);
+        let resp =
+            build_render_response(&blocks, &[], &HashMap::new(), MarkdownViewMode::Bilingual);
+        let html = &resp.patches[0].html;
+        assert!(
+            html.contains(r#"alt="hello world""#),
+            "soft break inside image alt must render as space: {html}"
+        );
     }
 }

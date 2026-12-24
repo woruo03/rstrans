@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use tree_sitter::{Language, Parser, Tree};
 
 use crate::error::ExtractError;
-use crate::filter::strip_string_quotes;
+use crate::filter::strip_string_quotes_for_language;
 use crate::line_index::LineIndex;
 use crate::merge::{
     CommentKind, RawComment, StringSpan, block_comment_delimiters, line_comment_prefix,
@@ -172,7 +172,7 @@ pub fn extract_with_tree_sitter(
             descend = false;
         } else if is_string_node(language, kind) {
             if !node.is_missing()
-                && let Some(span) = build_string_span(node.byte_range(), text, line_index)
+                && let Some(span) = build_string_span(language, node.byte_range(), text, line_index)
             {
                 strings.push(span);
             }
@@ -272,6 +272,7 @@ fn is_block_comment_text(trimmed: &str) -> bool {
 }
 
 fn build_string_span(
+    language: TsLanguage,
     byte_range: std::ops::Range<usize>,
     text: &str,
     line_index: &LineIndex,
@@ -280,7 +281,7 @@ fn build_string_span(
     if raw.is_empty() {
         return None;
     }
-    let content = strip_string_quotes(raw).to_owned();
+    let content = strip_string_quotes_for_language(raw, language.name()).to_owned();
     let range = line_index.byte_range_to_range(byte_range.start..byte_range.end);
     Some(StringSpan {
         byte_range,
